@@ -260,17 +260,15 @@ async fn undo_alias_on_server(admin: &AdminClient, account_id: &str, local: &str
 /// mailbox need not be unlocked: the change is made with the admin
 /// credential, never the mailbox's own.
 ///
-/// `address`, `domain`, and `local` come from the handler's
-/// validated, normalized input; the decision itself lives on the
-/// aggregate (`Mailbox::plan_create_alias`).
+/// `address` comes from the handler's validated, normalized input;
+/// `local` and `domain` come from the plan, the single source of
+/// truth for the split, so no second derivation can drift from it.
 pub(crate) async fn create_alias(
     s: &AppState,
     u: &CurrentUser,
     admin: &AdminClient,
     mailbox_id: &str,
     address: &str,
-    domain: &str,
-    local: &str,
 ) -> Result<CreatedAlias, ApiError> {
     // Serialize the whole read-modify-write: the snapshot, the cap
     // and mirror checks, the server read and the mirror insert all
@@ -294,8 +292,6 @@ pub(crate) async fn create_alias(
             AliasError::AliasTaken => ApiError(StatusCode::CONFLICT, "alias_taken"),
             AliasError::AliasLimitReached => ApiError(StatusCode::CONFLICT, "alias_limit_reached"),
         })?;
-    debug_assert_eq!(plan.local, local);
-    debug_assert_eq!(plan.domain, domain);
     // The address is globally unique, so a mirror row on any other
     // mailbox refuses the create before any server write.
     if mailbox::is_address_taken(&s.pool, address).await? {
@@ -303,8 +299,8 @@ pub(crate) async fn create_alias(
     }
     // Save, external first.
     let (domain_info, aliases, server_changed) =
-        ensure_alias_on_server(admin, &mb.account_id, local, domain).await?;
-    let enabled = reconcile_server_alias(&aliases, local, &domain_info.id)?;
+        ensure_alias_on_server(admin, &mb.account_id, &plan.local, &plan.domain).await?;
+    let enabled = reconcile_server_alias(&aliases, &plan.local, &domain_info.id)?;
     // Save, mirror second. The Stalwart change landed; a failed
     // mirror write undoes it, so no live alias is ever left without
     // its IRIS row (and the next create of the same address does not
@@ -322,7 +318,7 @@ pub(crate) async fn create_alias(
     };
     if let Err(e) = mailbox::insert_alias_mirror(&s.pool, &row).await {
         if server_changed {
-            undo_alias_on_server(admin, &mb.account_id, local, &domain_info.id).await;
+            undo_alias_on_server(admin, &mb.account_id, &plan.local, &domain_info.id).await;
         }
         return Err(match e {
             sqlx::Error::Database(ref d) if d.is_unique_violation() => {

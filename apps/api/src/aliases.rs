@@ -115,8 +115,6 @@ pub(crate) struct CreateAliasBody {
 /// its split parts. Pure input shaping, no I/O.
 struct CreateAliasInput {
     address: String,
-    domain: String,
-    local: String,
 }
 
 /// Normalizes and validates the create body: a well-formed address
@@ -126,18 +124,7 @@ fn parse_create_alias_input(address: &str, mailbox_id: &str) -> Result<CreateAli
     if address.is_empty() || !valid_email_address(&address) || mailbox_id.is_empty() {
         return Err(ApiError(StatusCode::BAD_REQUEST, "invalid_request"));
     }
-    let Some(domain) = domain_of(&address).map(str::to_string) else {
-        return Err(ApiError(StatusCode::BAD_REQUEST, "invalid_request"));
-    };
-    let local = address
-        .split_once('@')
-        .map(|(local, _)| local.to_string())
-        .unwrap_or_default();
-    Ok(CreateAliasInput {
-        address,
-        domain,
-        local,
-    })
+    Ok(CreateAliasInput { address })
 }
 
 /// POST /api/v1/aliases. Creates an alias on one of the caller's own
@@ -155,16 +142,7 @@ pub(crate) async fn create_alias(
 ) -> ApiResult {
     let admin = admin_client(&s)?;
     let input = parse_create_alias_input(&b.address, &b.mailbox_id)?;
-    let created = apply::create_alias(
-        &s,
-        &u,
-        &admin,
-        &b.mailbox_id,
-        &input.address,
-        &input.domain,
-        &input.local,
-    )
-    .await?;
+    let created = apply::create_alias(&s, &u, &admin, &b.mailbox_id, &input.address).await?;
     Ok(Json(alias_json(
         &created.id,
         &created.address,
