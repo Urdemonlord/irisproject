@@ -682,7 +682,9 @@ pub(crate) struct LinkedMailbox {
 /// the check and mint: the second refuses before any mail-server
 /// call. The `UNIQUE(email_address)` constraint is the backstop
 /// either way. `email` comes from the handler normalized (trimmed,
-/// lowercased) and validated.
+/// lowercased) and validated. The JMAP calls under the lock are
+/// bounded: `JmapClient` carries a 15s request timeout, so a hung
+/// server stalls organize work for at most ~30s, not forever.
 pub(crate) async fn link_mailbox(
     s: &AppState,
     u: &CurrentUser,
@@ -733,22 +735,29 @@ pub(crate) async fn link_mailbox(
 }
 
 /// Unlocks a linked mailbox for this session, through the apply
-/// path: snapshot the aggregate the caller owns (404 otherwise),
-/// refuse the primary (409) and an empty password (400), verify
-/// the password and mint a fresh app password, destroy the
-/// previous one first, store the new sealed credential, destroy
-/// the minted one when the store fails, audit last.
+/// path: under `organize_lock`, snapshot the aggregate the caller
+/// owns (404 otherwise), refuse the primary (409) and an empty
+/// password (400), verify the password and mint a fresh app
+/// password, destroy the previous one first, store the new sealed
+/// credential, destroy the minted one when the store fails, audit
+/// last.
 ///
-/// No lock: the unlock touches no shared invariant with
-/// link/unlink/create; the single-row upsert is the serialization
-/// point, and two concurrent unlocks converge on whichever
-/// credential lands last.
+/// The lock serializes the whole rotation: mint, destroy of the
+/// old password, and upsert. Without it two concurrent unlocks
+/// both mint and both read the old row, and the loser's upsert
+/// leaves the winner's app password live on the server with no
+/// IRIS row pointing at it. A stored credential that no longer
+/// opens is refused outright instead of overwritten: overwriting
+/// its id would orphan the live password with no way to destroy
+/// it. The mint runs under the lock like link, bounded by the
+/// JMAP client's 15s request timeout.
 pub(crate) async fn unlock_mailbox(
     s: &AppState,
     u: &CurrentUser,
     mailbox_id: &str,
     password: &str,
 ) -> Result<(), ApiError> {
+    let _guard = s.organize_lock.lock().await;
     let mb = mailbox::load_mailbox_for_user(&s.pool, mailbox_id, &u.user_id)
         .await?
         .ok_or(ApiError(StatusCode::NOT_FOUND, "not_found"))?;
@@ -758,16 +767,29 @@ pub(crate) async fn unlock_mailbox(
     if password.is_empty() {
         return Err(ApiError(StatusCode::BAD_REQUEST, "invalid_request"));
     }
+    // The previous credential must still open: if the sealed value
+    // no longer opens (a rotated session secret, a corrupt row),
+    // its live password cannot be destroyed, so refusing before
+    // any mint is the only safe answer.
+    let old = mailbox::load_session_credential(&s.pool, &u.session_id, mailbox_id).await?;
+    let old_pass = match &old {
+        Some((sealed, _)) => match auth::open(&s.config.session_secret, &u.session_token, sealed) {
+            Some(pass) => Some(pass),
+            None => {
+                return Err(ApiError(
+                    StatusCode::INTERNAL_SERVER_ERROR,
+                    "internal_error",
+                ));
+            }
+        },
+        None => None,
+    };
     let (_account, cred_id, app_secret) = verify_and_mint(s, &mb.email, password).await?;
-    if let Some((sealed, old_id)) =
-        mailbox::load_session_credential(&s.pool, &u.session_id, mailbox_id).await?
-    {
-        if let Some(old_pass) = auth::open(&s.config.session_secret, &u.session_token, &sealed) {
-            let _ = s
-                .jmap
-                .destroy_app_password(&mb.email, &old_pass, &old_id)
-                .await;
-        }
+    if let (Some((_, old_id)), Some(old_pass)) = (&old, &old_pass) {
+        let _ = s
+            .jmap
+            .destroy_app_password(&mb.email, old_pass, old_id)
+            .await;
     }
     if let Err(e) = mailbox::upsert_session_credential(
         &s.pool,

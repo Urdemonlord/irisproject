@@ -339,9 +339,9 @@ pub async fn insert_linked_mailbox_mirror(
 }
 
 /// Store (or replace) one session credential for a mailbox: the
-/// unlock write. One statement, atomic by itself; the transaction
-/// is the boundary the repository owns, as for every write here.
-/// On error the caller destroys the minted credential.
+/// unlock write. One statement, atomic by itself in SQLite, so no
+/// explicit transaction wraps it. On error the caller destroys the
+/// minted credential.
 pub async fn upsert_session_credential(
     pool: &SqlitePool,
     session_id: &str,
@@ -350,7 +350,6 @@ pub async fn upsert_session_credential(
     credential_id: &str,
     now: &str,
 ) -> Result<(), SqlxError> {
-    let mut tx = pool.begin().await?;
     sqlx::query(
         "INSERT INTO session_mailbox_credentials (session_id,mailbox_id,mail_credential_sealed,mail_credential_id,created_at) \
          VALUES (?,?,?,?,?) ON CONFLICT(session_id,mailbox_id) DO UPDATE SET \
@@ -362,9 +361,9 @@ pub async fn upsert_session_credential(
     .bind(sealed_credential)
     .bind(credential_id)
     .bind(now)
-    .execute(&mut *tx)
+    .execute(pool)
     .await?;
-    tx.commit().await
+    Ok(())
 }
 
 /// Delete a linked mailbox and every IRIS row it owns, in one

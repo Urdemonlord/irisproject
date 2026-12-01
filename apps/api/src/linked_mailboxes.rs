@@ -646,6 +646,107 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn unlock_concurrent_unlocks_leave_no_orphan_app_password() {
+        let fake = fake_jmap().await;
+        let s = state(&fake).await;
+        let mb2 = link_bob(&s).await;
+        // Two unlocks at once with the right password: the lock
+        // serializes mint, destroy of the old password, and upsert,
+        // so every minted password except the live one is destroyed.
+        let (first, second) = tokio::join!(
+            unlock(
+                State(s.clone()),
+                Extension(user()),
+                Path(mb2.clone()),
+                Json(UnlockBody {
+                    password: bob_pass(),
+                }),
+            ),
+            unlock(
+                State(s.clone()),
+                Extension(user()),
+                Path(mb2.clone()),
+                Json(UnlockBody {
+                    password: bob_pass(),
+                }),
+            ),
+        );
+        first.unwrap();
+        second.unwrap();
+        // Three passwords minted in total (link + two unlocks), two
+        // destroyed (the link password, then the first unlock's).
+        assert_eq!(fake.creates.load(Ordering::SeqCst), 3);
+        let destroys: Vec<_> = requests(&fake)
+            .into_iter()
+            .filter(|r| {
+                r["path"] == "/jmap/"
+                    && r["body"]["methodCalls"][0][0] == "x:AppPassword/set"
+                    && r["body"]["methodCalls"][0][1]["destroy"].is_array()
+            })
+            .collect();
+        assert_eq!(destroys.len(), 2);
+        let destroyed: Vec<&str> = destroys
+            .iter()
+            .map(|r| {
+                r["body"]["methodCalls"][0][1]["destroy"][0]
+                    .as_str()
+                    .unwrap()
+            })
+            .collect();
+        assert_eq!(destroyed, vec!["cred-1", "cred-2"]);
+        // The stored credential is the last minted one.
+        let (_, cred_id): (String, String) = sqlx::query_as(
+            "SELECT mail_credential_sealed, mail_credential_id FROM session_mailbox_credentials WHERE session_id='sess-1' AND mailbox_id=?",
+        )
+        .bind(&mb2)
+        .fetch_one(&s.pool)
+        .await
+        .unwrap();
+        assert_eq!(cred_id, "cred-3");
+    }
+
+    #[tokio::test]
+    async fn unlock_refuses_when_the_stored_credential_no_longer_opens() {
+        let fake = fake_jmap().await;
+        let s = state(&fake).await;
+        let mb2 = link_bob(&s).await;
+        // Corrupt the sealed credential the way a rotated session
+        // secret would: the value no longer opens, so the live
+        // password behind it can no longer be destroyed.
+        sqlx::query(
+            "UPDATE session_mailbox_credentials SET mail_credential_sealed='not-a-sealed-value' WHERE mailbox_id=?",
+        )
+        .bind(&mb2)
+        .execute(&s.pool)
+        .await
+        .unwrap();
+        let err = unlock(
+            State(s.clone()),
+            Extension(user()),
+            Path(mb2.clone()),
+            Json(UnlockBody {
+                password: bob_pass(),
+            }),
+        )
+        .await
+        .unwrap_err();
+        assert_eq!(err.0, StatusCode::INTERNAL_SERVER_ERROR);
+        assert_eq!(err.1, "internal_error");
+        // The row is untouched: no overwrite orphaned the live
+        // password, and no new password was minted for the refusal.
+        let (sealed, cred_id): (String, String) = sqlx::query_as(
+            "SELECT mail_credential_sealed, mail_credential_id FROM session_mailbox_credentials WHERE session_id='sess-1' AND mailbox_id=?",
+        )
+        .bind(&mb2)
+        .fetch_one(&s.pool)
+        .await
+        .unwrap();
+        assert_eq!(sealed, "not-a-sealed-value");
+        assert_eq!(cred_id, "cred-1");
+        assert_eq!(fake.creates.load(Ordering::SeqCst), 1);
+    }
+
+    #[tokio::test]
     async fn unlock_refuses_wrong_password_primary_and_others() {
         let fake = fake_jmap().await;
         let s = state(&fake).await;
