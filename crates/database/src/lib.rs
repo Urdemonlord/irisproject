@@ -3,6 +3,7 @@ use sqlx::sqlite::{SqliteConnectOptions, SqliteJournalMode, SqlitePool};
 use std::str::FromStr;
 use std::time::Duration;
 
+pub mod integration;
 pub mod mailbox;
 pub mod sending;
 pub mod temp;

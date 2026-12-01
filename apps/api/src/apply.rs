@@ -51,6 +51,18 @@
 //! `BEGIN IMMEDIATE` transaction. No `organize_lock` is needed
 //! here: nothing under it spans SQLite and the mail server in a
 //! way a single statement or transaction cannot already guard.
+//!
+//! The Integration orchestrators at the end are the same
+//! pure-SQLite shape: snapshot the registry, decide purely
+//! (`validate_app`, `scope_allowed`), one repository transaction,
+//! refresh the in-memory registry after commit, audit last (keys
+//! only; app mutations were never audited). No `organize_lock`:
+//! the write lock is `BEGIN IMMEDIATE` inside the repository, and
+//! the mint's EXISTS guard closes the mint-vs-delete race the same
+//! way. `refresh_registry` retries once and logs loudly; when it
+//! still fails it answers 500 and the registry stays stale until
+//! the next successful refresh or restart, because the database
+//! write already committed.
 
 use crate::{
     audit, mailbox_creds, organize, valid_message_id, ApiError, AppState, Creds, CurrentUser,
@@ -64,6 +76,7 @@ use iris_config::{
         MAX_FILTER_VALUE_CHARS, MAX_LABELS, SENDS_PER_HOUR,
     },
 };
+use iris_database::integration as integration_db;
 use iris_database::mailbox::{self, AliasError, CreateLabel, FilterError, LabelError, MailAlias};
 use iris_database::sending as sending_db;
 use iris_database::temp as temp_db;
@@ -2261,4 +2274,269 @@ pub(crate) async fn transactional_email_status(
         }
         None => Err(ApiError(StatusCode::NOT_FOUND, "not_found")),
     }
+}
+
+// ---------------------------------------------------------------------------
+// Integration (Pakem Finding 001, slice 6)
+// ---------------------------------------------------------------------------
+
+/// Refresh the in-memory registry from the database after an app
+/// mutation, so the send path and key creation see the change at
+/// once with no restart. Called after the database write commits,
+/// never inside the transaction: the registry is process state, not
+/// a row. A failed reload is retried once after a short pause; if
+/// it still fails the answer is 500 and the registry stays stale
+/// until the next successful refresh or restart. That staleness is
+/// the documented trade-off of refreshing after commit: the
+/// database is right and the memory copy lags, and the error log
+/// says so loudly instead of pretending the refresh happened.
+pub(crate) async fn refresh_registry(s: &AppState) -> Result<(), ApiError> {
+    let mut attempts = 0;
+    loop {
+        match crate::integration_apps::load_apps(&s.pool).await {
+            Ok(apps) => {
+                *s.registry.write().await = apps;
+                return Ok(());
+            }
+            Err(err) => {
+                attempts += 1;
+                if attempts > 1 {
+                    tracing::error!(
+                        "refresh_registry: registry is stale after an app mutation: {err}"
+                    );
+                    return Err(err.into());
+                }
+                tracing::warn!("refresh_registry: reload failed ({err}), retrying once");
+                tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+            }
+        }
+    }
+}
+
+fn integration_new_app(app: &crate::integration_apps::IntegrationApp) -> integration_db::NewApp {
+    integration_db::NewApp {
+        id: app.id.clone(),
+        host: app.host.clone(),
+        templates: app
+            .templates
+            .iter()
+            .map(|template| integration_db::NewTemplate {
+                id: template.id.clone(),
+                subject: template.subject.clone(),
+                intro: template.intro.clone(),
+                closing: template.closing.clone(),
+            })
+            .collect(),
+    }
+}
+
+/// Register an app, through the apply path: the handler already
+/// ran the pure shape validation (`validate_app`); the repository
+/// decides the duplicate id / host inside its transaction, then
+/// the registry is refreshed. Returns the registration time the
+/// response renders. No audit: app mutations were never audited.
+pub(crate) async fn create_integration_app(
+    s: &AppState,
+    app: &crate::integration_apps::IntegrationApp,
+) -> Result<String, ApiError> {
+    let now = auth::now();
+    match integration_db::insert_app(&s.pool, &integration_new_app(app), &now).await? {
+        integration_db::InsertAppOutcome::Inserted => {}
+        integration_db::InsertAppOutcome::DuplicateId => {
+            return Err(ApiError(StatusCode::CONFLICT, "duplicate_app"));
+        }
+        integration_db::InsertAppOutcome::DuplicateHost => {
+            return Err(ApiError(StatusCode::CONFLICT, "duplicate_host"));
+        }
+    }
+    refresh_registry(s).await?;
+    Ok(now)
+}
+
+/// Replace an app's host and templates, through the apply path.
+/// The id itself is immutable and comes from the path; a template
+/// the new list omits is gone, and a key scoped to it stops
+/// authenticating. Returns the row's original registration time.
+/// No audit: app mutations were never audited.
+pub(crate) async fn update_integration_app(
+    s: &AppState,
+    id: &str,
+    app: &crate::integration_apps::IntegrationApp,
+) -> Result<String, ApiError> {
+    let new_app = integration_new_app(app);
+    match integration_db::replace_app(&s.pool, id, &app.host, &new_app.templates, &auth::now())
+        .await?
+    {
+        integration_db::ReplaceAppOutcome::Replaced { created_at } => {
+            refresh_registry(s).await?;
+            Ok(created_at)
+        }
+        integration_db::ReplaceAppOutcome::NotFound => {
+            Err(ApiError(StatusCode::NOT_FOUND, "unknown_app"))
+        }
+        integration_db::ReplaceAppOutcome::DuplicateHost => {
+            Err(ApiError(StatusCode::CONFLICT, "duplicate_host"))
+        }
+    }
+}
+
+/// Delete an app, through the apply path: refused while any key
+/// for the app is still live (not revoked and not expired). The
+/// repository decides that inside its transaction; the registry is
+/// refreshed after the delete commits. No audit: app mutations were
+/// never audited.
+pub(crate) async fn delete_integration_app(s: &AppState, id: &str) -> Result<(), ApiError> {
+    match integration_db::delete_app(&s.pool, id, &auth::now()).await? {
+        integration_db::DeleteAppOutcome::Deleted => {
+            refresh_registry(s).await?;
+            Ok(())
+        }
+        integration_db::DeleteAppOutcome::NotFound => {
+            Err(ApiError(StatusCode::NOT_FOUND, "unknown_app"))
+        }
+        integration_db::DeleteAppOutcome::HasActiveKeys => {
+            Err(ApiError(StatusCode::CONFLICT, "app_has_active_keys"))
+        }
+    }
+}
+
+/// A minted key, with the secret and the stored values the response
+/// renders. The secret exists only here and in the one response:
+/// the database holds the hash.
+pub(crate) struct CreatedIntegrationKey {
+    pub(crate) key_id: String,
+    pub(crate) app: String,
+    pub(crate) secret: String,
+    pub(crate) expires_at: String,
+    pub(crate) daily_limit: u32,
+    pub(crate) scopes: Vec<String>,
+}
+
+/// Mint an integration key, through the apply path: snapshot the
+/// registry, decide purely (the app must exist in the snapshot;
+/// omitted scopes default to every scope the app may hold; the
+/// scope list must be non-empty, unique, allowed for this app, and
+/// hold at least one template scope), mint through the shared CLI
+/// minting logic (whose repository transaction refuses the mint
+/// when the app was deleted after the snapshot), read the stored
+/// row back, audit last. The handler already checked the slug
+/// shape and the limits range; the rest is decided here.
+pub(crate) async fn create_integration_key(
+    s: &AppState,
+    u: &CurrentUser,
+    app_id: &str,
+    expires_days: u32,
+    daily_limit: u32,
+    scopes: Option<Vec<String>>,
+) -> Result<CreatedIntegrationKey, ApiError> {
+    // One snapshot for the whole orchestrator: the registry cannot
+    // change under the checks below, so the gate and the mint agree.
+    let apps = s.registry.read().await.clone();
+    let Some(app) = crate::integration_apps::app(&apps, app_id) else {
+        return Err(ApiError(StatusCode::BAD_REQUEST, "unsupported_app"));
+    };
+    let scopes = match scopes {
+        Some(scopes) => {
+            if scopes.is_empty() {
+                return Err(ApiError(StatusCode::BAD_REQUEST, "invalid_scopes"));
+            }
+            scopes
+        }
+        None => app.all_scopes(),
+    };
+    // Validate before minting so a bad scope answers 400 with a clear
+    // code; `issue` re-checks everything, so the rules live in one place.
+    let mut seen = std::collections::HashSet::new();
+    if scopes.len() > 4
+        || scopes.iter().any(|scope| {
+            !seen.insert(scope) || !crate::integration_apps::scope_allowed(&apps, app_id, scope)
+        })
+        || !scopes
+            .iter()
+            .any(|scope| scope.starts_with("email:template:"))
+    {
+        return Err(ApiError(StatusCode::BAD_REQUEST, "invalid_scopes"));
+    }
+    let generated = crate::integration_keys::issue(
+        &s.pool,
+        &apps,
+        app_id,
+        &scopes.join(","),
+        expires_days,
+        daily_limit,
+    )
+    .await
+    .map_err(|err| match err {
+        "unsupported_app" => ApiError(StatusCode::BAD_REQUEST, "unsupported_app"),
+        "invalid_limits" => ApiError(StatusCode::BAD_REQUEST, "invalid_limits"),
+        "invalid_scopes" => ApiError(StatusCode::BAD_REQUEST, "invalid_scopes"),
+        _ => ApiError(StatusCode::INTERNAL_SERVER_ERROR, "internal_error"),
+    })?;
+    // Read the stored row back so the response carries exactly what was
+    // stored (expiry and scopes), never a recomputed copy.
+    let (expires_at, scopes_json) = integration_db::load_key_row(&s.pool, &generated.key_id)
+        .await?
+        .ok_or(ApiError(
+            StatusCode::INTERNAL_SERVER_ERROR,
+            "internal_error",
+        ))?;
+    let stored_scopes: Vec<String> = serde_json::from_str(&scopes_json)
+        .map_err(|_| ApiError(StatusCode::INTERNAL_SERVER_ERROR, "internal_error"))?;
+    // The secret is returned in this one response only; the trail
+    // records the key id and the app, never the secret.
+    audit::record(
+        &s.pool,
+        Some(&u.user_id),
+        &u.email,
+        audit::KEY_CREATE,
+        Some("integration_key"),
+        Some(&generated.key_id),
+        json!({"app": app_id, "daily_limit": daily_limit, "expires_days": expires_days}),
+        Some(&u.ip),
+    )
+    .await;
+    Ok(CreatedIntegrationKey {
+        key_id: generated.key_id,
+        app: app_id.to_string(),
+        secret: generated.token,
+        expires_at,
+        daily_limit,
+        scopes: stored_scopes,
+    })
+}
+
+/// Revoke an integration key, through the apply path: the handler
+/// already checked the key-id shape; the repository decides
+/// existence and liveness, the shared revoke writes the row, audit
+/// last. Returns the owning app id the response renders.
+pub(crate) async fn revoke_integration_key(
+    s: &AppState,
+    u: &CurrentUser,
+    key_id: &str,
+) -> Result<String, ApiError> {
+    let row = integration_db::load_key(&s.pool, key_id).await?;
+    let Some((app_id, status)) = row else {
+        return Err(ApiError(StatusCode::NOT_FOUND, "not_found"));
+    };
+    if status != "active" {
+        return Err(ApiError(StatusCode::CONFLICT, "key_not_active"));
+    }
+    crate::integration_keys::revoke(&s.pool, key_id)
+        .await
+        .map_err(|err| match err {
+            "invalid_key_id" => ApiError(StatusCode::BAD_REQUEST, "invalid_key_id"),
+            _ => ApiError(StatusCode::CONFLICT, "key_not_active"),
+        })?;
+    audit::record(
+        &s.pool,
+        Some(&u.user_id),
+        &u.email,
+        audit::KEY_REVOKE,
+        Some("integration_key"),
+        Some(key_id),
+        json!({"app_id": app_id}),
+        Some(&u.ip),
+    )
+    .await;
+    Ok(app_id)
 }

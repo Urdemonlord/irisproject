@@ -482,34 +482,7 @@ pub(crate) async fn revoke_integration_key(
     if !crate::integration_keys::valid_key_id(&key_id) {
         return Err(ApiError(StatusCode::BAD_REQUEST, "invalid_key_id"));
     }
-    let row: Option<(String, String)> =
-        sqlx::query_as("SELECT app_id, status FROM integration_keys WHERE key_id=?")
-            .bind(&key_id)
-            .fetch_optional(&s.pool)
-            .await?;
-    let Some((app_id, status)) = row else {
-        return Err(ApiError(StatusCode::NOT_FOUND, "not_found"));
-    };
-    if status != "active" {
-        return Err(ApiError(StatusCode::CONFLICT, "key_not_active"));
-    }
-    crate::integration_keys::revoke(&s.pool, &key_id)
-        .await
-        .map_err(|err| match err {
-            "invalid_key_id" => ApiError(StatusCode::BAD_REQUEST, "invalid_key_id"),
-            _ => ApiError(StatusCode::CONFLICT, "key_not_active"),
-        })?;
-    crate::audit::record(
-        &s.pool,
-        Some(&u.user_id),
-        &u.email,
-        crate::audit::KEY_REVOKE,
-        Some("integration_key"),
-        Some(&key_id),
-        json!({"app_id": app_id}),
-        Some(&u.ip),
-    )
-    .await;
+    let app_id = crate::apply::revoke_integration_key(&s, &u, &key_id).await?;
     Ok(Json(json!({ "key_id": key_id, "app_id": app_id, "status": "revoked" })).into_response())
 }
 
@@ -548,94 +521,24 @@ pub(crate) async fn create_integration_key(
     if !(1..=365).contains(&body.expires_days) || !(1..=10_000).contains(&body.daily_limit) {
         return Err(ApiError(StatusCode::BAD_REQUEST, "invalid_limits"));
     }
-    // One snapshot for the whole handler: the registry cannot change
-    // under the checks below, so the gate and the mint agree.
-    let apps = s.registry.read().await.clone();
-    let Some(app) = crate::integration_apps::app(&apps, &body.app) else {
-        return Err(ApiError(StatusCode::BAD_REQUEST, "unsupported_app"));
-    };
-    let scopes = match body.scopes {
-        Some(scopes) => {
-            if scopes.is_empty() {
-                return Err(ApiError(StatusCode::BAD_REQUEST, "invalid_scopes"));
-            }
-            scopes
-        }
-        None => app.all_scopes(),
-    };
-    // Validate before minting so a bad scope answers 400 with a clear
-    // code; `issue` re-checks everything, so the rules live in one place.
-    let mut seen = std::collections::HashSet::new();
-    if scopes.len() > 4
-        || scopes.iter().any(|scope| {
-            !seen.insert(scope) || !crate::integration_apps::scope_allowed(&apps, &body.app, scope)
-        })
-        || !scopes
-            .iter()
-            .any(|scope| scope.starts_with("email:template:"))
-    {
-        return Err(ApiError(StatusCode::BAD_REQUEST, "invalid_scopes"));
-    }
-    let generated = crate::integration_keys::issue(
-        &s.pool,
-        &apps,
+    let key = crate::apply::create_integration_key(
+        &s,
+        &u,
         &body.app,
-        &scopes.join(","),
         body.expires_days,
         body.daily_limit,
+        body.scopes,
     )
-    .await
-    .map_err(|err| match err {
-        "unsupported_app" => ApiError(StatusCode::BAD_REQUEST, "unsupported_app"),
-        "invalid_limits" => ApiError(StatusCode::BAD_REQUEST, "invalid_limits"),
-        "invalid_scopes" => ApiError(StatusCode::BAD_REQUEST, "invalid_scopes"),
-        _ => ApiError(StatusCode::INTERNAL_SERVER_ERROR, "internal_error"),
-    })?;
-    // Read the stored row back so the response carries exactly what was
-    // stored (expiry and scopes), never a recomputed copy.
-    let row: Option<(String, String)> =
-        sqlx::query_as("SELECT expires_at, scopes_json FROM integration_keys WHERE key_id=?")
-            .bind(&generated.key_id)
-            .fetch_optional(&s.pool)
-            .await?;
-    let (expires_at, scopes_json) = row.ok_or(ApiError(
-        StatusCode::INTERNAL_SERVER_ERROR,
-        "internal_error",
-    ))?;
-    let stored_scopes: Vec<String> = serde_json::from_str(&scopes_json)
-        .map_err(|_| ApiError(StatusCode::INTERNAL_SERVER_ERROR, "internal_error"))?;
-    // The secret is returned in this one response only; the trail
-    // records the key id and the app, never the secret.
-    crate::audit::record(
-        &s.pool,
-        Some(&u.user_id),
-        &u.email,
-        crate::audit::KEY_CREATE,
-        Some("integration_key"),
-        Some(&generated.key_id),
-        json!({"app": body.app, "daily_limit": body.daily_limit, "expires_days": body.expires_days}),
-        Some(&u.ip),
-    )
-    .await;
+    .await?;
     Ok(Json(json!({
-        "key_id": generated.key_id,
-        "app": body.app,
-        "secret": generated.token,
-        "expires_at": expires_at,
-        "daily_limit": body.daily_limit,
-        "scopes": stored_scopes,
+        "key_id": key.key_id,
+        "app": key.app,
+        "secret": key.secret,
+        "expires_at": key.expires_at,
+        "daily_limit": key.daily_limit,
+        "scopes": key.scopes,
     }))
     .into_response())
-}
-
-/// Refresh the in-memory registry from the database after an app
-/// mutation, so the send path and key creation see the change at
-/// once with no restart. Called after the database write commits;
-/// a failure here is a 500, never a silent stale registry.
-async fn refresh_registry(s: &crate::AppState) -> Result<(), ApiError> {
-    let apps = crate::integration_apps::load_apps(&s.pool).await?;
-    *s.registry.write().await = apps;
-    Ok(())
 }
 
 fn integration_app_json(
@@ -745,43 +648,7 @@ pub(crate) async fn create_integration_app(
     require_admin(&s.config, &u.email)?;
     let app = integration_app_from(body.id, body.host, body.templates);
     crate::integration_apps::validate_app(&app).map_err(app_validation_error)?;
-    let now = auth::now();
-    let mut tx = s.pool.begin_with("BEGIN IMMEDIATE").await?;
-    let id_taken: Option<String> = sqlx::query_scalar("SELECT id FROM integration_apps WHERE id=?")
-        .bind(&app.id)
-        .fetch_optional(&mut *tx)
-        .await?;
-    if id_taken.is_some() {
-        return Err(ApiError(StatusCode::CONFLICT, "duplicate_app"));
-    }
-    let host_taken: Option<String> =
-        sqlx::query_scalar("SELECT id FROM integration_apps WHERE host=?")
-            .bind(&app.host)
-            .fetch_optional(&mut *tx)
-            .await?;
-    if host_taken.is_some() {
-        return Err(ApiError(StatusCode::CONFLICT, "duplicate_host"));
-    }
-    sqlx::query("INSERT INTO integration_apps (id, host, created_at) VALUES (?,?,?)")
-        .bind(&app.id)
-        .bind(&app.host)
-        .bind(&now)
-        .execute(&mut *tx)
-        .await?;
-    for template in &app.templates {
-        sqlx::query(
-            "INSERT INTO integration_app_templates (app_id, template_id, subject, intro, closing) VALUES (?,?,?,?,?)",
-        )
-        .bind(&app.id)
-        .bind(&template.id)
-        .bind(&template.subject)
-        .bind(&template.intro)
-        .bind(&template.closing)
-        .execute(&mut *tx)
-        .await?;
-    }
-    tx.commit().await?;
-    refresh_registry(&s).await?;
+    let now = crate::apply::create_integration_app(&s, &app).await?;
     Ok((StatusCode::CREATED, Json(integration_app_json(&app, &now))).into_response())
 }
 
@@ -799,51 +666,7 @@ pub(crate) async fn update_integration_app(
     require_admin(&s.config, &u.email)?;
     let app = integration_app_from(id.clone(), body.host, body.templates);
     crate::integration_apps::validate_app(&app).map_err(app_validation_error)?;
-    let mut tx = s.pool.begin_with("BEGIN IMMEDIATE").await?;
-    let exists: Option<String> = sqlx::query_scalar("SELECT id FROM integration_apps WHERE id=?")
-        .bind(&id)
-        .fetch_optional(&mut *tx)
-        .await?;
-    if exists.is_none() {
-        return Err(ApiError(StatusCode::NOT_FOUND, "unknown_app"));
-    }
-    let host_taken: Option<String> =
-        sqlx::query_scalar("SELECT id FROM integration_apps WHERE host=? AND id<>?")
-            .bind(&app.host)
-            .bind(&id)
-            .fetch_optional(&mut *tx)
-            .await?;
-    if host_taken.is_some() {
-        return Err(ApiError(StatusCode::CONFLICT, "duplicate_host"));
-    }
-    sqlx::query("UPDATE integration_apps SET host=? WHERE id=?")
-        .bind(&app.host)
-        .bind(&id)
-        .execute(&mut *tx)
-        .await?;
-    sqlx::query("DELETE FROM integration_app_templates WHERE app_id=?")
-        .bind(&id)
-        .execute(&mut *tx)
-        .await?;
-    for template in &app.templates {
-        sqlx::query(
-            "INSERT INTO integration_app_templates (app_id, template_id, subject, intro, closing) VALUES (?,?,?,?,?)",
-        )
-        .bind(&id)
-        .bind(&template.id)
-        .bind(&template.subject)
-        .bind(&template.intro)
-        .bind(&template.closing)
-        .execute(&mut *tx)
-        .await?;
-    }
-    tx.commit().await?;
-    refresh_registry(&s).await?;
-    let created_at: String =
-        sqlx::query_scalar("SELECT created_at FROM integration_apps WHERE id=?")
-            .bind(&id)
-            .fetch_one(&s.pool)
-            .await?;
+    let created_at = crate::apply::update_integration_app(&s, &id, &app).await?;
     Ok(Json(integration_app_json(&app, &created_at)).into_response())
 }
 
@@ -859,31 +682,7 @@ pub(crate) async fn delete_integration_app(
     Path(id): Path<String>,
 ) -> ApiResult {
     require_admin(&s.config, &u.email)?;
-    let mut tx = s.pool.begin_with("BEGIN IMMEDIATE").await?;
-    let exists: Option<String> = sqlx::query_scalar("SELECT id FROM integration_apps WHERE id=?")
-        .bind(&id)
-        .fetch_optional(&mut *tx)
-        .await?;
-    if exists.is_none() {
-        return Err(ApiError(StatusCode::NOT_FOUND, "unknown_app"));
-    }
-    let active_keys: i64 = sqlx::query_scalar(
-        "SELECT COUNT(*) FROM integration_keys WHERE app_id=? AND status='active' AND (expires_at IS NULL OR expires_at>?)",
-    )
-    .bind(&id)
-    .bind(auth::now())
-    .fetch_optional(&mut *tx)
-    .await?
-    .unwrap_or(0);
-    if active_keys > 0 {
-        return Err(ApiError(StatusCode::CONFLICT, "app_has_active_keys"));
-    }
-    sqlx::query("DELETE FROM integration_apps WHERE id=?")
-        .bind(&id)
-        .execute(&mut *tx)
-        .await?;
-    tx.commit().await?;
-    refresh_registry(&s).await?;
+    crate::apply::delete_integration_app(&s, &id).await?;
     Ok(Json(json!({ "id": id, "deleted": true })).into_response())
 }
 
@@ -1533,6 +1332,12 @@ mod tests {
     #[tokio::test]
     async fn admin_creates_a_key_and_the_secret_is_shown_once_only() {
         let s = test_state(vec!["admin@example.test".into()]).await;
+        // The mint's EXISTS guard needs the app row in the database,
+        // not just in the in-memory registry: seed the example
+        // registry the way startup does.
+        crate::integration_apps::seed_registry(&s.pool, None)
+            .await
+            .unwrap();
         let resp = create_integration_key(
             State(s.clone()),
             Extension(admin()),
@@ -1965,6 +1770,11 @@ mod tests {
     #[tokio::test]
     async fn same_app_may_hold_several_active_keys() {
         let s = test_state(vec!["admin@example.test".into()]).await;
+        // Same as the key-creation test above: the mint's EXISTS
+        // guard needs the app row in the database.
+        crate::integration_apps::seed_registry(&s.pool, None)
+            .await
+            .unwrap();
         let mut ids = Vec::new();
         for _ in 0..2 {
             let resp = create_integration_key(
