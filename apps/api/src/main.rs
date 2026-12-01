@@ -3257,7 +3257,7 @@ mod handler_integration_tests {
         assert_eq!(send_count(&s.pool).await, 0);
         let id = v["id"].as_str().unwrap();
         make_due(&s.pool, id).await;
-        crate::pending_sends::sweep_once(&s).await.unwrap();
+        crate::apply::sweep_pending_sends(&s).await.unwrap();
         assert_eq!(jmap.relay_calls.load(Ordering::SeqCst), 1);
         assert_eq!(send_count(&s.pool).await, 1);
         let gone: Option<String> = sqlx::query_scalar("SELECT id FROM pending_sends WHERE id=?")
@@ -3290,7 +3290,7 @@ mod handler_integration_tests {
         assert_eq!(send_count(&s.pool).await, 0);
         let id = v["id"].as_str().unwrap();
         make_due(&s.pool, id).await;
-        crate::pending_sends::sweep_once(&s).await.unwrap();
+        crate::apply::sweep_pending_sends(&s).await.unwrap();
         assert_eq!(jmap.relay_calls.load(Ordering::SeqCst), 1);
         assert_eq!(send_count(&s.pool).await, 1);
         let gone: Option<String> = sqlx::query_scalar("SELECT id FROM pending_sends WHERE id=?")
@@ -3315,7 +3315,7 @@ mod handler_integration_tests {
         assert_eq!(send_count(&s.pool).await, SENDS_PER_HOUR);
         let id = v["id"].as_str().unwrap();
         make_due(&s.pool, id).await;
-        crate::pending_sends::sweep_once(&s).await.unwrap();
+        crate::apply::sweep_pending_sends(&s).await.unwrap();
         assert_eq!(jmap.relay_calls.load(Ordering::SeqCst), 0);
         assert!(jmap.requests.lock().unwrap().is_empty());
         assert_eq!(send_count(&s.pool).await, SENDS_PER_HOUR);
@@ -3338,7 +3338,7 @@ mod handler_integration_tests {
         assert_eq!(jmap.relay_calls.load(Ordering::SeqCst), 0);
         let id = v["id"].as_str().unwrap();
         make_due(&s.pool, id).await;
-        crate::pending_sends::sweep_once(&s).await.unwrap();
+        crate::apply::sweep_pending_sends(&s).await.unwrap();
         assert_eq!(jmap.relay_calls.load(Ordering::SeqCst), 0);
         assert_eq!(send_count(&s.pool).await, 1);
         let gone: Option<String> = sqlx::query_scalar("SELECT id FROM pending_sends WHERE id=?")

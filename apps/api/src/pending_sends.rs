@@ -2,7 +2,7 @@
 //! before the background sweeper dispatches it, so the web can offer Undo.
 //!
 //! The request handler only validates and queues; delivery happens in
-//! `sweep_once`, which runs every second in-process. The pending row
+//! `sweep_pending_sends`, which runs every second in-process. The pending row
 //! carries the validated compose request as JSON plus the user's mail
 //! credential sealed with the server secret alone (the sweeper has no
 //! session token to open a session-sealed credential with). The row is
@@ -14,123 +14,20 @@
 //! restart. The relay and JMAP have no idempotency key for user compose
 //! sends, so that window cannot be closed here; it is one DELETE
 //! statement wide.
-use crate::{
-    compose::{self, ComposeBody},
-    ApiError, ApiResult, AppState, Creds, CurrentUser, S,
-};
+//!
+//! The writes live in the Sending apply path (`apply.rs`) over the
+//! `sending` repository (`crates/database`): this module only holds
+//! the undo handler, the sweeper loop, and the tests.
+use crate::{ApiError, ApiResult, AppState, CurrentUser, S};
 use axum::{
     extract::{Path, State},
     http::StatusCode,
     response::IntoResponse,
     Extension,
 };
-use chrono::{Duration, SecondsFormat, Utc};
-use iris_auth as auth;
-use iris_mail::MailError;
 use std::sync::Arc;
 
-/// How long a queued send waits before the sweeper may dispatch it.
-pub(crate) const UNDO_WINDOW_SECS: i64 = 10;
 const SWEEP_INTERVAL_SECS: u64 = 1;
-/// How long a failed dispatch keeps retrying before it is marked failed.
-const RETRY_WINDOW_SECS: i64 = 3600;
-/// Longest pause between retries (backoff is 5s per attempt, capped here).
-const MAX_BACKOFF_SECS: i64 = 300;
-/// Stored failure reasons are capped like the integration error column.
-const MAX_ERROR_CHARS: usize = 500;
-const SWEEP_BATCH: i64 = 100;
-
-fn ts(t: chrono::DateTime<Utc>) -> String {
-    t.to_rfc3339_opts(SecondsFormat::Secs, true)
-}
-
-pub(crate) struct Queued {
-    pub(crate) id: String,
-    pub(crate) send_at: String,
-}
-
-/// Persist a validated compose request for the undo window. The caller
-/// (the send handler) already validated the request and checked the
-/// external-sending gate; the hourly cap is enforced at dispatch time.
-/// `from` and `creds` are the sending mailbox's own address and app
-/// password, so a queued send from a linked mailbox dispatches as that
-/// mailbox even after the session that queued it is gone (the credential
-/// is sealed with the server secret alone, like the primary's).
-pub(crate) async fn queue(
-    s: &AppState,
-    u: &CurrentUser,
-    mailbox_id: &str,
-    account: &str,
-    from: &str,
-    creds: &Creds,
-    body: ComposeBody,
-) -> Result<Queued, ApiError> {
-    let now = Utc::now();
-    let send_at = now + Duration::seconds(UNDO_WINDOW_SECS);
-    let id = uuid::Uuid::new_v4().to_string();
-    let payload = serde_json::to_string(&body)
-        .map_err(|_| ApiError(StatusCode::INTERNAL_SERVER_ERROR, "database_unavailable"))?;
-    sqlx::query(
-        "INSERT INTO pending_sends (id,user_id,mailbox_id,account_id,email,payload,credential_sealed,send_at,retry_until,created_at) \
-         VALUES (?,?,?,?,?,?,?,?,?,?)",
-    )
-    .bind(&id)
-    .bind(&u.user_id)
-    .bind(mailbox_id)
-    .bind(account)
-    .bind(from)
-    .bind(&payload)
-    .bind(auth::seal_server(&s.config.session_secret, &creds.pass))
-    .bind(ts(send_at))
-    .bind(ts(send_at + Duration::seconds(RETRY_WINDOW_SECS)))
-    .bind(ts(now))
-    .execute(&s.pool)
-    .await?;
-    Ok(Queued {
-        id,
-        send_at: ts(send_at),
-    })
-}
-
-enum UndoOutcome {
-    Cancelled,
-    AlreadySent,
-    Unknown,
-}
-
-async fn cancel_row(
-    pool: &sqlx::SqlitePool,
-    user_id: &str,
-    mailbox_id: &str,
-    id: &str,
-) -> Result<UndoOutcome, sqlx::Error> {
-    // A failed row never sent anything, so deleting it still honors the undo.
-    let deleted = sqlx::query(
-        "DELETE FROM pending_sends WHERE id=? AND user_id=? AND mailbox_id=? AND status IN ('pending','failed')",
-    )
-    .bind(id)
-    .bind(user_id)
-    .bind(mailbox_id)
-    .execute(pool)
-    .await?;
-    if deleted.rows_affected() > 0 {
-        return Ok(UndoOutcome::Cancelled);
-    }
-    // Still here: either gone (already dispatched) or claimed for sending
-    // right now, in which case it is too late to stop it.
-    let status: Option<String> = sqlx::query_scalar(
-        "SELECT status FROM pending_sends WHERE id=? AND user_id=? AND mailbox_id=?",
-    )
-    .bind(id)
-    .bind(user_id)
-    .bind(mailbox_id)
-    .fetch_optional(pool)
-    .await?;
-    match status.as_deref() {
-        Some("sending") => Ok(UndoOutcome::AlreadySent),
-        _ => Ok(UndoOutcome::Unknown),
-    }
-}
 
 /// DELETE /api/v1/mailboxes/:mailbox_id/pending-sends/:id, undo a send
 /// inside the window. 204 when the send is cancelled, 409 when it is
@@ -141,221 +38,26 @@ pub(crate) async fn undo(
     Extension(u): Extension<CurrentUser>,
     Path((mailbox_id, id)): Path<(String, String)>,
 ) -> ApiResult {
-    match cancel_row(&s.pool, &u.user_id, &mailbox_id, &id).await? {
-        UndoOutcome::Cancelled => Ok(StatusCode::NO_CONTENT.into_response()),
-        UndoOutcome::AlreadySent => Err(ApiError(StatusCode::CONFLICT, "already_sent")),
-        UndoOutcome::Unknown => Err(ApiError(StatusCode::NOT_FOUND, "unknown_pending_send")),
+    match crate::apply::undo_pending_send(&s, &u, &mailbox_id, &id).await? {
+        crate::apply::UndoOutcome::Cancelled => Ok(StatusCode::NO_CONTENT.into_response()),
+        crate::apply::UndoOutcome::AlreadySent => {
+            Err(ApiError(StatusCode::CONFLICT, "already_sent"))
+        }
+        crate::apply::UndoOutcome::Unknown => {
+            Err(ApiError(StatusCode::NOT_FOUND, "unknown_pending_send"))
+        }
     }
 }
 
-/// Rows left `sending` by a previous process (crash between delivery and
-/// row delete) go back to the queue: a stuck row would silently drop a
-/// send, while a re-dispatch is the same at-least-once window the claim
-/// already has. Runs once at startup; one process serves this API, so no
-/// other sweeper can hold a live claim while this reset runs.
-pub(crate) async fn reset_stuck_claims(pool: &sqlx::SqlitePool) -> Result<(), sqlx::Error> {
-    sqlx::query(
-        "UPDATE pending_sends SET status='pending', next_try_at=NULL WHERE status='sending'",
-    )
-    .execute(pool)
-    .await?;
-    Ok(())
-}
-
 pub(crate) async fn run(s: Arc<AppState>) {
-    if let Err(e) = reset_stuck_claims(&s.pool).await {
-        tracing::warn!("pending sends reset: {e}");
+    if let Err(e) = crate::apply::reset_stuck_claims(&s).await {
+        tracing::warn!("pending sends reset: {} {}", e.0, e.1);
     }
     let mut tick = tokio::time::interval(std::time::Duration::from_secs(SWEEP_INTERVAL_SECS));
     loop {
         tick.tick().await;
-        if let Err(e) = sweep_once(&s).await {
+        if let Err(e) = crate::apply::sweep_pending_sends(&s).await {
             tracing::warn!("pending sends sweep: {e}");
-        }
-    }
-}
-
-/// One sweep: fail rows past their retry deadline, then dispatch every
-/// due row. Past-due rows dispatch on the next sweep after a restart,
-/// which is what makes the queue survive one.
-pub(crate) async fn sweep_once(s: &AppState) -> anyhow::Result<()> {
-    let now = Utc::now();
-    sqlx::query(
-        "UPDATE pending_sends SET status='failed', error='retry_expired' WHERE status='pending' AND retry_until<=?",
-    )
-    .bind(ts(now))
-    .execute(&s.pool)
-    .await?;
-    let due: Vec<String> = sqlx::query_scalar(
-        "SELECT id FROM pending_sends WHERE status='pending' AND send_at<=? AND (next_try_at IS NULL OR next_try_at<=?) ORDER BY send_at LIMIT ?",
-    )
-    .bind(ts(now))
-    .bind(ts(now))
-    .bind(SWEEP_BATCH)
-    .fetch_all(&s.pool)
-    .await?;
-    for id in due {
-        dispatch_one(s, &id).await;
-    }
-    Ok(())
-}
-
-async fn mark_failed(pool: &sqlx::SqlitePool, id: &str, error: &str) {
-    let capped: String = error.chars().take(MAX_ERROR_CHARS).collect();
-    let _ = sqlx::query("UPDATE pending_sends SET status='failed', error=? WHERE id=?")
-        .bind(capped)
-        .bind(id)
-        .execute(pool)
-        .await;
-}
-
-async fn defer(pool: &sqlx::SqlitePool, id: &str, attempts: i64) {
-    let delay = (5 * attempts).min(MAX_BACKOFF_SECS);
-    let _ = sqlx::query("UPDATE pending_sends SET status='pending', next_try_at=? WHERE id=?")
-        .bind(ts(Utc::now() + Duration::seconds(delay)))
-        .bind(id)
-        .execute(pool)
-        .await;
-}
-
-type PendingRow = (
-    String, // id
-    String, // user_id
-    String, // mailbox_id
-    String, // account_id
-    String, // email
-    String, // payload
-    String, // credential_sealed
-    i64,    // attempts
-);
-
-/// Claim one row and dispatch it. The claim is a conditional UPDATE, so
-/// two sweeps racing the same row cannot both send it.
-async fn dispatch_one(s: &AppState, id: &str) {
-    let claimed = sqlx::query(
-        "UPDATE pending_sends SET status='sending', attempts=attempts+1, next_try_at=NULL WHERE id=? AND status='pending'",
-    )
-    .bind(id)
-    .execute(&s.pool)
-    .await;
-    let Ok(claimed) = claimed else { return };
-    if claimed.rows_affected() == 0 {
-        return;
-    }
-    let row: Option<PendingRow> = sqlx::query_as(
-        "SELECT id,user_id,mailbox_id,account_id,email,payload,credential_sealed,attempts FROM pending_sends WHERE id=?",
-    )
-    .bind(id)
-    .fetch_optional(&s.pool)
-    .await
-    .ok()
-    .flatten();
-    let Some(row) = row else { return };
-    if let Err(reason) = deliver(s, &row).await {
-        tracing::warn!("pending send {} failed: {reason}", row.0);
-    }
-}
-
-/// Deliver one claimed row through the same code path an immediate send
-/// used to take: hourly cap first, then the relay for other domains
-/// (with the Sent copy filed afterwards) or JMAP submission for local
-/// domains. Returns the failure reason for the log; the row state was
-/// already set. Only a permanent refusal marks the row failed; anything
-/// else goes back to pending for another try until the retry deadline.
-async fn deliver(s: &AppState, row: &PendingRow) -> Result<(), String> {
-    let (id, user_id, _mailbox_id, account_id, email, payload, sealed, attempts) = row;
-    let Some(pass) = auth::open_server(&s.config.session_secret, sealed) else {
-        mark_failed(&s.pool, id, "credential_unsealed").await;
-        return Err("credential_unsealed".into());
-    };
-    let Ok(body) = serde_json::from_str::<ComposeBody>(payload) else {
-        mark_failed(&s.pool, id, "payload_unreadable").await;
-        return Err("payload_unreadable".into());
-    };
-    // The row carries the sending mailbox's own address and sealed app
-    // password (see `queue`): the sweeper rebuilds the sender from the
-    // row alone, so a linked mailbox's queued send still goes out as
-    // that mailbox. No session exists here, hence the empty session fields.
-    let user = CurrentUser {
-        user_id: user_id.clone(),
-        email: email.clone(),
-        creds: Creds {
-            user: email.clone(),
-            pass,
-        },
-        session_id: String::new(),
-        session_token: String::new(),
-        ip: String::new(),
-        mailbox_creds: Vec::new(),
-    };
-    let Ok((c, draft)) = compose::build(&user.email, body) else {
-        mark_failed(&s.pool, id, "payload_invalid").await;
-        return Err("payload_invalid".into());
-    };
-    match compose::reserve_send_slot(&s.pool, user_id).await {
-        Ok(true) => {}
-        Ok(false) => {
-            defer(&s.pool, id, *attempts).await;
-            return Err("too_many_sends".into());
-        }
-        Err(e) => {
-            defer(&s.pool, id, *attempts).await;
-            return Err(e.to_string());
-        }
-    }
-    let external = compose::first_external(s, &c).is_some();
-    let sent = match (&s.relay, external) {
-        // Other domains go out through the relay (it also delivers our
-        // local recipients via MX); the copy for Sent is filed afterwards.
-        // A failed copy doesn't undo a sent message.
-        (Some(relay), true) => match relay.send(&c).await {
-            Ok(_) => {
-                if let Err(e) = s
-                    .jmap
-                    .store_sent(
-                        &user.creds.user,
-                        &user.creds.pass,
-                        account_id,
-                        &c,
-                        draft.as_deref(),
-                    )
-                    .await
-                {
-                    tracing::error!(
-                        "pending send {id} delivered via relay but Sent copy failed: {e}"
-                    );
-                }
-                Ok(())
-            }
-            Err(e) => Err(e),
-        },
-        _ => {
-            s.jmap
-                .send(
-                    &user.creds.user,
-                    &user.creds.pass,
-                    account_id,
-                    &c,
-                    draft.as_deref(),
-                )
-                .await
-        }
-    };
-    match sent {
-        Ok(()) => {
-            let _ = sqlx::query("DELETE FROM pending_sends WHERE id=?")
-                .bind(id)
-                .execute(&s.pool)
-                .await;
-            Ok(())
-        }
-        Err(MailError::Rejected(detail)) => {
-            mark_failed(&s.pool, id, &detail).await;
-            Err(detail)
-        }
-        Err(e) => {
-            defer(&s.pool, id, *attempts).await;
-            Err(e.to_string())
         }
     }
 }
@@ -363,7 +65,14 @@ async fn deliver(s: &AppState, row: &PendingRow) -> Result<(), String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::{compose::ComposeBody, Creds};
+    use chrono::{Duration, SecondsFormat, Utc};
+    use iris_auth as auth;
     use iris_mail::{Relay, RelayChain, ResendClient};
+
+    fn ts(t: chrono::DateTime<Utc>) -> String {
+        t.to_rfc3339_opts(SecondsFormat::Secs, true)
+    }
 
     fn test_user() -> CurrentUser {
         CurrentUser {
@@ -528,8 +237,8 @@ mod tests {
         ))])
     }
 
-    async fn queued(state: &Arc<AppState>) -> Queued {
-        queue(
+    async fn queued(state: &Arc<AppState>) -> crate::apply::Queued {
+        crate::apply::queue_pending_send(
             state,
             &test_user(),
             "mb1",
@@ -580,7 +289,7 @@ mod tests {
         let sent_at: chrono::DateTime<Utc> =
             chrono::DateTime::parse_from_rfc3339(&row.1).unwrap().into();
         assert!(sent_at > Utc::now() + Duration::seconds(8));
-        sweep_once(&state).await.unwrap();
+        crate::apply::sweep_pending_sends(&state).await.unwrap();
         assert_eq!(
             row_status(&state.pool, &q.id).await.as_deref(),
             Some("pending")
@@ -597,7 +306,7 @@ mod tests {
             user: "bob@x.id".into(),
             pass: "app-secret-for-bob".into(),
         };
-        let q = queue(
+        let q = crate::apply::queue_pending_send(
             &state,
             &test_user(),
             "mb2",
@@ -628,7 +337,7 @@ mod tests {
         let mut html_body = body();
         html_body.html = Some("<p>Hello <b>world</b></p>".into());
         html_body.text = "Hello world".into();
-        let q = queue(
+        let q = crate::apply::queue_pending_send(
             &state,
             &test_user(),
             "mb1",
@@ -640,7 +349,7 @@ mod tests {
         .await
         .unwrap();
         set_due(&state.pool, &q.id).await;
-        sweep_once(&state).await.unwrap();
+        crate::apply::sweep_pending_sends(&state).await.unwrap();
         assert_eq!(calls(&fake), 1);
         let captured = String::from_utf8(fake.captured.lock().unwrap().clone()).unwrap();
         assert!(
@@ -669,7 +378,7 @@ mod tests {
         assert_eq!(row_status(&state.pool, &q.id).await, None);
         // Even a due sweep afterwards has nothing to send.
         set_due(&state.pool, &q.id).await;
-        sweep_once(&state).await.unwrap();
+        crate::apply::sweep_pending_sends(&state).await.unwrap();
         assert_eq!(calls(&fake), 0);
     }
 
@@ -700,7 +409,7 @@ mod tests {
         let state = state_with_relay(Some(relay_chain(&fake))).await;
         let q = queued(&state).await;
         set_due(&state.pool, &q.id).await;
-        sweep_once(&state).await.unwrap();
+        crate::apply::sweep_pending_sends(&state).await.unwrap();
         assert_eq!(calls(&fake), 1);
         let body = String::from_utf8(fake.captured.lock().unwrap().clone()).unwrap();
         assert!(body.contains("b@example.com"), "relay got: {body}");
@@ -714,7 +423,10 @@ mod tests {
         let state = state_with_relay(Some(relay_chain(&fake))).await;
         let q = queued(&state).await;
         set_due(&state.pool, &q.id).await;
-        let (a, b) = tokio::join!(sweep_once(&state), sweep_once(&state));
+        let (a, b) = tokio::join!(
+            crate::apply::sweep_pending_sends(&state),
+            crate::apply::sweep_pending_sends(&state)
+        );
         a.unwrap();
         b.unwrap();
         assert_eq!(calls(&fake), 1);
@@ -733,14 +445,14 @@ mod tests {
             .execute(&state.pool)
             .await
             .unwrap();
-        sweep_once(&state).await.unwrap();
+        crate::apply::sweep_pending_sends(&state).await.unwrap();
         assert_eq!(
             calls(&fake),
             0,
             "stuck claim is not retried by a plain sweep"
         );
-        reset_stuck_claims(&state.pool).await.unwrap();
-        sweep_once(&state).await.unwrap();
+        crate::apply::reset_stuck_claims(&state).await.unwrap();
+        crate::apply::sweep_pending_sends(&state).await.unwrap();
         assert_eq!(calls(&fake), 1);
         assert_eq!(row_status(&state.pool, &q.id).await, None);
     }
@@ -751,7 +463,7 @@ mod tests {
         let state = state_with_relay(Some(relay_chain(&fake))).await;
         let q = queued(&state).await;
         set_due(&state.pool, &q.id).await;
-        sweep_once(&state).await.unwrap();
+        crate::apply::sweep_pending_sends(&state).await.unwrap();
         assert_eq!(calls(&fake), 1);
         assert_eq!(
             row_status(&state.pool, &q.id).await.as_deref(),
@@ -787,7 +499,7 @@ mod tests {
         }
         let q = queued(&state).await;
         set_due(&state.pool, &q.id).await;
-        sweep_once(&state).await.unwrap();
+        crate::apply::sweep_pending_sends(&state).await.unwrap();
         assert_eq!(calls(&fake), 0);
         assert_eq!(
             row_status(&state.pool, &q.id).await.as_deref(),
@@ -801,7 +513,7 @@ mod tests {
         let state = state_with_relay(Some(relay_chain(&fake))).await;
         let q = queued(&state).await;
         set_due(&state.pool, &q.id).await;
-        sweep_once(&state).await.unwrap();
+        crate::apply::sweep_pending_sends(&state).await.unwrap();
         let err = undo(
             State(state.clone()),
             Extension(test_user()),
