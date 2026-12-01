@@ -26,9 +26,10 @@
 //!
 //! Pure-SQLite mutations would skip steps 3 and 5; the alias,
 //! catch-all, and linked-mailbox writes here span SQLite and the
-//! mail server, so they keep the full shape, except `unlock`, whose
-//! single-row upsert is atomic by itself and touches no shared
-//! invariant, so it takes no lock. `organize_lock` is NOT removed:
+//! mail server, so they keep the full shape. `unlock` takes the
+//! lock too: its mint, destroy of the old password, and upsert
+//! must serialize, or two concurrent unlocks orphan a live
+//! password (see `unlock_mailbox`). `organize_lock` is NOT removed:
 //! a SQLite transaction cannot cover the mail-server write (see the
 //! lock's comment in `main.rs`).
 
