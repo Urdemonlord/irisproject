@@ -275,6 +275,27 @@ pub async fn delete_pending_send(pool: &SqlitePool, id: &str) -> Result<(), Sqlx
     Ok(())
 }
 
+/// Release a won claim back to the queue: only a row still
+/// `sending` moves, so a concurrent cancel or delete cannot be
+/// undone by the release. `next_try_at` is the caller's backoff:
+/// the sweeper runs every second, so releasing without a backoff
+/// would hot-loop a row whose failure keeps recurring. Returns
+/// true when a row was released.
+pub async fn release_pending_send_claim(
+    pool: &SqlitePool,
+    id: &str,
+    next_try_at: &str,
+) -> Result<bool, SqlxError> {
+    let released = sqlx::query(
+        "UPDATE pending_sends SET status='pending', next_try_at=? WHERE id=? AND status='sending'",
+    )
+    .bind(next_try_at)
+    .bind(id)
+    .execute(pool)
+    .await?;
+    Ok(released.rows_affected() == 1)
+}
+
 /// Reserve one slot of the hourly send cap, atomically: the single
 /// INSERT is an atomic statement under SQLite's write lock, so two
 /// concurrent sends cannot both pass the cap (TOCTOU). `false`
@@ -562,6 +583,42 @@ mod tests {
         let row = load_pending_send(&pool, "c1").await.unwrap().unwrap();
         assert_eq!(row.status, "sending");
         assert_eq!(row.attempts, 1);
+    }
+
+    #[tokio::test]
+    async fn release_claim_only_moves_sending_rows() {
+        let pool = init_pool("sqlite::memory:").await.unwrap();
+        insert_pending_send(&pool, &pending_send("r1"))
+            .await
+            .unwrap();
+        // A merely pending row is untouched: no release, no next_try_at.
+        assert!(
+            !release_pending_send_claim(&pool, "r1", "2026-01-01T00:01:00+00:00")
+                .await
+                .unwrap()
+        );
+        let row = load_pending_send(&pool, "r1").await.unwrap().unwrap();
+        assert_eq!(row.status, "pending");
+        assert_eq!(row.next_try_at, None);
+        // After a won claim the same call releases it with the backoff.
+        assert!(claim_pending_send(&pool, "r1").await.unwrap());
+        assert!(
+            release_pending_send_claim(&pool, "r1", "2026-01-01T00:01:00+00:00")
+                .await
+                .unwrap()
+        );
+        let row = load_pending_send(&pool, "r1").await.unwrap().unwrap();
+        assert_eq!(row.status, "pending");
+        assert_eq!(
+            row.next_try_at.as_deref(),
+            Some("2026-01-01T00:01:00+00:00")
+        );
+        // A missing row releases nothing.
+        assert!(
+            !release_pending_send_claim(&pool, "missing", "2026-01-01T00:01:00+00:00")
+                .await
+                .unwrap()
+        );
     }
 
     #[tokio::test]

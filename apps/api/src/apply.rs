@@ -1567,17 +1567,101 @@ pub(crate) async fn sweep_pending_sends(s: &AppState) -> anyhow::Result<()> {
     Ok(())
 }
 
+/// How many times one idempotent pending-send row write is
+/// attempted, including the first try (B2). Same policy as B1's
+/// transactional outcome retry: a transient DB failure must not
+/// silently drop a dispatch step. Backoff between attempts, in
+/// milliseconds: 100ms, then 200ms.
+const ROW_UPDATE_ATTEMPTS: u32 = 3;
+const ROW_UPDATE_BACKOFF_MS: [u64; 2] = [100, 200];
+
+/// Retry one idempotent row write (B2): the defer, delete, and
+/// mark-failed UPDATEs below. Each retry is logged with what failed
+/// and the row id. When every attempt fails the last error is
+/// returned unchanged, so the caller's behaviour on exhaustion is
+/// exactly as before.
+async fn retry_row_update<F, Fut>(what: &str, id: &str, mut op: F) -> Result<(), sqlx::Error>
+where
+    F: FnMut() -> Fut,
+    Fut: std::future::Future<Output = Result<(), sqlx::Error>>,
+{
+    let mut attempt = 0u32;
+    loop {
+        attempt += 1;
+        match op().await {
+            Ok(()) => return Ok(()),
+            Err(err) if attempt < ROW_UPDATE_ATTEMPTS => {
+                tracing::warn!(
+                    pending_send_id = %id,
+                    attempt,
+                    what = %what,
+                    error = %err,
+                    "pending send row update failed, retrying"
+                );
+                tokio::time::sleep(std::time::Duration::from_millis(
+                    ROW_UPDATE_BACKOFF_MS[(attempt - 1) as usize],
+                ))
+                .await;
+            }
+            Err(err) => return Err(err),
+        }
+    }
+}
+
+/// Release a won claim back to the queue after the load failed
+/// (B2): the row is `sending` with its attempts already bumped, so
+/// without this it would sit unretried until a restart. The
+/// release carries one backoff step (5s): the sweeper runs every
+/// second, and the load may keep failing, so releasing without a
+/// delay would hot-loop. The row is unknown here (the load
+/// failed), so its attempt count cannot be read; one step is the
+/// conservative choice. Best-effort: if the release itself fails
+/// it is logged and the row waits for the startup reset like
+/// before, but visibly.
+async fn release_claim_after_load_failure(s: &AppState, id: &str) {
+    let next_try_at = crate::temp::ts(
+        chrono::Utc::now() + chrono::Duration::seconds(sending_db::backoff_delay_secs(1)),
+    );
+    match sending_db::release_pending_send_claim(&s.pool, id, &next_try_at).await {
+        Ok(true) => {}
+        Ok(false) => {
+            tracing::warn!("pending send {id} claim release affected no row");
+        }
+        Err(e) => {
+            tracing::error!("pending send {id} claim release failed: {e}");
+        }
+    }
+}
+
 /// Claim one row and dispatch it. The claim is a conditional
 /// UPDATE, so two sweeps racing the same row cannot both send it.
 async fn dispatch_pending_send(s: &AppState, id: &str) {
-    let Ok(claimed) = sending_db::claim_pending_send(&s.pool, id).await else {
-        return;
+    let claimed = match sending_db::claim_pending_send(&s.pool, id).await {
+        Ok(claimed) => claimed,
+        Err(e) => {
+            // The row is still `pending`: the next sweep retries it.
+            // Only the silence is fixed here, with a loud log (B2).
+            tracing::error!("pending send {id} claim failed: {e}");
+            return;
+        }
     };
     if !claimed {
         return;
     }
-    let Ok(Some(row)) = sending_db::load_pending_send(&s.pool, id).await else {
-        return;
+    let row = match sending_db::load_pending_send(&s.pool, id).await {
+        Ok(Some(row)) => row,
+        Ok(None) => {
+            // Cancel only deletes `pending`/`failed` rows, so a won
+            // claim cannot lose its row; if it happens anyway, warn
+            // loudly instead of failing silently (B2).
+            tracing::warn!("pending send {id} claimed but row is gone");
+            return;
+        }
+        Err(e) => {
+            tracing::error!("pending send {id} load failed after claim: {e}");
+            release_claim_after_load_failure(s, id).await;
+            return;
+        }
     };
     if let Err(reason) = deliver_pending_send(s, &row).await {
         // Capped like the reason stored in the row: a relay
@@ -1592,15 +1676,59 @@ async fn dispatch_pending_send(s: &AppState, id: &str) {
 }
 
 /// Put one claimed row back in the queue for another try, after
-/// the backoff for its attempt count.
+/// the backoff for its attempt count. The defer UPDATE itself is
+/// retried (B2): a transient DB failure used to swallow the defer
+/// and leave the row `sending` until a restart. When every attempt
+/// fails the error is logged and the row stays `sending` for the
+/// startup reset, like before but visibly. The row is NOT released
+/// without its backoff: the only pending-state that respects the
+/// backoff IS this defer, and the sweeper runs every second, so a
+/// bare release would dispatch immediately and hammer a failing
+/// relay or quota.
 async fn defer_pending_send(s: &AppState, id: &str, attempts: i64) {
     let delay = sending_db::backoff_delay_secs(attempts);
-    let _ = sending_db::defer_pending_send(
-        &s.pool,
-        id,
-        &crate::temp::ts(chrono::Utc::now() + chrono::Duration::seconds(delay)),
-    )
-    .await;
+    let next_try_at = crate::temp::ts(chrono::Utc::now() + chrono::Duration::seconds(delay));
+    if let Err(e) = retry_row_update("defer", id, || {
+        sending_db::defer_pending_send(&s.pool, id, &next_try_at)
+    })
+    .await
+    {
+        tracing::error!("pending send {id} defer failed after retries: {e}");
+    }
+}
+
+/// Mark one row failed, retrying transient DB failures; if the mark
+/// itself keeps failing, release the claim back to pending with
+/// backoff (B2) so the retry-until-deadline machine can still
+/// terminate the row instead of leaving it `sending` until a
+/// restart. The backoff bounds the re-dispatch rate: the sweeper
+/// runs every second, and a permanent refusal would otherwise spin
+/// once a second and burn a quota slot per attempt on the rejected
+/// path.
+async fn mark_failed_or_release(s: &AppState, row: &sending_db::PendingSend, reason: &str) {
+    if retry_row_update("mark_failed", &row.id, || {
+        sending_db::mark_pending_send_failed(&s.pool, &row.id, reason)
+    })
+    .await
+    .is_ok()
+    {
+        return;
+    }
+    tracing::error!(
+        "pending send {} mark_failed failed after retries, releasing claim: {}",
+        row.id,
+        sending_db::cap_error(reason)
+    );
+    let next_try_at = crate::temp::ts(
+        chrono::Utc::now()
+            + chrono::Duration::seconds(sending_db::backoff_delay_secs(row.attempts)),
+    );
+    if let Err(e) = sending_db::release_pending_send_claim(&s.pool, &row.id, &next_try_at).await {
+        tracing::error!(
+            "pending send {} claim release failed after mark_failed failure: {e}",
+            row.id
+        );
+    }
 }
 
 /// Deliver one claimed row through the same code path an immediate
@@ -1612,11 +1740,11 @@ async fn defer_pending_send(s: &AppState, id: &str, attempts: i64) {
 /// until the retry deadline.
 async fn deliver_pending_send(s: &AppState, row: &sending_db::PendingSend) -> Result<(), String> {
     let Some(pass) = auth::open_server(&s.config.session_secret, &row.credential_sealed) else {
-        let _ = sending_db::mark_pending_send_failed(&s.pool, &row.id, "credential_unsealed").await;
+        mark_failed_or_release(s, row, "credential_unsealed").await;
         return Err("credential_unsealed".into());
     };
     let Ok(body) = serde_json::from_str::<ComposeBody>(&row.payload) else {
-        let _ = sending_db::mark_pending_send_failed(&s.pool, &row.id, "payload_unreadable").await;
+        mark_failed_or_release(s, row, "payload_unreadable").await;
         return Err("payload_unreadable".into());
     };
     // The row carries the sending mailbox's own address and sealed app
@@ -1637,7 +1765,7 @@ async fn deliver_pending_send(s: &AppState, row: &sending_db::PendingSend) -> Re
         mailbox_creds: Vec::new(),
     };
     let Ok((c, draft)) = compose::build(&user.email, body) else {
-        let _ = sending_db::mark_pending_send_failed(&s.pool, &row.id, "payload_invalid").await;
+        mark_failed_or_release(s, row, "payload_invalid").await;
         return Err("payload_invalid".into());
     };
     let now = chrono::Utc::now();
@@ -1703,11 +1831,25 @@ async fn deliver_pending_send(s: &AppState, row: &sending_db::PendingSend) -> Re
     };
     match sent {
         Ok(()) => {
-            let _ = sending_db::delete_pending_send(&s.pool, &row.id).await;
+            if let Err(e) = retry_row_update("delete", &row.id, || {
+                sending_db::delete_pending_send(&s.pool, &row.id)
+            })
+            .await
+            {
+                // The email is already delivered; the row stays
+                // `sending` and the startup reset will re-dispatch
+                // it (the documented at-least-once window). Nothing
+                // else can be done here, but the failure is now
+                // loud instead of swallowed (B2).
+                tracing::error!(
+                    "pending send {} delivered but delete failed after retries: {e}",
+                    row.id
+                );
+            }
             Ok(())
         }
         Err(MailError::Rejected(detail)) => {
-            let _ = sending_db::mark_pending_send_failed(&s.pool, &row.id, &detail).await;
+            mark_failed_or_release(s, row, &detail).await;
             Err(detail)
         }
         Err(e) => {
