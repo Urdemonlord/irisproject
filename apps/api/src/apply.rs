@@ -42,18 +42,30 @@
 //! comment). The capability check (`authorize_temp_inbox`) is the
 //! one place the token is compared and the expiry flip and access
 //! touch happen, so every temp endpoint shares it.
+//!
+//! The Sending orchestrators after them are the same pure-SQLite
+//! shape, with two guards of their own that replace the lock: the
+//! dispatch claim is one conditional UPDATE (see
+//! `claim_pending_send`), and the transactional send runs its
+//! insert, replay lookup, and quota count inside one
+//! `BEGIN IMMEDIATE` transaction. No `organize_lock` is needed
+//! here: nothing under it spans SQLite and the mail server in a
+//! way a single statement or transaction cannot already guard.
 
-use crate::{audit, mailbox_creds, organize, valid_message_id, ApiError, AppState, CurrentUser};
+use crate::{
+    audit, mailbox_creds, organize, valid_message_id, ApiError, AppState, Creds, CurrentUser,
+};
 use axum::http::StatusCode;
 use iris_auth as auth;
 use iris_config::{
     is_admin_email,
     limits::{
         ACTIVE_PER_CLIENT, IP_CREATES_PER_HOUR, MAX_ALIASES_PER_USER, MAX_FILTERS,
-        MAX_FILTER_VALUE_CHARS, MAX_LABELS,
+        MAX_FILTER_VALUE_CHARS, MAX_LABELS, SENDS_PER_HOUR,
     },
 };
 use iris_database::mailbox::{self, AliasError, CreateLabel, FilterError, LabelError, MailAlias};
+use iris_database::sending as sending_db;
 use iris_database::temp as temp_db;
 use iris_mail::{
     admin::{AdminClient, DomainInfo, EmailAlias},
@@ -62,6 +74,7 @@ use iris_mail::{
 use serde_json::json;
 use std::collections::HashMap;
 
+use crate::compose::{self, ComposeBody};
 use crate::filters::{self, Rule};
 
 pub(crate) fn domain_of(address: &str) -> Option<&str> {
@@ -1451,4 +1464,801 @@ pub(crate) async fn delete_temp_inbox(
         address: view.address,
         deleted_at,
     })
+}
+
+/// What queueing a compose send leaves behind, for the response.
+pub(crate) struct Queued {
+    pub(crate) id: String,
+    pub(crate) send_at: String,
+    /// True when this submit answered from an identical row queued
+    /// moments ago (N5 dedupe), instead of queueing a second send.
+    pub(crate) deduped: bool,
+}
+
+/// What undoing a pending send leaves behind.
+pub(crate) enum UndoOutcome {
+    Cancelled,
+    AlreadySent,
+    Unknown,
+}
+
+/// Persist a validated compose request for the undo window. The
+/// caller (the send handler) already validated the request and
+/// checked the external-sending gate; the hourly cap is enforced
+/// at dispatch time. `from` and `creds` are the sending mailbox's
+/// own address and app password, so a queued send from a linked
+/// mailbox dispatches as that mailbox even after the session that
+/// queued it is gone (the credential is sealed with the server
+/// secret alone, like the primary's). One INSERT: no lock, the
+/// statement is atomic by itself.
+///
+/// A double-submit answers from the row that is already there:
+/// same user, mailbox, and byte-identical payload, still `pending`
+/// and created within the undo window, returns the existing row
+/// instead of queueing a second send. The lookup and the insert
+/// run in one `BEGIN IMMEDIATE` transaction, so two concurrent
+/// double-submits cannot both pass the lookup. Deliberate
+/// trade-off, no schema change and no Idempotency-Key header: two
+/// intentionally identical emails inside 10 seconds collapse to
+/// one.
+pub(crate) async fn queue_pending_send(
+    s: &AppState,
+    u: &CurrentUser,
+    mailbox_id: &str,
+    account: &str,
+    from: &str,
+    creds: &Creds,
+    body: ComposeBody,
+) -> Result<Queued, ApiError> {
+    let now = chrono::Utc::now();
+    let send_at = now + chrono::Duration::seconds(sending_db::UNDO_WINDOW_SECS);
+    let id = uuid::Uuid::new_v4().to_string();
+    let payload = serde_json::to_string(&body)
+        .map_err(|_| ApiError(StatusCode::INTERNAL_SERVER_ERROR, "internal_error"))?;
+    let mut tx = s.pool.begin_with("BEGIN IMMEDIATE").await?;
+    if let Some(existing) = sending_db::find_duplicate_pending_send(
+        &mut tx,
+        &u.user_id,
+        mailbox_id,
+        &payload,
+        &crate::temp::ts(now - chrono::Duration::seconds(sending_db::UNDO_WINDOW_SECS)),
+    )
+    .await?
+    {
+        tx.commit().await?;
+        return Ok(Queued {
+            id: existing.id,
+            send_at: existing.send_at,
+            deduped: true,
+        });
+    }
+    let send = sending_db::PendingSend {
+        id: id.clone(),
+        user_id: u.user_id.clone(),
+        mailbox_id: mailbox_id.to_string(),
+        account_id: account.to_string(),
+        email: from.to_string(),
+        payload,
+        credential_sealed: auth::seal_server(&s.config.session_secret, &creds.pass),
+        send_at: crate::temp::ts(send_at),
+        retry_until: crate::temp::ts(
+            send_at + chrono::Duration::seconds(sending_db::RETRY_WINDOW_SECS),
+        ),
+        next_try_at: None,
+        attempts: 0,
+        status: "pending".to_string(),
+        error: None,
+        created_at: crate::temp::ts(now),
+    };
+    sending_db::insert_pending_send_tx(&mut tx, &send).await?;
+    tx.commit().await?;
+    Ok(Queued {
+        id,
+        send_at: crate::temp::ts(send_at),
+        deduped: false,
+    })
+}
+
+/// Undo a send inside the window: 204 when the send is
+/// cancelled, 409 when it is already being dispatched, 404 when
+/// it already went out (or never existed). Only the owning user
+/// and mailbox can cancel a row.
+pub(crate) async fn undo_pending_send(
+    s: &AppState,
+    u: &CurrentUser,
+    mailbox_id: &str,
+    id: &str,
+) -> Result<UndoOutcome, ApiError> {
+    Ok(
+        match sending_db::cancel_pending_send(&s.pool, &u.user_id, mailbox_id, id).await? {
+            sending_db::CancelOutcome::Cancelled => UndoOutcome::Cancelled,
+            sending_db::CancelOutcome::AlreadySent => UndoOutcome::AlreadySent,
+            sending_db::CancelOutcome::Unknown => UndoOutcome::Unknown,
+        },
+    )
+}
+
+/// Rows left `sending` by a previous process go back to the
+/// queue. Runs once at startup; single-process is enforced before
+/// the sweeper spawns (see `single_instance`), so no other
+/// process can hold a live claim while this reset runs.
+pub(crate) async fn reset_stuck_claims(s: &AppState) -> Result<(), ApiError> {
+    sending_db::reset_stuck_claims(&s.pool).await?;
+    Ok(())
+}
+
+/// One sweep: fail rows past their retry deadline, then dispatch
+/// every due row. Past-due rows dispatch on the next sweep after
+/// a restart, which is what makes the queue survive one.
+pub(crate) async fn sweep_pending_sends(s: &AppState) -> anyhow::Result<()> {
+    let now = crate::temp::ts(chrono::Utc::now());
+    sending_db::fail_expired_pending_sends(&s.pool, &now).await?;
+    let due = sending_db::due_pending_send_ids(&s.pool, &now, sending_db::SWEEP_BATCH).await?;
+    for id in due {
+        dispatch_pending_send(s, &id).await;
+    }
+    Ok(())
+}
+
+/// How many times one idempotent pending-send row write is
+/// attempted, including the first try (B2). Same policy as B1's
+/// transactional outcome retry: a transient DB failure must not
+/// silently drop a dispatch step. Backoff between attempts, in
+/// milliseconds: 100ms, then 200ms.
+const ROW_UPDATE_ATTEMPTS: u32 = 3;
+const ROW_UPDATE_BACKOFF_MS: [u64; 2] = [100, 200];
+
+/// Retry one idempotent row write (B2): the defer, delete, and
+/// mark-failed UPDATEs below. Each retry is logged with what failed
+/// and the row id. When every attempt fails the last error is
+/// returned unchanged, so the caller's behaviour on exhaustion is
+/// exactly as before.
+async fn retry_row_update<F, Fut>(what: &str, id: &str, mut op: F) -> Result<(), sqlx::Error>
+where
+    F: FnMut() -> Fut,
+    Fut: std::future::Future<Output = Result<(), sqlx::Error>>,
+{
+    let mut attempt = 0u32;
+    loop {
+        attempt += 1;
+        match op().await {
+            Ok(()) => return Ok(()),
+            Err(err) if attempt < ROW_UPDATE_ATTEMPTS => {
+                tracing::warn!(
+                    pending_send_id = %id,
+                    attempt,
+                    what = %what,
+                    error = %err,
+                    "pending send row update failed, retrying"
+                );
+                tokio::time::sleep(std::time::Duration::from_millis(
+                    ROW_UPDATE_BACKOFF_MS[(attempt - 1) as usize],
+                ))
+                .await;
+            }
+            Err(err) => return Err(err),
+        }
+    }
+}
+
+/// Release a won claim back to the queue after the load failed
+/// (B2): the row is `sending` with its attempts already bumped, so
+/// without this it would sit unretried until a restart. The
+/// release carries one backoff step (5s): the sweeper runs every
+/// second, and the load may keep failing, so releasing without a
+/// delay would hot-loop. The row is unknown here (the load
+/// failed), so its attempt count cannot be read; one step is the
+/// conservative choice. Best-effort: if the release itself fails
+/// it is logged and the row waits for the startup reset like
+/// before, but visibly.
+async fn release_claim_after_load_failure(s: &AppState, id: &str) {
+    let next_try_at = crate::temp::ts(
+        chrono::Utc::now() + chrono::Duration::seconds(sending_db::backoff_delay_secs(1)),
+    );
+    match sending_db::release_pending_send_claim(&s.pool, id, &next_try_at).await {
+        Ok(true) => {}
+        Ok(false) => {
+            tracing::warn!("pending send {id} claim release affected no row");
+        }
+        Err(e) => {
+            tracing::error!("pending send {id} claim release failed: {e}");
+        }
+    }
+}
+
+/// Claim one row and dispatch it. The claim is a conditional
+/// UPDATE, so two sweeps racing the same row cannot both send it.
+async fn dispatch_pending_send(s: &AppState, id: &str) {
+    let claimed = match sending_db::claim_pending_send(&s.pool, id).await {
+        Ok(claimed) => claimed,
+        Err(e) => {
+            // The row is still `pending`: the next sweep retries it.
+            // Only the silence is fixed here, with a loud log (B2).
+            tracing::error!("pending send {id} claim failed: {e}");
+            return;
+        }
+    };
+    if !claimed {
+        return;
+    }
+    let row = match sending_db::load_pending_send(&s.pool, id).await {
+        Ok(Some(row)) => row,
+        Ok(None) => {
+            // Cancel only deletes `pending`/`failed` rows, so a won
+            // claim cannot lose its row; if it happens anyway, warn
+            // loudly instead of failing silently (B2).
+            tracing::warn!("pending send {id} claimed but row is gone");
+            return;
+        }
+        Err(e) => {
+            tracing::error!("pending send {id} load failed after claim: {e}");
+            release_claim_after_load_failure(s, id).await;
+            return;
+        }
+    };
+    if let Err(reason) = deliver_pending_send(s, &row).await {
+        // Capped like the reason stored in the row: a relay
+        // rejection can carry the recipient address, so the raw
+        // reason never goes to the log.
+        tracing::warn!(
+            "pending send {} failed: {}",
+            row.id,
+            sending_db::cap_error(&reason)
+        );
+    }
+}
+
+/// Put one claimed row back in the queue for another try, after
+/// the backoff for its attempt count. The defer UPDATE itself is
+/// retried (B2): a transient DB failure used to swallow the defer
+/// and leave the row `sending` until a restart. When every attempt
+/// fails the error is logged and the row stays `sending` for the
+/// startup reset, like before but visibly. The row is NOT released
+/// without its backoff: the only pending-state that respects the
+/// backoff IS this defer, and the sweeper runs every second, so a
+/// bare release would dispatch immediately and hammer a failing
+/// relay or quota.
+async fn defer_pending_send(s: &AppState, id: &str, attempts: i64) {
+    let delay = sending_db::backoff_delay_secs(attempts);
+    let next_try_at = crate::temp::ts(chrono::Utc::now() + chrono::Duration::seconds(delay));
+    if let Err(e) = retry_row_update("defer", id, || {
+        sending_db::defer_pending_send(&s.pool, id, &next_try_at)
+    })
+    .await
+    {
+        tracing::error!("pending send {id} defer failed after retries: {e}");
+    }
+}
+
+/// Mark one row failed, retrying transient DB failures; if the mark
+/// itself keeps failing, release the claim back to pending with
+/// backoff (B2) so the retry-until-deadline machine can still
+/// terminate the row instead of leaving it `sending` until a
+/// restart. The backoff bounds the re-dispatch rate: the sweeper
+/// runs every second, and a permanent refusal would otherwise spin
+/// once a second and burn a quota slot per attempt on the rejected
+/// path.
+async fn mark_failed_or_release(s: &AppState, row: &sending_db::PendingSend, reason: &str) {
+    if retry_row_update("mark_failed", &row.id, || {
+        sending_db::mark_pending_send_failed(&s.pool, &row.id, reason)
+    })
+    .await
+    .is_ok()
+    {
+        return;
+    }
+    tracing::error!(
+        "pending send {} mark_failed failed after retries, releasing claim: {}",
+        row.id,
+        sending_db::cap_error(reason)
+    );
+    let next_try_at = crate::temp::ts(
+        chrono::Utc::now()
+            + chrono::Duration::seconds(sending_db::backoff_delay_secs(row.attempts)),
+    );
+    if let Err(e) = sending_db::release_pending_send_claim(&s.pool, &row.id, &next_try_at).await {
+        tracing::error!(
+            "pending send {} claim release failed after mark_failed failure: {e}",
+            row.id
+        );
+    }
+}
+
+/// Deliver one claimed row through the same code path an immediate
+/// send used to take: hourly cap first, then the relay for other
+/// domains (with the Sent copy filed afterwards) or JMAP submission
+/// for local domains. Returns the failure reason for the log; the
+/// row state was already set. Only a permanent refusal marks the
+/// row failed; anything else goes back to pending for another try
+/// until the retry deadline.
+async fn deliver_pending_send(s: &AppState, row: &sending_db::PendingSend) -> Result<(), String> {
+    let Some(pass) = auth::open_server(&s.config.session_secret, &row.credential_sealed) else {
+        // A rotated server secret unseals nothing: this is a
+        // transient failure, not a refusal. Defer the row like any
+        // other transient failure, so the send still goes out if
+        // the old secret comes back (or the credential is re-sealed
+        // by hand) before the retry deadline fails it. Failing it
+        // outright here would drop every queued send on rotation.
+        // (B2's mark_failed_or_release stays the failure path for
+        // the other branches below; only this branch defers.)
+        defer_pending_send(s, &row.id, row.attempts).await;
+        return Err("credential_unsealed".into());
+    };
+    let Ok(body) = serde_json::from_str::<ComposeBody>(&row.payload) else {
+        mark_failed_or_release(s, row, "payload_unreadable").await;
+        return Err("payload_unreadable".into());
+    };
+    // The row carries the sending mailbox's own address and sealed app
+    // password (see `queue_pending_send`): the sweeper rebuilds the
+    // sender from the row alone, so a linked mailbox's queued send
+    // still goes out as that mailbox. No session exists here, hence
+    // the empty session fields.
+    let user = CurrentUser {
+        user_id: row.user_id.clone(),
+        email: row.email.clone(),
+        creds: Creds {
+            user: row.email.clone(),
+            pass,
+        },
+        session_id: String::new(),
+        session_token: String::new(),
+        ip: String::new(),
+        mailbox_creds: Vec::new(),
+    };
+    let Ok((c, draft)) = compose::build(&user.email, body) else {
+        mark_failed_or_release(s, row, "payload_invalid").await;
+        return Err("payload_invalid".into());
+    };
+    let now = chrono::Utc::now();
+    let subject = auth::hash_token(&format!("send:{}", row.user_id));
+    // The reservation id is kept so a transient failure can give
+    // the slot back (see the refund in the transient arm below).
+    let event_id = uuid::Uuid::new_v4().to_string();
+    match sending_db::reserve_send_slot(
+        &s.pool,
+        &event_id,
+        &subject,
+        &crate::temp::ts(now),
+        &crate::temp::ts(now - chrono::Duration::hours(1)),
+        SENDS_PER_HOUR,
+    )
+    .await
+    {
+        Ok(true) => {}
+        Ok(false) => {
+            defer_pending_send(s, &row.id, row.attempts).await;
+            return Err("too_many_sends".into());
+        }
+        Err(e) => {
+            defer_pending_send(s, &row.id, row.attempts).await;
+            return Err(e.to_string());
+        }
+    }
+    let external = compose::first_external(s, &c).is_some();
+    let sent = match (&s.relay, external) {
+        // Other domains go out through the relay (it also delivers our
+        // local recipients via MX); the copy for Sent is filed afterwards.
+        // A failed copy doesn't undo a sent message.
+        (Some(relay), true) => match relay.send(&c).await {
+            Ok(_) => {
+                if let Err(e) = s
+                    .jmap
+                    .store_sent(
+                        &user.creds.user,
+                        &user.creds.pass,
+                        &row.account_id,
+                        &c,
+                        draft.as_deref(),
+                    )
+                    .await
+                {
+                    tracing::error!(
+                        "pending send {} delivered via relay but Sent copy failed: {e}",
+                        row.id
+                    );
+                }
+                Ok(())
+            }
+            Err(e) => Err(e),
+        },
+        _ => {
+            s.jmap
+                .send(
+                    &user.creds.user,
+                    &user.creds.pass,
+                    &row.account_id,
+                    &c,
+                    draft.as_deref(),
+                )
+                .await
+        }
+    };
+    match sent {
+        Ok(()) => {
+            if let Err(e) = retry_row_update("delete", &row.id, || {
+                sending_db::delete_pending_send(&s.pool, &row.id)
+            })
+            .await
+            {
+                // The email is already delivered; the row stays
+                // `sending` and the startup reset will re-dispatch
+                // it (the documented at-least-once window). Nothing
+                // else can be done here, but the failure is now
+                // loud instead of swallowed (B2).
+                tracing::error!(
+                    "pending send {} delivered but delete failed after retries: {e}",
+                    row.id
+                );
+            }
+            Ok(())
+        }
+        Err(MailError::Rejected(detail)) => {
+            mark_failed_or_release(s, row, &detail).await;
+            Err(detail)
+        }
+        Err(e) => {
+            // A transient failure must not eat the hourly cap: give
+            // this attempt's slot back, so a flapping relay cannot
+            // burn SENDS_PER_HOUR one slot per retry. A permanent
+            // refusal above keeps its slot (the row is failed).
+            // A refund that itself fails only gets logged: the row
+            // still defers, and the worst case is one lost slot.
+            if let Err(refund_err) = sending_db::refund_send_slot(&s.pool, &event_id).await {
+                tracing::warn!("pending send {} slot refund failed: {refund_err}", row.id);
+            }
+            defer_pending_send(s, &row.id, row.attempts).await;
+            Err(e.to_string())
+        }
+    }
+}
+
+/// How many times storing a transactional outcome is attempted,
+/// including the first try (B1): a transient DB failure after the
+/// relay already answered must not turn the send into a 503 with
+/// the row stuck `sending` and the replay answering 503 forever.
+/// Backoff between attempts, in milliseconds: 100ms, then 200ms.
+const OUTCOME_UPDATE_ATTEMPTS: u32 = 3;
+const OUTCOME_UPDATE_BACKOFF_MS: [u64; 2] = [100, 200];
+
+/// Store one transactional outcome, retrying transient DB failures
+/// (B1): lock contention (SQLITE_BUSY / SQLITE_LOCKED) and pool
+/// exhaustion. A permanent failure (missing table, bad SQL,
+/// constraint, ...) is returned after the first attempt with no
+/// backoff. Each retry is logged with the request id. When every
+/// attempt fails the last error is returned unchanged, so the
+/// caller's behaviour on exhaustion is exactly as before: the
+/// handler still propagates the error.
+/// Whether a failed outcome update is worth retrying (nit fix on
+/// B1): only SQLite lock contention and pool exhaustion are
+/// transient. `sqlx::Error::as_database_error().code()` returns
+/// the decimal string of the *extended* SQLite result code
+/// (sqlx-sqlite `SqliteError::code`, built from
+/// `sqlite3_extended_errcode`), and the primary code lives in
+/// its low byte, so `code & 0xFF` is 5 for every SQLITE_BUSY
+/// variant and 6 for every SQLITE_LOCKED variant. Anything else
+/// (missing table, bad SQL, constraint failure, ...) is
+/// permanent and must fail fast instead of burning two backoffs.
+/// `DatabaseError::kind()` cannot tell them apart: sqlx-sqlite
+/// maps busy/locked to `ErrorKind::Other`.
+pub(crate) fn is_transient_outcome_error(err: &sqlx::Error) -> bool {
+    if matches!(err, sqlx::Error::PoolTimedOut) {
+        return true;
+    }
+    let Some(db_err) = err.as_database_error() else {
+        return false;
+    };
+    let Some(code) = db_err.code() else {
+        return false;
+    };
+    match code.parse::<i32>() {
+        Ok(code) => matches!(code & 0xFF, 5 | 6),
+        Err(_) => false,
+    }
+}
+
+pub(crate) async fn update_request_outcome_with_retry(
+    pool: &sqlx::SqlitePool,
+    request_id: &str,
+    status: &str,
+    provider: Option<&str>,
+    provider_message_id: Option<&str>,
+    error_message: Option<&str>,
+    now: &str,
+) -> Result<(), sqlx::Error> {
+    let mut attempt = 0u32;
+    loop {
+        attempt += 1;
+        match sending_db::update_request_outcome(
+            pool,
+            request_id,
+            status,
+            provider,
+            provider_message_id,
+            error_message,
+            now,
+        )
+        .await
+        {
+            Ok(()) => return Ok(()),
+            Err(err) if attempt < OUTCOME_UPDATE_ATTEMPTS && is_transient_outcome_error(&err) => {
+                tracing::warn!(
+                    request_id = %request_id,
+                    attempt,
+                    status = %status,
+                    error = %err,
+                    "transactional email outcome update failed, retrying"
+                );
+                tokio::time::sleep(std::time::Duration::from_millis(
+                    OUTCOME_UPDATE_BACKOFF_MS[(attempt - 1) as usize],
+                ))
+                .await;
+            }
+            Err(err) => return Err(err),
+        }
+    }
+}
+
+/// Send one transactional template email for an integration key:
+/// authenticate, render from the live registry, reserve the
+/// request in one `BEGIN IMMEDIATE` transaction (insert +
+/// idempotency replay + daily quota), then relay it and record
+/// the outcome. The relay call itself cannot join the
+/// transaction, so the terminal status lands after it, as before.
+pub(crate) async fn send_transactional_email(
+    s: &AppState,
+    token: &str,
+    body: crate::transactional_email::SendEmailBody,
+    idempotency_key: &str,
+) -> crate::ApiResult {
+    let required_scope = format!("email:template:{}", body.template_id);
+    // The delivery gate runs before authentication: a request that
+    // cannot be delivered must not touch the key's `last_used_at`.
+    if !s.config.integration_email_enabled
+        || s.relay.is_none()
+        || !crate::email_address::valid_email_address(&s.config.integration_email_from)
+    {
+        return Err(ApiError(
+            StatusCode::SERVICE_UNAVAILABLE,
+            "delivery_disabled",
+        ));
+    }
+    let principal =
+        crate::transactional_email::authenticate(&s.pool, token, &required_scope).await?;
+    let mut message = {
+        // The app behind the key, from the live registry: an app
+        // deleted from the dashboard after the key was issued can no
+        // longer send, instead of falling back to a stale registry.
+        let apps = s.registry.read().await;
+        let Some(app) = crate::integration_apps::app(&apps, &principal.app_id) else {
+            return Err(ApiError(StatusCode::BAD_REQUEST, "invalid_request"));
+        };
+        crate::transactional_email::render_message(
+            &app,
+            &body.template_id,
+            &body.recipient,
+            &body.action_url,
+        )
+    }
+    .map_err(|_| ApiError(StatusCode::BAD_REQUEST, "invalid_request"))?;
+    message.from = s.config.integration_email_from.clone();
+
+    let request_hash = auth::hash_token(
+        &serde_json::to_string(&(principal.app_id.as_str(), &body))
+            .map_err(|_| ApiError(StatusCode::INTERNAL_SERVER_ERROR, "internal_error"))?,
+    );
+    let recipient_hash = auth::hash_token(&body.recipient.trim().to_ascii_lowercase());
+    let request_id = uuid::Uuid::new_v4().to_string();
+    let now = auth::now();
+    let mut tx = s.pool.begin_with("BEGIN IMMEDIATE").await?;
+    let req = sending_db::NewEmailRequest {
+        id: &request_id,
+        key_id: &principal.key_id,
+        idempotency_key,
+        template_id: &body.template_id,
+        recipient_hash: &recipient_hash,
+        request_hash: &request_hash,
+        created_at: &now,
+        updated_at: &now,
+    };
+    let inserted = sending_db::insert_email_request(&mut tx, &req).await?;
+
+    if inserted == 0 {
+        let existing =
+            sending_db::load_request_by_idempotency(&mut tx, &principal.key_id, idempotency_key)
+                .await?
+                .ok_or(ApiError(
+                    StatusCode::INTERNAL_SERVER_ERROR,
+                    "internal_error",
+                ))?;
+        tx.commit().await?;
+        if !auth::ct_eq(&existing.request_hash, &request_hash) {
+            return Err(ApiError(StatusCode::CONFLICT, "idempotency_conflict"));
+        }
+        return match existing.status.as_str() {
+            "accepted" => crate::transactional_email::send_response(
+                StatusCode::ACCEPTED,
+                &existing.id,
+                "accepted",
+            ),
+            "failed" => crate::transactional_email::send_response(
+                StatusCode::UNPROCESSABLE_ENTITY,
+                &existing.id,
+                "failed",
+            ),
+            "unknown" | "sending" => crate::transactional_email::send_response(
+                StatusCode::SERVICE_UNAVAILABLE,
+                &existing.id,
+                &existing.status,
+            ),
+            _ => crate::transactional_email::send_response(
+                StatusCode::SERVICE_UNAVAILABLE,
+                &existing.id,
+                "unknown",
+            ),
+        };
+    }
+
+    let utc_start = chrono::Utc::now()
+        .date_naive()
+        .and_hms_opt(0, 0, 0)
+        .expect("midnight is always a valid time of day")
+        .and_utc()
+        .to_rfc3339();
+    // Daily quota counts accepted sends plus in-flight (`sending`) rows of
+    // OTHER requests for the same key. Counting only `accepted` allowed two
+    // concurrent sends to both pass when the count sat at limit-1 (TOCTOU);
+    // counting `sending` rows (excluding this request's own row, which is
+    // still `sending` here) closes the window. BEGIN IMMEDIATE serializes
+    // the transactions so a concurrent commit is visible before this
+    // count runs.
+    // The key was authenticated moments ago, but it can be deleted
+    // from the dashboard in between. A missing key answers
+    // `unauthorized`, the same code `authenticate` gives for an
+    // unknown key, not a 503 that would blame the database.
+    let Some((accepted_today, daily_limit)) =
+        sending_db::count_requests_today(&mut tx, &principal.key_id, &utc_start, &request_id)
+            .await?
+    else {
+        tx.rollback().await?;
+        return Err(ApiError(StatusCode::UNAUTHORIZED, "unauthorized"));
+    };
+    if !sending_db::check_daily_quota(accepted_today, daily_limit) {
+        tx.rollback().await?;
+        return Err(ApiError(
+            StatusCode::TOO_MANY_REQUESTS,
+            "daily_limit_reached",
+        ));
+    }
+    tx.commit().await?;
+
+    // The delivery gate above already verified a relay is
+    // configured, and `AppState.relay` is set once at startup, so
+    // this is always `Some` here.
+    let relay = s
+        .relay
+        .as_ref()
+        .expect("delivery gate above guarantees a relay is configured");
+    match relay.send(&message).await {
+        Ok(receipt) if !receipt.message_id.trim().is_empty() => {
+            update_request_outcome_with_retry(
+                &s.pool,
+                &request_id,
+                "accepted",
+                Some(receipt.provider),
+                Some(&receipt.message_id),
+                None,
+                &auth::now(),
+            )
+            .await?;
+            crate::transactional_email::send_response(StatusCode::ACCEPTED, &request_id, "accepted")
+        }
+        Ok(receipt) => {
+            // The relay answered 2xx with no provider id: nothing was
+            // proven delivered, so the request stays `unknown` and the
+            // reason is stored the same way. The provider is known
+            // (it answered), so it is recorded too.
+            let reason = "relay returned an empty provider id";
+            tracing::warn!(
+                request_id = %request_id,
+                app_id = %principal.app_id,
+                template_id = %body.template_id,
+                reason = reason,
+                "transactional email relay returned no provider id"
+            );
+            update_request_outcome_with_retry(
+                &s.pool,
+                &request_id,
+                "unknown",
+                Some(receipt.provider),
+                None,
+                Some(reason),
+                &auth::now(),
+            )
+            .await?;
+            crate::transactional_email::send_response(
+                StatusCode::SERVICE_UNAVAILABLE,
+                &request_id,
+                "unknown",
+            )
+        }
+        Err(err) => {
+            // Which relay the error came from (the last one attempted),
+            // for the `provider` column; `None` when the error was not
+            // produced by this chain.
+            let provider = relay.provider_of_error(&err);
+            match err {
+                // The relay refused the message: store its reason so the failure
+                // is diagnosable from the admin dashboard instead of a bare
+                // `failed` status with no cause.
+                iris_mail::MailError::Rejected(detail) => {
+                    let reason = sending_db::cap_error(&detail);
+                    tracing::warn!(
+                        request_id = %request_id,
+                        app_id = %principal.app_id,
+                        template_id = %body.template_id,
+                        reason = %reason,
+                        "transactional email rejected by relay"
+                    );
+                    update_request_outcome_with_retry(
+                        &s.pool,
+                        &request_id,
+                        "failed",
+                        provider,
+                        None,
+                        Some(&reason),
+                        &auth::now(),
+                    )
+                    .await?;
+                    crate::transactional_email::send_response(
+                        StatusCode::UNPROCESSABLE_ENTITY,
+                        &request_id,
+                        "failed",
+                    )
+                }
+                other => {
+                    let reason = sending_db::cap_error(&other.to_string());
+                    tracing::warn!(
+                        request_id = %request_id,
+                        app_id = %principal.app_id,
+                        template_id = %body.template_id,
+                        reason = %reason,
+                        "transactional email relay error"
+                    );
+                    update_request_outcome_with_retry(
+                        &s.pool,
+                        &request_id,
+                        "unknown",
+                        provider,
+                        None,
+                        Some(&reason),
+                        &auth::now(),
+                    )
+                    .await?;
+                    crate::transactional_email::send_response(
+                        StatusCode::SERVICE_UNAVAILABLE,
+                        &request_id,
+                        "unknown",
+                    )
+                }
+            }
+        }
+    }
+}
+
+/// The status of one transactional request, for its owning key.
+/// A request under another key answers 404, never its status.
+pub(crate) async fn transactional_email_status(
+    s: &AppState,
+    token: &str,
+    request_id: &str,
+) -> crate::ApiResult {
+    let principal =
+        crate::transactional_email::authenticate(&s.pool, token, "email:status").await?;
+    let row = sending_db::load_request_status(&s.pool, request_id, &principal.key_id).await?;
+    match row {
+        Some(delivery_status) => {
+            crate::transactional_email::send_response(StatusCode::OK, request_id, &delivery_status)
+        }
+        None => Err(ApiError(StatusCode::NOT_FOUND, "not_found")),
+    }
 }

@@ -11,13 +11,13 @@ use sqlx::SqlitePool;
 use std::sync::Arc;
 
 #[derive(Clone, Debug, PartialEq, Eq)]
-struct IntegrationPrincipal {
-    key_id: String,
-    app_id: String,
-    scopes: Vec<String>,
+pub(crate) struct IntegrationPrincipal {
+    pub(crate) key_id: String,
+    pub(crate) app_id: String,
+    pub(crate) scopes: Vec<String>,
 }
 
-async fn authenticate(
+pub(crate) async fn authenticate(
     pool: &SqlitePool,
     token: &str,
     required_scope: &str,
@@ -26,44 +26,39 @@ async fn authenticate(
     // surfaces through `ApiError::from` instead, so a pool outage
     // answers 503 `database_unavailable` rather than masquerading as a
     // 500, and the detail is logged server-side rather than dropped.
+    // The key lookup and last-used touch are the sending repository's;
+    // the expiry and scope decisions are pure and stay here.
     let unauthorized = || crate::ApiError(StatusCode::UNAUTHORIZED, "unauthorized");
     let parsed = auth::parse_api_key(token).ok_or_else(unauthorized)?;
-    let row: Option<(String, String, String, Option<String>)> = sqlx::query_as(
-        "SELECT token_hash, app_id, scopes_json, expires_at FROM integration_keys WHERE key_id=? AND status='active'",
-    )
-    .bind(&parsed.key_id)
-    .fetch_optional(pool)
-    .await?;
-    let Some((stored_hash, app_id, scopes_json, expires_at)) = row else {
+    let Some(key) = iris_database::sending::load_active_key(pool, &parsed.key_id).await? else {
         return Err(unauthorized());
     };
-    if !auth::ct_eq(&parsed.token_hash, &stored_hash) {
+    if !auth::ct_eq(&parsed.token_hash, &key.token_hash) {
         return Err(unauthorized());
     }
-    if expires_at.as_deref().is_some_and(|value| {
+    if key.expires_at.as_deref().is_some_and(|value| {
         chrono::DateTime::parse_from_rfc3339(value)
             .map(|expiry| expiry <= chrono::Utc::now())
             .unwrap_or(true)
     }) {
         return Err(unauthorized());
     }
-    let scopes: Vec<String> = serde_json::from_str(&scopes_json).map_err(|_| unauthorized())?;
+    let scopes: Vec<String> = serde_json::from_str(&key.scopes_json).map_err(|_| unauthorized())?;
     if !scopes.iter().any(|scope| scope == required_scope) {
         return Err(crate::ApiError(StatusCode::FORBIDDEN, "forbidden"));
     }
-    sqlx::query("UPDATE integration_keys SET last_used_at=? WHERE key_id=?")
-        .bind(auth::now())
-        .bind(&parsed.key_id)
-        .execute(pool)
-        .await?;
+    iris_database::sending::touch_key_last_used(pool, &parsed.key_id, &auth::now()).await?;
     Ok(IntegrationPrincipal {
         key_id: parsed.key_id,
-        app_id,
+        app_id: key.app_id,
         scopes,
     })
 }
 
-fn action_url_allowed(app: &crate::integration_apps::IntegrationApp, raw_url: &str) -> bool {
+pub(crate) fn action_url_allowed(
+    app: &crate::integration_apps::IntegrationApp,
+    raw_url: &str,
+) -> bool {
     let Ok(url) = reqwest::Url::parse(raw_url) else {
         return false;
     };
@@ -75,7 +70,7 @@ fn action_url_allowed(app: &crate::integration_apps::IntegrationApp, raw_url: &s
         && url.password().is_none()
 }
 
-fn render_message(
+pub(crate) fn render_message(
     app: &crate::integration_apps::IntegrationApp,
     template_id: &str,
     recipient: &str,
@@ -104,22 +99,16 @@ pub(crate) struct SendEmailBody {
     pub(crate) action_url: String,
 }
 
-fn send_response(status: StatusCode, request_id: &str, delivery_status: &str) -> crate::ApiResult {
+pub(crate) fn send_response(
+    status: StatusCode,
+    request_id: &str,
+    delivery_status: &str,
+) -> crate::ApiResult {
     Ok((
         status,
         Json(json!({ "request_id": request_id, "status": delivery_status })),
     )
         .into_response())
-}
-
-/// Cap a stored relay reason so a hostile or chatty relay cannot bloat
-/// the requests table. 500 chars is far more than any relay message.
-fn cap_reason(reason: &str) -> String {
-    if reason.chars().count() > 500 {
-        reason.chars().take(500).collect()
-    } else {
-        reason.to_string()
-    }
 }
 
 pub async fn send(
@@ -132,17 +121,6 @@ pub async fn send(
         .and_then(|value| value.to_str().ok())
         .and_then(|value| value.strip_prefix("Bearer "))
         .ok_or(crate::ApiError(StatusCode::UNAUTHORIZED, "unauthorized"))?;
-    let required_scope = format!("email:template:{}", body.template_id);
-    let principal = authenticate(&state.pool, token, &required_scope).await?;
-    if !state.config.integration_email_enabled
-        || state.relay.is_none()
-        || !crate::email_address::valid_email_address(&state.config.integration_email_from)
-    {
-        return Err(crate::ApiError(
-            StatusCode::SERVICE_UNAVAILABLE,
-            "delivery_disabled",
-        ));
-    }
     let idempotency_key = headers
         .get("idempotency-key")
         .and_then(|value| value.to_str().ok())
@@ -155,174 +133,7 @@ pub async fn send(
             StatusCode::BAD_REQUEST,
             "invalid_idempotency_key",
         ))?;
-    let mut message = {
-        // The app behind the key, from the live registry: an app
-        // deleted from the dashboard after the key was issued can no
-        // longer send, instead of falling back to a stale registry.
-        let apps = state.registry.read().await;
-        let Some(app) = crate::integration_apps::app(&apps, &principal.app_id) else {
-            return Err(crate::ApiError(StatusCode::BAD_REQUEST, "invalid_request"));
-        };
-        render_message(&app, &body.template_id, &body.recipient, &body.action_url)
-    }
-    .map_err(|_| crate::ApiError(StatusCode::BAD_REQUEST, "invalid_request"))?;
-    message.from = state.config.integration_email_from.clone();
-
-    let request_hash = auth::hash_token(
-        &serde_json::to_string(&(principal.app_id.as_str(), &body))
-            .map_err(|_| crate::ApiError(StatusCode::INTERNAL_SERVER_ERROR, "internal_error"))?,
-    );
-    let recipient_hash = auth::hash_token(&body.recipient.trim().to_ascii_lowercase());
-    let request_id = uuid::Uuid::new_v4().to_string();
-    let now = auth::now();
-    let mut tx = state.pool.begin_with("BEGIN IMMEDIATE").await?;
-    let inserted = sqlx::query(
-        "INSERT INTO integration_email_requests (id,key_id,idempotency_key,template_id,recipient_hash,request_hash,status,created_at,updated_at) VALUES (?,?,?,?,?,?, 'sending', ?,?) ON CONFLICT(key_id,idempotency_key) DO NOTHING",
-    )
-    .bind(&request_id).bind(&principal.key_id).bind(idempotency_key).bind(&body.template_id)
-    .bind(&recipient_hash).bind(&request_hash).bind(&now).bind(&now)
-    .execute(&mut *tx).await
-    ?;
-
-    if inserted.rows_affected() == 0 {
-        let existing: (String, String, String) = sqlx::query_as(
-            "SELECT id,request_hash,status FROM integration_email_requests WHERE key_id=? AND idempotency_key=?",
-        )
-        .bind(&principal.key_id).bind(idempotency_key).fetch_one(&mut *tx).await
-        ?;
-        tx.commit().await?;
-        if !auth::ct_eq(&existing.1, &request_hash) {
-            return Err(crate::ApiError(
-                StatusCode::CONFLICT,
-                "idempotency_conflict",
-            ));
-        }
-        return match existing.2.as_str() {
-            "accepted" => send_response(StatusCode::ACCEPTED, &existing.0, "accepted"),
-            "failed" => send_response(StatusCode::UNPROCESSABLE_ENTITY, &existing.0, "failed"),
-            "unknown" | "sending" => {
-                send_response(StatusCode::SERVICE_UNAVAILABLE, &existing.0, &existing.2)
-            }
-            _ => send_response(StatusCode::SERVICE_UNAVAILABLE, &existing.0, "unknown"),
-        };
-    }
-
-    let utc_start = chrono::Utc::now()
-        .date_naive()
-        .and_hms_opt(0, 0, 0)
-        .unwrap()
-        .and_utc()
-        .to_rfc3339();
-    // Daily quota counts accepted sends plus in-flight (`sending`) rows of
-    // OTHER requests for the same key. Counting only `accepted` allowed two
-    // concurrent sends to both pass when the count sat at limit-1 (TOCTOU);
-    // counting `sending` rows (excluding this request's own row, which is
-    // still `sending` here) closes the window. BEGIN IMMEDIATE serializes
-    // the transactions so a concurrent commit is visible before this
-    // count runs.
-    let (accepted_today, daily_limit): (i64, i64) = sqlx::query_as(
-        "SELECT COUNT(r.id), k.daily_send_limit FROM integration_keys k LEFT JOIN integration_email_requests r ON r.key_id=k.key_id AND r.created_at>=? AND r.status IN ('sending','accepted') AND r.id<>? WHERE k.key_id=? GROUP BY k.key_id",
-    )
-    .bind(utc_start).bind(&request_id).bind(&principal.key_id).fetch_one(&mut *tx).await
-    ?;
-    if accepted_today >= daily_limit {
-        tx.rollback().await?;
-        return Err(crate::ApiError(
-            StatusCode::TOO_MANY_REQUESTS,
-            "daily_limit_reached",
-        ));
-    }
-    tx.commit().await?;
-
-    let Some(relay) = state.relay.as_ref() else {
-        return Err(crate::ApiError(
-            StatusCode::SERVICE_UNAVAILABLE,
-            "delivery_disabled",
-        ));
-    };
-    match relay.send(&message).await {
-        Ok(receipt) if !receipt.message_id.trim().is_empty() => {
-            sqlx::query("UPDATE integration_email_requests SET status='accepted',provider=?,provider_message_id=?,updated_at=? WHERE id=?")
-                .bind(receipt.provider).bind(receipt.message_id).bind(auth::now()).bind(&request_id).execute(&state.pool).await
-                ?;
-            send_response(StatusCode::ACCEPTED, &request_id, "accepted")
-        }
-        Ok(receipt) => {
-            // The relay answered 2xx with no provider id: nothing was
-            // proven delivered, so the request stays `unknown` and the
-            // reason is stored the same way. The provider is known
-            // (it answered), so it is recorded too.
-            let reason = "relay returned an empty provider id";
-            tracing::warn!(
-                request_id = %request_id,
-                app_id = %principal.app_id,
-                template_id = %body.template_id,
-                reason = reason,
-                "transactional email relay returned no provider id"
-            );
-            sqlx::query(
-                "UPDATE integration_email_requests SET status='unknown',provider=?,error_message=?,updated_at=? WHERE id=?",
-            )
-            .bind(receipt.provider)
-            .bind(reason)
-            .bind(auth::now())
-            .bind(&request_id)
-            .execute(&state.pool)
-            .await?;
-            send_response(StatusCode::SERVICE_UNAVAILABLE, &request_id, "unknown")
-        }
-        Err(err) => {
-            // Which relay the error came from (the last one attempted),
-            // for the `provider` column; `None` when the error was not
-            // produced by this chain.
-            let provider = relay.provider_of_error(&err);
-            match err {
-                // The relay refused the message: store its reason so the failure
-                // is diagnosable from the admin dashboard instead of a bare
-                // `failed` status with no cause.
-                iris_mail::MailError::Rejected(detail) => {
-                    let reason = cap_reason(&detail);
-                    tracing::warn!(
-                        request_id = %request_id,
-                        app_id = %principal.app_id,
-                        template_id = %body.template_id,
-                        reason = %reason,
-                        "transactional email rejected by relay"
-                    );
-                    sqlx::query(
-                        "UPDATE integration_email_requests SET status='failed',provider=?,error_message=?,updated_at=? WHERE id=?",
-                    )
-                    .bind(provider)
-                    .bind(&reason)
-                    .bind(auth::now())
-                    .bind(&request_id)
-                    .execute(&state.pool)
-                    .await?;
-                    send_response(StatusCode::UNPROCESSABLE_ENTITY, &request_id, "failed")
-                }
-                other => {
-                    let reason = cap_reason(&other.to_string());
-                    tracing::warn!(
-                        request_id = %request_id,
-                        app_id = %principal.app_id,
-                        template_id = %body.template_id,
-                        reason = %reason,
-                        "transactional email relay error"
-                    );
-                    sqlx::query(
-                        "UPDATE integration_email_requests SET status='unknown',provider=?,error_message=?,updated_at=? WHERE id=?",
-                    )
-                    .bind(provider)
-                    .bind(&reason)
-                    .bind(auth::now())
-                    .bind(&request_id)
-                    .execute(&state.pool)
-                    .await?;
-                    send_response(StatusCode::SERVICE_UNAVAILABLE, &request_id, "unknown")
-                }
-            }
-        }
-    }
+    crate::apply::send_transactional_email(&state, token, body, idempotency_key).await
 }
 
 pub async fn status(
@@ -335,17 +146,7 @@ pub async fn status(
         .and_then(|value| value.to_str().ok())
         .and_then(|value| value.strip_prefix("Bearer "))
         .ok_or(crate::ApiError(StatusCode::UNAUTHORIZED, "unauthorized"))?;
-    let principal = authenticate(&state.pool, token, "email:status").await?;
-    let row: Option<String> =
-        sqlx::query_scalar("SELECT status FROM integration_email_requests WHERE id=? AND key_id=?")
-            .bind(&request_id)
-            .bind(&principal.key_id)
-            .fetch_optional(&state.pool)
-            .await?;
-    match row {
-        Some(delivery_status) => send_response(StatusCode::OK, &request_id, &delivery_status),
-        None => Err(crate::ApiError(StatusCode::NOT_FOUND, "not_found")),
-    }
+    crate::apply::transactional_email_status(&state, token, &request_id).await
 }
 
 #[cfg(test)]
@@ -690,6 +491,52 @@ mod tests {
             recipient: "user@example.test".into(),
             action_url: "https://alpha.example.com/verify?token=abc".into(),
         }
+    }
+
+    #[tokio::test]
+    async fn replay_with_the_same_idempotency_key_answers_the_stored_request() {
+        let relay = fake_relay("200 OK", r#"{"id":"prov-1"}"#).await;
+        let (state, token) =
+            relay_state(iris_mail::RelayChain::new(vec![iris_mail::Relay::Resend(
+                iris_mail::ResendClient::with_endpoint("test-key".into(), relay.endpoint.clone()),
+            )]))
+            .await;
+        let first = send(
+            State(state.clone()),
+            send_headers(&token, "replay-001"),
+            Json(send_body()),
+        )
+        .await
+        .expect("the first send answers, it does not raise");
+        assert_eq!(first.status(), StatusCode::ACCEPTED);
+        let first_body: serde_json::Value =
+            serde_json::from_slice(&axum::body::to_bytes(first.into_body(), 4096).await.unwrap())
+                .unwrap();
+        let second = send(
+            State(state.clone()),
+            send_headers(&token, "replay-001"),
+            Json(send_body()),
+        )
+        .await
+        .expect("the replay answers, it does not raise");
+        assert_eq!(second.status(), StatusCode::ACCEPTED);
+        let second_body: serde_json::Value = serde_json::from_slice(
+            &axum::body::to_bytes(second.into_body(), 4096)
+                .await
+                .unwrap(),
+        )
+        .unwrap();
+        relay.task.abort();
+        // The replay is the same request, not a second send: same id,
+        // same stored status, one row in the table.
+        assert_eq!(first_body["request_id"], second_body["request_id"]);
+        let count: i64 = sqlx::query_scalar(
+            "SELECT COUNT(*) FROM integration_email_requests WHERE idempotency_key='replay-001'",
+        )
+        .fetch_one(&state.pool)
+        .await
+        .unwrap();
+        assert_eq!(count, 1);
     }
 
     #[tokio::test]

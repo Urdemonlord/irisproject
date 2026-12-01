@@ -4,6 +4,7 @@ use std::str::FromStr;
 use std::time::Duration;
 
 pub mod mailbox;
+pub mod sending;
 pub mod temp;
 
 pub async fn init_pool(database_url: &str) -> Result<SqlitePool> {

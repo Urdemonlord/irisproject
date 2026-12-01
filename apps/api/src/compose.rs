@@ -11,11 +11,10 @@ use axum::{
     Extension, Json,
 };
 use base64::{engine::general_purpose::STANDARD as BASE64, Engine as _};
-use iris_auth as auth;
 use iris_config::limits::{
     MAX_ATTACHMENT_NAME_CHARS, MAX_BODY, MAX_COMPOSE_ATTACHMENTS,
     MAX_COMPOSE_ATTACHMENTS_TOTAL_BYTES, MAX_COMPOSE_ATTACHMENT_BYTES, MAX_COMPOSE_HTML_BYTES,
-    MAX_HEADER_IDS, MAX_HEADER_ID_LEN, MAX_RECIPIENTS, MAX_SUBJECT, SENDS_PER_HOUR,
+    MAX_HEADER_IDS, MAX_HEADER_ID_LEN, MAX_RECIPIENTS, MAX_SUBJECT,
 };
 use iris_mail::{html as mail_html, Compose, ComposeAttachment, FOLDER_ROLES};
 use serde::{Deserialize, Serialize};
@@ -340,40 +339,13 @@ pub(crate) fn first_external<'a>(s: &AppState, c: &'a Compose) -> Option<&'a str
         .map(String::as_str)
 }
 
-/// Reserve one slot of the hourly send cap, atomically: the single INSERT
-/// is an atomic statement under SQLite's write lock, so two concurrent
-/// sends cannot both pass the cap (TOCTOU). `false` means the user is at
-/// the cap. The reservation happens at dispatch time, in the sweeper, not
-/// at queue time: a queued send must not consume a slot it may never use
-/// (the user can still undo it).
-pub(crate) async fn reserve_send_slot(
-    pool: &sqlx::SqlitePool,
-    user_id: &str,
-) -> Result<bool, sqlx::Error> {
-    let subject = auth::hash_token(&format!("send:{user_id}"));
-    let since = (chrono::Utc::now() - chrono::Duration::hours(1)).to_rfc3339();
-    let reserved = sqlx::query(
-        "INSERT INTO rate_limit_events (id, subject_hash, action, occurred_at, outcome) \
-         SELECT ?, ?, 'send', ?, 'allowed' \
-         WHERE (SELECT COUNT(*) FROM rate_limit_events WHERE subject_hash = ? AND action = 'send' AND occurred_at > ?) < ?",
-    )
-    .bind(uuid::Uuid::new_v4().to_string())
-    .bind(&subject)
-    .bind(auth::now())
-    .bind(&subject)
-    .bind(&since)
-    .bind(SENDS_PER_HOUR)
-    .execute(pool)
-    .await?;
-    Ok(reserved.rows_affected() > 0)
-}
-
 /// Queue a compose send for the undo window instead of dispatching it:
 /// the message goes out from the background sweeper once `send_at`
 /// passes, and the web offers Undo until then. Validation and the
 /// external-sending gate still fail fast here, so a request that could
 /// never send is refused at once; the hourly cap is enforced at dispatch
-/// time instead (see `reserve_send_slot`).
+/// time instead (see `sending::reserve_send_slot`, called from the
+/// Sending apply path).
 pub(crate) async fn send(
     State(s): S,
     Extension(u): Extension<CurrentUser>,
@@ -393,25 +365,29 @@ pub(crate) async fn send(
         ));
     }
     let queued =
-        crate::pending_sends::queue(&s, &u, &mailbox_id, &mb.account_id, &mb.email, creds, b)
+        crate::apply::queue_pending_send(&s, &u, &mailbox_id, &mb.account_id, &mb.email, creds, b)
             .await?;
     // The send happened (it sits in the undo queue now): record the
     // mailbox and how many recipients it has, never the addresses.
-    crate::audit::record(
-        &s.pool,
-        Some(&u.user_id),
-        &u.email,
-        crate::audit::MAIL_SEND,
-        Some("mailbox"),
-        Some(&mailbox_id),
-        json!({
-            "mailbox_id": mailbox_id,
-            "recipients": c.to.len() + c.cc.len() + c.bcc.len(),
-            "pending_id": queued.id,
-        }),
-        Some(&u.ip),
-    )
-    .await;
+    // A deduped double-submit queued nothing new, so it audits
+    // nothing: the first submit already recorded this send.
+    if !queued.deduped {
+        crate::audit::record(
+            &s.pool,
+            Some(&u.user_id),
+            &u.email,
+            crate::audit::MAIL_SEND,
+            Some("mailbox"),
+            Some(&mailbox_id),
+            json!({
+                "mailbox_id": mailbox_id,
+                "recipients": c.to.len() + c.cc.len() + c.bcc.len(),
+                "pending_id": queued.id,
+            }),
+            Some(&u.ip),
+        )
+        .await;
+    }
     Ok(Json(json!({
         "pending": true,
         "id": queued.id,
