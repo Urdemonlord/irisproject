@@ -2198,6 +2198,84 @@ mod password_reset_webhook_tests {
     }
 
     #[tokio::test]
+    async fn outcome_update_retry_stores_on_first_try() {
+        let pool = iris_database::init_pool("sqlite::memory:").await.unwrap();
+        sqlx::query("INSERT INTO integration_keys (key_id,app_id,token_hash,scopes_json,created_at) VALUES (?,?,?,?,?)")
+            .bind("k1")
+            .bind("alpha")
+            .bind("0".repeat(64))
+            .bind("[\"email:template:t\"]")
+            .bind(auth::now())
+            .execute(&pool)
+            .await
+            .unwrap();
+        let mut tx = pool.begin().await.unwrap();
+        let inserted = iris_database::sending::insert_email_request(
+            &mut tx,
+            &iris_database::sending::NewEmailRequest {
+                id: "req-1",
+                key_id: "k1",
+                idempotency_key: "idem-1",
+                template_id: "t",
+                recipient_hash: &"r".repeat(64),
+                request_hash: &"h1".repeat(32),
+                created_at: "2026-01-01T00:00:00+00:00",
+                updated_at: "2026-01-01T00:00:00+00:00",
+            },
+        )
+        .await
+        .unwrap();
+        assert_eq!(inserted, 1);
+        tx.commit().await.unwrap();
+        crate::apply::update_request_outcome_with_retry(
+            &pool,
+            "req-1",
+            "accepted",
+            Some("resend"),
+            Some("msg-1"),
+            None,
+            "2026-01-01T00:00:01+00:00",
+        )
+        .await
+        .unwrap();
+        let status: String =
+            sqlx::query_scalar("SELECT status FROM integration_email_requests WHERE id=?")
+                .bind("req-1")
+                .fetch_one(&pool)
+                .await
+                .unwrap();
+        assert_eq!(status, "accepted");
+    }
+
+    #[tokio::test]
+    async fn outcome_update_retry_gives_up_after_three_attempts() {
+        let pool = iris_database::init_pool("sqlite::memory:").await.unwrap();
+        sqlx::query("DROP TABLE integration_email_requests")
+            .execute(&pool)
+            .await
+            .unwrap();
+        let started = tokio::time::Instant::now();
+        let err = crate::apply::update_request_outcome_with_retry(
+            &pool,
+            "req-x",
+            "accepted",
+            Some("resend"),
+            Some("msg-1"),
+            None,
+            "2026-01-01T00:00:01+00:00",
+        )
+        .await
+        .unwrap_err();
+        assert!(err.to_string().contains("no such table"), "{err}");
+        // Two backoffs (100ms + 200ms) ran between the three attempts.
+        assert!(
+            started.elapsed() >= std::time::Duration::from_millis(250),
+            "retries did not back off, elapsed {:?}",
+            started.elapsed()
+        );
+    }
+
+    #[tokio::test]
     async fn transactional_email_uses_fixed_sender_and_deduplicates_retries() {
         let relay = fake_relay().await;
         let app = state(

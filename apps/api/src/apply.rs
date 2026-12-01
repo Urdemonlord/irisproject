@@ -1717,6 +1717,61 @@ async fn deliver_pending_send(s: &AppState, row: &sending_db::PendingSend) -> Re
     }
 }
 
+/// How many times storing a transactional outcome is attempted,
+/// including the first try (B1): a transient DB failure after the
+/// relay already answered must not turn the send into a 503 with
+/// the row stuck `sending` and the replay answering 503 forever.
+/// Backoff between attempts, in milliseconds: 100ms, then 200ms.
+const OUTCOME_UPDATE_ATTEMPTS: u32 = 3;
+const OUTCOME_UPDATE_BACKOFF_MS: [u64; 2] = [100, 200];
+
+/// Store one transactional outcome, retrying transient DB failures
+/// (B1). Each retry is logged with the request id. When every
+/// attempt fails the last error is returned unchanged, so the
+/// caller's behaviour on exhaustion is exactly as before: the
+/// handler still propagates the error.
+pub(crate) async fn update_request_outcome_with_retry(
+    pool: &sqlx::SqlitePool,
+    request_id: &str,
+    status: &str,
+    provider: Option<&str>,
+    provider_message_id: Option<&str>,
+    error_message: Option<&str>,
+    now: &str,
+) -> Result<(), sqlx::Error> {
+    let mut attempt = 0u32;
+    loop {
+        attempt += 1;
+        match sending_db::update_request_outcome(
+            pool,
+            request_id,
+            status,
+            provider,
+            provider_message_id,
+            error_message,
+            now,
+        )
+        .await
+        {
+            Ok(()) => return Ok(()),
+            Err(err) if attempt < OUTCOME_UPDATE_ATTEMPTS => {
+                tracing::warn!(
+                    request_id = %request_id,
+                    attempt,
+                    status = %status,
+                    error = %err,
+                    "transactional email outcome update failed, retrying"
+                );
+                tokio::time::sleep(std::time::Duration::from_millis(
+                    OUTCOME_UPDATE_BACKOFF_MS[(attempt - 1) as usize],
+                ))
+                .await;
+            }
+            Err(err) => return Err(err),
+        }
+    }
+}
+
 /// Send one transactional template email for an integration key:
 /// authenticate, render from the live registry, reserve the
 /// request in one `BEGIN IMMEDIATE` transaction (insert +
@@ -1859,7 +1914,7 @@ pub(crate) async fn send_transactional_email(
         .expect("delivery gate above guarantees a relay is configured");
     match relay.send(&message).await {
         Ok(receipt) if !receipt.message_id.trim().is_empty() => {
-            sending_db::update_request_outcome(
+            update_request_outcome_with_retry(
                 &s.pool,
                 &request_id,
                 "accepted",
@@ -1884,7 +1939,7 @@ pub(crate) async fn send_transactional_email(
                 reason = reason,
                 "transactional email relay returned no provider id"
             );
-            sending_db::update_request_outcome(
+            update_request_outcome_with_retry(
                 &s.pool,
                 &request_id,
                 "unknown",
@@ -1918,7 +1973,7 @@ pub(crate) async fn send_transactional_email(
                         reason = %reason,
                         "transactional email rejected by relay"
                     );
-                    sending_db::update_request_outcome(
+                    update_request_outcome_with_retry(
                         &s.pool,
                         &request_id,
                         "failed",
@@ -1943,7 +1998,7 @@ pub(crate) async fn send_transactional_email(
                         reason = %reason,
                         "transactional email relay error"
                     );
-                    sending_db::update_request_outcome(
+                    update_request_outcome_with_retry(
                         &s.pool,
                         &request_id,
                         "unknown",
