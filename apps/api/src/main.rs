@@ -46,6 +46,7 @@ mod notify;
 mod organize;
 mod pending_sends;
 mod signatures;
+mod single_instance;
 mod temp;
 mod transactional_email;
 mod turnstile;
@@ -277,6 +278,24 @@ async fn main() {
             }
         }
     }
+    // Single-instance enforcement (Pakem 001 slice 5, B4): the
+    // pending-sends reset assumes one process serves this API, so
+    // a second process must refuse to start before the sweeper
+    // runs. The lock is an flock on `<db>.lock`, held in
+    // `_single_instance` for the whole process; the kernel
+    // releases it when this process exits, so a crash can never
+    // leave a stale lock behind. This sits after the CLI
+    // early-returns on purpose: the retention timer runs
+    // `cleanup-once` while the server is up, and that mode must
+    // not take the lock.
+    let _single_instance = match single_instance::acquire_single_instance_lock(&config.database_url)
+    {
+        Ok(lock) => lock,
+        Err(e) => {
+            eprintln!("refusing to start: {e}");
+            std::process::exit(1);
+        }
+    };
     tokio::spawn(cleanup::run(state.clone()));
     tokio::spawn(pending_sends::run(state.clone()));
 

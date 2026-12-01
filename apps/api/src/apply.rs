@@ -1547,8 +1547,9 @@ pub(crate) async fn undo_pending_send(
 }
 
 /// Rows left `sending` by a previous process go back to the
-/// queue. Runs once at startup; one process serves this API, so
-/// no other sweeper can hold a live claim while this reset runs.
+/// queue. Runs once at startup; single-process is enforced before
+/// the sweeper spawns (see `single_instance`), so no other
+/// process can hold a live claim while this reset runs.
 pub(crate) async fn reset_stuck_claims(s: &AppState) -> Result<(), ApiError> {
     sending_db::reset_stuck_claims(&s.pool).await?;
     Ok(())

@@ -168,7 +168,8 @@ pub async fn cancel_pending_send(
 /// delivery and row delete) go back to the queue: a stuck row would
 /// silently drop a send, while a re-dispatch is the same
 /// at-least-once window the claim already has. Runs once at
-/// startup; one process serves this API, so no other sweeper can
+/// startup; single-process is enforced before the sweeper spawns
+/// (see `single_instance` in the API), so no other process can
 /// hold a live claim while this reset runs.
 pub async fn reset_stuck_claims(pool: &SqlitePool) -> Result<(), SqlxError> {
     sqlx::query(
