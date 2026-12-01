@@ -1921,10 +1921,41 @@ const OUTCOME_UPDATE_ATTEMPTS: u32 = 3;
 const OUTCOME_UPDATE_BACKOFF_MS: [u64; 2] = [100, 200];
 
 /// Store one transactional outcome, retrying transient DB failures
-/// (B1). Each retry is logged with the request id. When every
+/// (B1): lock contention (SQLITE_BUSY / SQLITE_LOCKED) and pool
+/// exhaustion. A permanent failure (missing table, bad SQL,
+/// constraint, ...) is returned after the first attempt with no
+/// backoff. Each retry is logged with the request id. When every
 /// attempt fails the last error is returned unchanged, so the
 /// caller's behaviour on exhaustion is exactly as before: the
 /// handler still propagates the error.
+/// Whether a failed outcome update is worth retrying (nit fix on
+/// B1): only SQLite lock contention and pool exhaustion are
+/// transient. `sqlx::Error::as_database_error().code()` returns
+/// the decimal string of the *extended* SQLite result code
+/// (sqlx-sqlite `SqliteError::code`, built from
+/// `sqlite3_extended_errcode`), and the primary code lives in
+/// its low byte, so `code & 0xFF` is 5 for every SQLITE_BUSY
+/// variant and 6 for every SQLITE_LOCKED variant. Anything else
+/// (missing table, bad SQL, constraint failure, ...) is
+/// permanent and must fail fast instead of burning two backoffs.
+/// `DatabaseError::kind()` cannot tell them apart: sqlx-sqlite
+/// maps busy/locked to `ErrorKind::Other`.
+pub(crate) fn is_transient_outcome_error(err: &sqlx::Error) -> bool {
+    if matches!(err, sqlx::Error::PoolTimedOut) {
+        return true;
+    }
+    let Some(db_err) = err.as_database_error() else {
+        return false;
+    };
+    let Some(code) = db_err.code() else {
+        return false;
+    };
+    match code.parse::<i32>() {
+        Ok(code) => matches!(code & 0xFF, 5 | 6),
+        Err(_) => false,
+    }
+}
+
 pub(crate) async fn update_request_outcome_with_retry(
     pool: &sqlx::SqlitePool,
     request_id: &str,
@@ -1949,7 +1980,7 @@ pub(crate) async fn update_request_outcome_with_retry(
         .await
         {
             Ok(()) => return Ok(()),
-            Err(err) if attempt < OUTCOME_UPDATE_ATTEMPTS => {
+            Err(err) if attempt < OUTCOME_UPDATE_ATTEMPTS && is_transient_outcome_error(&err) => {
                 tracing::warn!(
                     request_id = %request_id,
                     attempt,

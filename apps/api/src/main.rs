@@ -2267,7 +2267,7 @@ mod password_reset_webhook_tests {
     }
 
     #[tokio::test]
-    async fn outcome_update_retry_gives_up_after_three_attempts() {
+    async fn outcome_update_retry_fails_fast_on_permanent_error() {
         let pool = iris_database::init_pool("sqlite::memory:").await.unwrap();
         sqlx::query("DROP TABLE integration_email_requests")
             .execute(&pool)
@@ -2286,12 +2286,156 @@ mod password_reset_webhook_tests {
         .await
         .unwrap_err();
         assert!(err.to_string().contains("no such table"), "{err}");
-        // Two backoffs (100ms + 200ms) ran between the three attempts.
+        // A permanent error fails after exactly one attempt: neither
+        // backoff (100ms + 200ms) ran. 200ms leaves room for a
+        // slow machine while still proving both backoffs were
+        // skipped (they alone cost 300ms).
         assert!(
-            started.elapsed() >= std::time::Duration::from_millis(250),
-            "retries did not back off, elapsed {:?}",
+            started.elapsed() < std::time::Duration::from_millis(200),
+            "permanent error was retried, elapsed {:?}",
             started.elapsed()
         );
+        assert!(!crate::apply::is_transient_outcome_error(&err));
+    }
+
+    #[tokio::test]
+    async fn outcome_update_retry_retries_transient_lock_errors() {
+        use sqlx::Connection;
+        use std::str::FromStr;
+        // A temp file DB, so a second connection can hold a write
+        // lock against the helper's pool.
+        let dir = std::env::temp_dir().join(format!("iris-nit-busy-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let db_path = dir.join("iris.db");
+        let url = format!("sqlite:{}", db_path.display());
+        let pool = iris_database::init_pool(&url).await.unwrap();
+        sqlx::query("INSERT INTO integration_keys (key_id,app_id,token_hash,scopes_json,created_at) VALUES (?,?,?,?,?)")
+            .bind("k1")
+            .bind("alpha")
+            .bind("0".repeat(64))
+            .bind("[\"email:template:t\"]")
+            .bind(auth::now())
+            .execute(&pool)
+            .await
+            .unwrap();
+        let mut tx = pool.begin().await.unwrap();
+        let inserted = iris_database::sending::insert_email_request(
+            &mut tx,
+            &iris_database::sending::NewEmailRequest {
+                id: "req-1",
+                key_id: "k1",
+                idempotency_key: "idem-1",
+                template_id: "t",
+                recipient_hash: &"r".repeat(64),
+                request_hash: &"h1".repeat(32),
+                created_at: "2026-01-01T00:00:00+00:00",
+                updated_at: "2026-01-01T00:00:00+00:00",
+            },
+        )
+        .await
+        .unwrap();
+        assert_eq!(inserted, 1);
+        tx.commit().await.unwrap();
+        // A second connection holds a write lock (BEGIN IMMEDIATE).
+        let mut holder = sqlx::SqliteConnection::connect(&url).await.unwrap();
+        sqlx::query("BEGIN IMMEDIATE")
+            .execute(&mut holder)
+            .await
+            .unwrap();
+        // Helper pool with busy_timeout=0: lock contention fails at
+        // once instead of waiting out init_pool's 5s busy timeout
+        // on every attempt.
+        let fast_opts = sqlx::sqlite::SqliteConnectOptions::from_str(&url)
+            .unwrap()
+            .busy_timeout(std::time::Duration::ZERO);
+        let fast_pool = sqlx::SqlitePool::connect_with(fast_opts).await.unwrap();
+        let started = tokio::time::Instant::now();
+        let err = crate::apply::update_request_outcome_with_retry(
+            &fast_pool,
+            "req-1",
+            "accepted",
+            Some("resend"),
+            Some("msg-1"),
+            None,
+            "2026-01-01T00:00:01+00:00",
+        )
+        .await
+        .unwrap_err();
+        assert!(err.to_string().contains("locked"), "{err}");
+        // Two backoffs (100ms + 200ms) ran between the three
+        // attempts, and no 5s busy timeout was waited out.
+        assert!(
+            started.elapsed() >= std::time::Duration::from_millis(250),
+            "transient error was not retried, elapsed {:?}",
+            started.elapsed()
+        );
+        assert!(
+            started.elapsed() < std::time::Duration::from_secs(10),
+            "transient retries stalled, elapsed {:?}",
+            started.elapsed()
+        );
+        // The predicate saw a real SQLITE_BUSY error, not a mock.
+        assert!(crate::apply::is_transient_outcome_error(&err));
+        // Release the lock: the same update now succeeds, proving
+        // the lock (not the row) was the failure.
+        sqlx::query("ROLLBACK").execute(&mut holder).await.unwrap();
+        crate::apply::update_request_outcome_with_retry(
+            &fast_pool,
+            "req-1",
+            "accepted",
+            Some("resend"),
+            Some("msg-1"),
+            None,
+            "2026-01-01T00:00:01+00:00",
+        )
+        .await
+        .unwrap();
+        fast_pool.close().await;
+        pool.close().await;
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn transient_outcome_error_classifies_real_sqlite_errors() {
+        let pool = iris_database::init_pool("sqlite::memory:").await.unwrap();
+        // Permanent: UNIQUE violation (extended code 2067).
+        sqlx::query("INSERT INTO integration_keys (key_id,app_id,token_hash,scopes_json,created_at) VALUES (?,?,?,?,?)")
+            .bind("k1")
+            .bind("alpha")
+            .bind("0".repeat(64))
+            .bind("[\"email:template:t\"]")
+            .bind(auth::now())
+            .execute(&pool)
+            .await
+            .unwrap();
+        let dup = sqlx::query("INSERT INTO integration_keys (key_id,app_id,token_hash,scopes_json,created_at) VALUES (?,?,?,?,?)")
+            .bind("k1")
+            .bind("alpha")
+            .bind("0".repeat(64))
+            .bind("[\"email:template:t\"]")
+            .bind(auth::now())
+            .execute(&pool)
+            .await
+            .unwrap_err();
+        assert!(!crate::apply::is_transient_outcome_error(&dup), "{dup}");
+        // Permanent: missing table (code 1).
+        sqlx::query("DROP TABLE integration_email_requests")
+            .execute(&pool)
+            .await
+            .unwrap();
+        let missing = sqlx::query("UPDATE integration_email_requests SET status='x' WHERE id='y'")
+            .execute(&pool)
+            .await
+            .unwrap_err();
+        assert!(
+            !crate::apply::is_transient_outcome_error(&missing),
+            "{missing}"
+        );
+        // Transient by construction: pool exhaustion is always retried.
+        assert!(crate::apply::is_transient_outcome_error(
+            &sqlx::Error::PoolTimedOut
+        ));
     }
 
     #[tokio::test]
