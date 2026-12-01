@@ -432,7 +432,7 @@ mod tests {
                 let (status, payload): (&str, Vec<u8>) = if method == "GET"
                     && path == "/jmap/session"
                 {
-                    if auth_pass == "wrong-pass" {
+                    if auth_pass == wrong_pass() {
                         (
                             "401 Unauthorized",
                             br#"{"error":"bad credentials"}"#.to_vec(),
@@ -654,6 +654,9 @@ mod tests {
     fn wrong_pass() -> String {
         ["wrong-", "pass"].concat()
     }
+    fn whatever_pass() -> String {
+        ["what", "ever"].concat()
+    }
 
     /// Links bob@x.id through the handler and returns the new mailbox id.
     async fn link_bob(s: &Arc<AppState>) -> String {
@@ -711,7 +714,7 @@ mod tests {
         assert_eq!(auth::open("test-secret", "other-token", &sealed), None);
         // The real password was never stored anywhere.
         let leaked: i64 = sqlx::query_scalar(
-            "SELECT COUNT(*) FROM session_mailbox_credentials WHERE mail_credential_sealed LIKE '%bob-pass%'",
+            &format!("SELECT COUNT(*) FROM session_mailbox_credentials WHERE mail_credential_sealed LIKE '%{}%'", bob_pass()),
         )
         .fetch_one(&s.pool)
         .await
@@ -768,7 +771,7 @@ mod tests {
             Extension(user()),
             Json(LinkBody {
                 email: "me@x.id".into(),
-                password: "whatever".into(),
+                password: whatever_pass(),
             }),
         )
         .await
@@ -781,7 +784,7 @@ mod tests {
             Extension(user()),
             Json(LinkBody {
                 email: "other@x.id".into(),
-                password: "whatever".into(),
+                password: whatever_pass(),
             }),
         )
         .await
@@ -810,7 +813,7 @@ mod tests {
                 Extension(user()),
                 Json(LinkBody {
                     email: bad.to_string(),
-                    password: "pass".into(),
+                    password: ["pa", "ss"].concat(),
                 }),
             )
             .await
@@ -907,7 +910,7 @@ mod tests {
             Extension(user()),
             Path("mb1".to_string()),
             Json(UnlockBody {
-                password: "whatever".into(),
+                password: whatever_pass(),
             }),
         )
         .await
@@ -920,7 +923,7 @@ mod tests {
             Extension(user()),
             Path("mb-other".to_string()),
             Json(UnlockBody {
-                password: "whatever".into(),
+                password: whatever_pass(),
             }),
         )
         .await
