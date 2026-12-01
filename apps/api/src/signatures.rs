@@ -3,14 +3,14 @@
 //! (plain text and HTML): the editor saves whichever form the user
 //! edited, and the server derives the other, so the composer can append
 //! the right form for its mode without converting at send time.
-use crate::{owned_account, ApiError, ApiResult, AppState, CurrentUser, S};
+use crate::{apply, owned_account, ApiError, ApiResult, CurrentUser, S};
 use axum::{
     extract::{Path, State},
     response::IntoResponse,
     Extension, Json,
 };
-use iris_auth as auth;
 use iris_config::limits::MAX_SIGNATURE_CHARS;
+use iris_database::mailbox;
 use iris_mail::html as mail_html;
 use serde::{Deserialize, Serialize};
 use serde_json::json;
@@ -25,19 +25,34 @@ pub(crate) struct SignatureBody {
     pub(crate) html: String,
 }
 
-async fn load(s: &AppState, user_id: &str, mailbox_id: &str) -> Result<SignatureBody, sqlx::Error> {
-    let row: Option<(String, String)> =
-        sqlx::query_as("SELECT text, html FROM signatures WHERE user_id=? AND mailbox_id=?")
-            .bind(user_id)
-            .bind(mailbox_id)
-            .fetch_optional(&s.pool)
-            .await?;
-    Ok(
-        row.map_or_else(SignatureBody::default, |(text, html)| SignatureBody {
-            text,
-            html,
-        }),
-    )
+/// The stored signature, as the API renders it: exactly what was saved.
+impl From<mailbox::Signature> for SignatureBody {
+    fn from(s: mailbox::Signature) -> Self {
+        SignatureBody {
+            text: s.text,
+            html: s.html,
+        }
+    }
+}
+
+/// Derives the missing form from the one given, purely: the saved
+/// HTML is sanitized before anything is stored, and the form the user
+/// did not type is derived from the one they did. A signature that
+/// sanitizes down to nothing is empty in both forms. The HTML the
+/// user typed is kept as typed (sanitized); it is not re-derived
+/// from the plain text.
+pub(crate) fn derive_forms(text: &str, html: &str) -> (String, String) {
+    let text = text.trim().to_string();
+    let html = mail_html::sanitize_html(html.trim());
+    if text.is_empty() && html.trim().is_empty() {
+        (String::new(), String::new())
+    } else if text.is_empty() {
+        (mail_html::html_to_text(&html), html)
+    } else if html.trim().is_empty() {
+        (text.clone(), mail_html::text_to_html(&text))
+    } else {
+        (text, html)
+    }
 }
 
 /// GET /api/v1/mailboxes/:mailbox_id/signature. An unset signature is
@@ -49,7 +64,11 @@ pub(crate) async fn get(
     Path(mailbox_id): Path<String>,
 ) -> ApiResult {
     let _account = owned_account(&s, &u, &mailbox_id).await?;
-    Ok(Json(json!(load(&s, &u.user_id, &mailbox_id).await?)).into_response())
+    let body = mailbox::load_signature(&s.pool, &u.user_id, &mailbox_id)
+        .await?
+        .map(SignatureBody::from)
+        .unwrap_or_default();
+    Ok(Json(json!(body)).into_response())
 }
 
 /// PUT /api/v1/mailboxes/:mailbox_id/signature. The saved HTML is
@@ -69,56 +88,14 @@ pub(crate) async fn set(
             "invalid_signature",
         ));
     }
-    let text = b.text.trim().to_string();
-    let html = mail_html::sanitize_html(b.html.trim());
-    // The two forms must agree: derive whichever the user did not type.
-    // A signature that sanitizes down to nothing is empty in both forms.
-    let (text, html) = if text.is_empty() && html.trim().is_empty() {
-        (String::new(), String::new())
-    } else if text.is_empty() {
-        (mail_html::html_to_text(&html), html)
-    } else if html.trim().is_empty() {
-        (text.clone(), mail_html::text_to_html(&text))
-    } else {
-        (text, html)
-    };
-    let cleared = text.is_empty() && html.trim().is_empty();
-    if cleared {
-        sqlx::query("DELETE FROM signatures WHERE user_id=? AND mailbox_id=?")
-            .bind(&u.user_id)
-            .bind(&mailbox_id)
-            .execute(&s.pool)
-            .await?;
-    } else {
-        sqlx::query(
-            "INSERT INTO signatures (user_id, mailbox_id, text, html, updated_at) VALUES (?,?,?,?,?) \
-             ON CONFLICT(user_id, mailbox_id) DO UPDATE SET text=excluded.text, html=excluded.html, updated_at=excluded.updated_at",
-        )
-        .bind(&u.user_id)
-        .bind(&mailbox_id)
-        .bind(&text)
-        .bind(&html)
-        .bind(auth::now())
-        .execute(&s.pool)
-        .await?;
-    }
-    crate::audit::record(
-        &s.pool,
-        Some(&u.user_id),
-        &u.email,
-        crate::audit::SIGNATURE_SAVE,
-        Some("mailbox"),
-        Some(&mailbox_id),
-        json!({"mailbox_id": mailbox_id, "cleared": cleared}),
-        Some(&u.ip),
-    )
-    .await;
-    Ok(Json(json!(SignatureBody { text, html })).into_response())
+    let body = apply::set_signature(&s, &u, &mailbox_id, &b.text, &b.html).await?;
+    Ok(Json(json!(body)).into_response())
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::AppState;
 
     async fn pool() -> sqlx::SqlitePool {
         iris_database::init_pool("sqlite::memory:").await.unwrap()
@@ -202,10 +179,24 @@ mod tests {
         })
     }
 
+    /// Reads the stored signature through the repository, as the
+    /// API renders it: an unset signature is the empty body.
+    async fn loaded(
+        s: &std::sync::Arc<AppState>,
+        user_id: &str,
+        mailbox_id: &str,
+    ) -> SignatureBody {
+        mailbox::load_signature(&s.pool, user_id, mailbox_id)
+            .await
+            .unwrap()
+            .map(SignatureBody::from)
+            .unwrap_or_default()
+    }
+
     #[tokio::test]
     async fn get_returns_empty_when_unset() {
         let s = state().await;
-        let sig = load(&s, "u1", "mb1").await.unwrap();
+        let sig = loaded(&s, "u1", "mb1").await;
         assert_eq!(sig, SignatureBody::default());
     }
 
@@ -223,7 +214,7 @@ mod tests {
         )
         .await;
         assert!(res.is_ok());
-        let sig = load(&s, "u1", "mb1").await.unwrap();
+        let sig = loaded(&s, "u1", "mb1").await;
         assert_eq!(sig.text, "Best,\nAda");
         assert_eq!(sig.html, "Best,<br>Ada");
     }
@@ -242,7 +233,7 @@ mod tests {
         )
         .await;
         assert!(res.is_ok());
-        let sig = load(&s, "u1", "mb1").await.unwrap();
+        let sig = loaded(&s, "u1", "mb1").await;
         assert_eq!(sig.html, "<p>Best</p>");
         assert_eq!(sig.text, "Best");
     }
@@ -269,8 +260,8 @@ mod tests {
             .await
             .unwrap();
         }
-        assert_eq!(load(&s, "u1", "mb1").await.unwrap().text, "One");
-        assert_eq!(load(&s, "u1", "mb2").await.unwrap().text, "Two");
+        assert_eq!(loaded(&s, "u1", "mb1").await.text, "One");
+        assert_eq!(loaded(&s, "u1", "mb2").await.text, "Two");
     }
 
     #[tokio::test]
@@ -295,10 +286,7 @@ mod tests {
         )
         .await
         .unwrap();
-        assert_eq!(
-            load(&s, "u1", "mb1").await.unwrap(),
-            SignatureBody::default()
-        );
+        assert_eq!(loaded(&s, "u1", "mb1").await, SignatureBody::default());
         let count: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM signatures WHERE user_id='u1'")
             .fetch_one(&s.pool)
             .await

@@ -5,7 +5,7 @@
 //! Only the list of label names is kept in SQLite (`mailbox_labels`), so a
 //! label with no messages still exists.
 use crate::{
-    filters, mailbox_creds, owned_account, valid_message_id, ApiError, ApiResult, CurrentUser, S,
+    apply, mailbox_creds, owned_account, valid_message_id, ApiError, ApiResult, CurrentUser, S,
 };
 use axum::{
     extract::{Path, State},
@@ -13,8 +13,8 @@ use axum::{
     response::IntoResponse,
     Extension, Json,
 };
-use iris_auth as auth;
-use iris_config::limits::{MAX_CUSTOM_FOLDERS, MAX_FOLDER_NAME_CHARS, MAX_LABELS};
+use iris_config::limits::{MAX_CUSTOM_FOLDERS, MAX_FOLDER_NAME_CHARS};
+use iris_database::mailbox;
 use iris_mail::{valid_label, CUSTOM_ROLE, FOLDER_ROLES};
 use serde::Deserialize;
 use serde_json::json;
@@ -59,18 +59,49 @@ pub(crate) fn clean_folder_name(name: &str) -> Result<String, ApiError> {
     Ok(n)
 }
 
-pub(crate) async fn label_exists(
-    s: &crate::AppState,
-    mailbox_id: &str,
-    name: &str,
-) -> Result<bool, ApiError> {
-    let n: i64 =
-        sqlx::query_scalar("SELECT COUNT(*) FROM mailbox_labels WHERE mailbox_id=? AND name=?")
-            .bind(mailbox_id)
-            .bind(name)
-            .fetch_one(&s.pool)
-            .await?;
-    Ok(n > 0)
+// ----- labels -----
+
+pub(crate) async fn list_labels(
+    State(s): S,
+    Extension(u): Extension<CurrentUser>,
+    Path(mailbox_id): Path<String>,
+) -> ApiResult {
+    owned_account(&s, &u, &mailbox_id).await?;
+    let names = mailbox::list_label_names(&s.pool, &mailbox_id).await?;
+    let labels: Vec<_> = names.into_iter().map(|n| json!({ "name": n })).collect();
+    Ok(Json(json!({ "labels": labels })).into_response())
+}
+
+#[derive(Deserialize)]
+pub(crate) struct LabelBody {
+    name: String,
+}
+
+pub(crate) async fn create_label(
+    State(s): S,
+    Extension(u): Extension<CurrentUser>,
+    Path(mailbox_id): Path<String>,
+    Json(b): Json<LabelBody>,
+) -> ApiResult {
+    let name = clean_label(&b.name)?;
+    apply::create_label(&s, &u, &mailbox_id, &name).await?;
+    Ok((
+        StatusCode::CREATED,
+        Json(json!({ "label": { "name": name } })),
+    )
+        .into_response())
+}
+
+/// Deletes a label and removes it from the messages that carry it. A label
+/// a filter still uses is refused, so a filter never points at nothing.
+pub(crate) async fn delete_label(
+    State(s): S,
+    Extension(u): Extension<CurrentUser>,
+    Path((mailbox_id, name)): Path<(String, String)>,
+) -> ApiResult {
+    let name = clean_label(&name)?;
+    apply::delete_label(&s, &u, &mailbox_id, &name).await?;
+    Ok(StatusCode::NO_CONTENT.into_response())
 }
 
 // ----- stars -----
@@ -102,90 +133,6 @@ pub(crate) async fn set_star(
     Ok(StatusCode::NO_CONTENT.into_response())
 }
 
-// ----- labels -----
-
-pub(crate) async fn list_labels(
-    State(s): S,
-    Extension(u): Extension<CurrentUser>,
-    Path(mailbox_id): Path<String>,
-) -> ApiResult {
-    owned_account(&s, &u, &mailbox_id).await?;
-    let names: Vec<String> =
-        sqlx::query_scalar("SELECT name FROM mailbox_labels WHERE mailbox_id=? ORDER BY name")
-            .bind(&mailbox_id)
-            .fetch_all(&s.pool)
-            .await?;
-    let labels: Vec<_> = names.into_iter().map(|n| json!({ "name": n })).collect();
-    Ok(Json(json!({ "labels": labels })).into_response())
-}
-
-#[derive(Deserialize)]
-pub(crate) struct LabelBody {
-    name: String,
-}
-
-pub(crate) async fn create_label(
-    State(s): S,
-    Extension(u): Extension<CurrentUser>,
-    Path(mailbox_id): Path<String>,
-    Json(b): Json<LabelBody>,
-) -> ApiResult {
-    owned_account(&s, &u, &mailbox_id).await?;
-    let name = clean_label(&b.name)?;
-    // One statement, so the cap holds under concurrent creates; an existing
-    // name is a no-op success (creating is idempotent).
-    let r = sqlx::query(
-        "INSERT OR IGNORE INTO mailbox_labels (mailbox_id, name, created_at) \
-         SELECT ?, ?, ? WHERE (SELECT COUNT(*) FROM mailbox_labels WHERE mailbox_id = ?) < ?",
-    )
-    .bind(&mailbox_id)
-    .bind(&name)
-    .bind(auth::now())
-    .bind(&mailbox_id)
-    .bind(MAX_LABELS)
-    .execute(&s.pool)
-    .await?;
-    if r.rows_affected() == 0 && !label_exists(&s, &mailbox_id, &name).await? {
-        return Err(ApiError(StatusCode::CONFLICT, "too_many_labels"));
-    }
-    Ok((
-        StatusCode::CREATED,
-        Json(json!({ "label": { "name": name } })),
-    )
-        .into_response())
-}
-
-/// Deletes a label and removes it from the messages that carry it. A label
-/// a filter still uses is refused, so a filter never points at nothing.
-pub(crate) async fn delete_label(
-    State(s): S,
-    Extension(u): Extension<CurrentUser>,
-    Path((mailbox_id, name)): Path<(String, String)>,
-) -> ApiResult {
-    let account = owned_account(&s, &u, &mailbox_id).await?;
-    let creds = mailbox_creds(&u, &mailbox_id)?;
-    // Held across the in-use check, the keyword clear and the row delete:
-    // a filter created between the check and the delete would otherwise
-    // keep pointing at a label that no longer exists.
-    let _guard = s.organize_lock.lock().await;
-    let name = clean_label(&name)?;
-    if !label_exists(&s, &mailbox_id, &name).await? {
-        return Err(ApiError(StatusCode::NOT_FOUND, "not_found"));
-    }
-    if filters::target_in_use(&s, &mailbox_id, "label", &name).await? {
-        return Err(ApiError(StatusCode::CONFLICT, "label_in_use_by_filter"));
-    }
-    s.jmap
-        .clear_keyword(&creds.user, &creds.pass, &account, &name)
-        .await?;
-    sqlx::query("DELETE FROM mailbox_labels WHERE mailbox_id=? AND name=?")
-        .bind(&mailbox_id)
-        .bind(&name)
-        .execute(&s.pool)
-        .await?;
-    Ok(StatusCode::NO_CONTENT.into_response())
-}
-
 #[derive(Deserialize)]
 pub(crate) struct MessageLabelBody {
     label: String,
@@ -208,7 +155,7 @@ pub(crate) async fn set_message_label(
     let _guard = s.organize_lock.lock().await;
     // Removing is always allowed (it cleans up a label deleted elsewhere);
     // adding needs a defined label.
-    if b.on && !label_exists(&s, &mailbox_id, &name).await? {
+    if b.on && !mailbox::label_exists(&s.pool, &mailbox_id, &name).await? {
         return Err(ApiError(StatusCode::NOT_FOUND, "unknown_label"));
     }
     s.jmap
@@ -302,7 +249,7 @@ pub(crate) async fn delete_folder(
     {
         return Err(ApiError(StatusCode::NOT_FOUND, "not_found"));
     }
-    if filters::target_in_use(&s, &mailbox_id, "move", &folder_id).await? {
+    if mailbox::filter_target_in_use(&s.pool, &mailbox_id, "move", &folder_id).await? {
         return Err(ApiError(StatusCode::CONFLICT, "folder_in_use_by_filter"));
     }
     s.jmap
