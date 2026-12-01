@@ -35,11 +35,13 @@
 //!
 //! The TempInbox orchestrators at the end of this file are the
 //! pure-SQLite shape: snapshot, pure decide, one repository
-//! transaction, no lock (the transaction is the guard), no audit
-//! (temp inboxes were never audited). The capability check
-//! (`authorize_temp_inbox`) is the one place the token is compared
-//! and the expiry flip and access touch happen, so every temp
-//! endpoint shares it.
+//! transaction, no audit (temp inboxes were never audited).
+//! `create_temp_inbox` is the one exception: it takes
+//! `organize_lock`, because the limit counts are read outside the
+//! insert transaction and check+insert must serialize (see its
+//! comment). The capability check (`authorize_temp_inbox`) is the
+//! one place the token is compared and the expiry flip and access
+//! touch happen, so every temp endpoint shares it.
 
 use crate::{audit, mailbox_creds, organize, valid_message_id, ApiError, AppState, CurrentUser};
 use axum::http::StatusCode;
