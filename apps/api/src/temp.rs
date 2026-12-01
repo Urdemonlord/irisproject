@@ -14,15 +14,14 @@ use axum::{
 use chrono::{DateTime, Duration, SecondsFormat, Utc};
 use iris_auth as auth;
 use iris_config::limits::{
-    ACTIVE_PER_CLIENT, IP_CREATES_PER_HOUR, MAX_TEMP_EXTENSIONS, MAX_TEMP_INBOX_LIFETIME_HOURS,
-    TEMP_EXTEND_HOURS, TEMP_INBOX_MESSAGE_LIMIT,
+    MAX_TEMP_EXTENSIONS, MAX_TEMP_INBOX_LIFETIME_HOURS, TEMP_EXTEND_HOURS, TEMP_INBOX_MESSAGE_LIMIT,
 };
 use serde_json::json;
 use std::net::SocketAddr;
 
 const CLIENT_COOKIE: &str = "iris_temp_client";
 
-fn ts(t: DateTime<Utc>) -> String {
+pub(crate) fn ts(t: DateTime<Utc>) -> String {
     t.to_rfc3339_opts(SecondsFormat::Secs, true)
 }
 
@@ -69,35 +68,30 @@ pub async fn create(
         .unwrap_or_else(auth::new_token);
     let client_subject = auth::hash_token(&format!("temp-client:{client}"));
     let expiry = Duration::hours(s.config.temp_inbox_default_expiry_hours.max(1) as i64);
-
-    let count = |subject: &str, since: DateTime<Utc>| {
-        sqlx::query_scalar::<_, i64>("SELECT COUNT(*) FROM rate_limit_events WHERE subject_hash=? AND action='temp_create' AND outcome='allowed' AND occurred_at>?")
-            .bind(subject.to_string()).bind(ts(since)).fetch_one(&s.pool)
-    };
-    let log = |subject: &str, outcome: &'static str| {
-        sqlx::query("INSERT INTO rate_limit_events (id,subject_hash,action,occurred_at,outcome) VALUES (?,?,'temp_create',?,?)")
-            .bind(uuid::Uuid::new_v4().to_string()).bind(subject.to_string()).bind(ts(now)).bind(outcome).execute(&s.pool)
-    };
-    if count(&ip_subject, now - Duration::hours(1)).await? >= IP_CREATES_PER_HOUR {
-        log(&ip_subject, "blocked").await?;
-        return Err(ApiError(StatusCode::TOO_MANY_REQUESTS, "rate_limited"));
-    }
-    // Inboxes live `expiry`, so creations within that window = currently active inboxes.
-    if count(&client_subject, now - expiry).await? >= ACTIVE_PER_CLIENT {
-        log(&client_subject, "blocked").await?;
-        return Err(ApiError(StatusCode::TOO_MANY_REQUESTS, "quota_exceeded"));
-    }
-
     let id = uuid::Uuid::new_v4().to_string();
     let token = auth::new_token();
     let address = format!("{}@{}", random_local_part(), s.config.temp_inbox_domain);
     let expires_at = now + expiry;
-    sqlx::query("INSERT INTO temporary_inboxes (id,address,access_token_hash,created_at,expires_at,created_ip_hash) VALUES (?,?,?,?,?,?)")
-        .bind(&id).bind(&address).bind(auth::hash_token(&token)).bind(ts(now)).bind(ts(expires_at)).bind(&ip_subject)
-        .execute(&s.pool).await?;
-    log(&ip_subject, "allowed").await?;
-    log(&client_subject, "allowed").await?;
-
+    let created_at = ts(now);
+    let expires_at_s = ts(expires_at);
+    let ip_window_start = ts(now - Duration::hours(1));
+    let client_window_start = ts(now - expiry);
+    let created = crate::apply::create_temp_inbox(
+        &s,
+        &crate::apply::NewTempInbox {
+            id: &id,
+            address: &address,
+            token: &token,
+            ip_subject: &ip_subject,
+            client_subject: &client_subject,
+            created_at: &created_at,
+            expires_at: &expires_at_s,
+            expires_in_seconds: expiry.num_seconds(),
+            ip_window_start: &ip_window_start,
+            client_window_start: &client_window_start,
+        },
+    )
+    .await?;
     let secure = if s.config.env == "production" {
         "; Secure"
     } else {
@@ -108,66 +102,41 @@ pub async fn create(
         StatusCode::CREATED,
         [(header::SET_COOKIE, set)],
         Json(json!({
-            "id": id, "address": address, "access_token": token,
-            "created_at": ts(now), "expires_at": ts(expires_at),
-            "expires_in_seconds": expiry.num_seconds(),
+            "id": created.id, "address": created.address, "access_token": created.access_token,
+            "created_at": created.created_at, "expires_at": created.expires_at,
+            "expires_in_seconds": created.expires_in_seconds,
         })),
     )
         .into_response())
 }
 
-struct Inbox {
-    address: String,
-    created_at: String,
-    expires_at: String,
-    /// 1-hour extensions used so far (migration 007).
-    extensions: i64,
-}
-
-fn parse_ts(s: &str) -> Option<DateTime<Utc>> {
-    DateTime::parse_from_rfc3339(s)
-        .ok()
-        .map(|t| t.with_timezone(&Utc))
-}
-
-/// Capability check: bearer token must match, inbox must be active and unexpired.
-/// Expired inboxes are flipped to `expired` and answer 410 Gone.
-async fn authorize(s: &crate::AppState, id: &str, headers: &HeaderMap) -> Result<Inbox, ApiError> {
-    let token = headers
+/// The Bearer capability token, or 401 when the header is missing
+/// or malformed. The orchestrator answers 404 for a wrong token,
+/// so a token can never enumerate inbox ids.
+fn bearer_token(headers: &HeaderMap) -> Result<&str, ApiError> {
+    headers
         .get(header::AUTHORIZATION)
         .and_then(|h| h.to_str().ok())
         .and_then(|h| h.strip_prefix("Bearer "))
-        .ok_or(ApiError(StatusCode::UNAUTHORIZED, "unauthorized"))?;
-    let row: Option<(String, String, String, String, String, i64)> = sqlx::query_as(
-        "SELECT address,access_token_hash,status,created_at,expires_at,extensions FROM temporary_inboxes WHERE id=?",
-    ).bind(id).fetch_optional(&s.pool).await?;
-    // Same 404 for unknown id and wrong token: no inbox enumeration.
-    let (address, _, status, created_at, expires_at, extensions) = row
-        .filter(|r| r.1 == auth::hash_token(token))
-        .ok_or(ApiError(StatusCode::NOT_FOUND, "not_found"))?;
-    let now = ts(Utc::now());
-    if status != "active" || expires_at <= now {
-        if status == "active" {
-            sqlx::query(
-                "UPDATE temporary_inboxes SET status='expired' WHERE id=? AND status='active'",
-            )
-            .bind(id)
-            .execute(&s.pool)
-            .await?;
-        }
-        return Err(ApiError(StatusCode::GONE, "expired"));
-    }
-    sqlx::query("UPDATE temporary_inboxes SET last_accessed_at=? WHERE id=?")
-        .bind(&now)
-        .bind(id)
-        .execute(&s.pool)
-        .await?;
-    Ok(Inbox {
-        address,
-        created_at,
-        expires_at,
-        extensions,
-    })
+        .ok_or(ApiError(StatusCode::UNAUTHORIZED, "unauthorized"))
+}
+
+/// The shared capability check for the read endpoints: Bearer
+/// token, then the orchestrator's authorize (same 404 for an
+/// unknown id and a wrong token, 410 for an expired inbox).
+async fn authorize_temp(
+    s: &crate::AppState,
+    id: &str,
+    headers: &HeaderMap,
+) -> Result<crate::apply::TempInboxView, ApiError> {
+    let token = bearer_token(headers)?;
+    crate::apply::authorize_temp_inbox(s, id, token).await
+}
+
+pub(crate) fn parse_ts(s: &str) -> Option<DateTime<Utc>> {
+    DateTime::parse_from_rfc3339(s)
+        .ok()
+        .map(|t| t.with_timezone(&Utc))
 }
 
 fn seconds_left(expires_at: &str) -> i64 {
@@ -181,7 +150,7 @@ pub async fn status(
     Path(id): Path<String>,
     headers: HeaderMap,
 ) -> ApiResult {
-    let i = authorize(&s, &id, &headers).await?;
+    let i = authorize_temp(&s, &id, &headers).await?;
     Ok(Json(json!({
         "id": id, "address": i.address, "status": "active",
         "created_at": i.created_at, "expires_at": i.expires_at,
@@ -196,7 +165,7 @@ pub async fn status(
 /// is possible: the extension count is spent, or the lifetime cap leaves no
 /// room past the current expiry. Pure, so the cap rules are testable
 /// without a database.
-fn extended_expiry(
+pub(crate) fn extended_expiry(
     now: DateTime<Utc>,
     current_expires_at: DateTime<Utc>,
     created_at: DateTime<Utc>,
@@ -223,65 +192,16 @@ pub async fn extend(
     Path(id): Path<String>,
     headers: HeaderMap,
 ) -> ApiResult {
-    let i = authorize(&s, &id, &headers).await?;
-    let now = Utc::now();
-    let created_at = parse_ts(&i.created_at).ok_or(ApiError(
-        StatusCode::INTERNAL_SERVER_ERROR,
-        "internal_error",
-    ))?;
-    let expires_at = parse_ts(&i.expires_at).ok_or(ApiError(
-        StatusCode::INTERNAL_SERVER_ERROR,
-        "internal_error",
-    ))?;
-    let Some(next) = extended_expiry(now, expires_at, created_at, i.extensions) else {
-        return Err(ApiError(StatusCode::CONFLICT, "extension_limit_reached"));
-    };
-    // Conditional UPDATE: if the row stopped being active between the
-    // authorize check and this write (expiry, delete), nothing changes
-    // and the caller hears 410 instead of a phantom extension.
-    let updated = sqlx::query(
-        "UPDATE temporary_inboxes SET expires_at=?, extensions=extensions+1 WHERE id=? AND status='active'",
-    )
-    .bind(ts(next))
-    .bind(&id)
-    .execute(&s.pool)
-    .await?;
-    if updated.rows_affected() == 0 {
-        return Err(ApiError(StatusCode::GONE, "expired"));
-    }
-    let extensions = i.extensions + 1;
+    let token = bearer_token(&headers)?;
+    let e = crate::apply::extend_temp_inbox(&s, &id, token).await?;
     Ok(Json(json!({
-        "id": id, "address": i.address, "status": "active",
-        "created_at": i.created_at, "expires_at": ts(next),
-        "expires_in_seconds": (next - now).num_seconds().max(0),
-        "extensions": extensions,
-        "extensions_left": MAX_TEMP_EXTENSIONS - extensions,
+        "id": id, "address": e.address, "status": "active",
+        "created_at": e.created_at, "expires_at": e.expires_at,
+        "expires_in_seconds": e.expires_in_seconds,
+        "extensions": e.extensions,
+        "extensions_left": MAX_TEMP_EXTENSIONS - e.extensions,
     }))
     .into_response())
-}
-
-/// Shared delete write: mark an active inbox `deletion_pending` so the
-/// address stops at once and the retention job purges the mail. Returns
-/// the deletion time when a row flipped from active, `None` when the id
-/// is unknown or not active. Both the user-facing delete (after the
-/// Bearer check) and the admin delete use this, so the semantics stay
-/// identical.
-pub(crate) async fn mark_deletion_pending(
-    pool: &sqlx::SqlitePool,
-    id: &str,
-) -> Result<Option<String>, sqlx::Error> {
-    let now = ts(Utc::now());
-    let updated = sqlx::query(
-        "UPDATE temporary_inboxes SET status='deletion_pending', expires_at=? WHERE id=? AND status='active'",
-    )
-    .bind(&now)
-    .bind(id)
-    .execute(pool)
-    .await?;
-    if updated.rows_affected() == 0 {
-        return Ok(None);
-    }
-    Ok(Some(now))
 }
 
 /// Delete an address early. The address stops working immediately:
@@ -294,12 +214,10 @@ pub async fn delete(
     Path(id): Path<String>,
     headers: HeaderMap,
 ) -> ApiResult {
-    let i = authorize(&s, &id, &headers).await?;
-    let Some(deleted_at) = mark_deletion_pending(&s.pool, &id).await? else {
-        return Err(ApiError(StatusCode::GONE, "expired"));
-    };
+    let token = bearer_token(&headers)?;
+    let d = crate::apply::delete_temp_inbox(&s, &id, token).await?;
     Ok(Json(json!({
-        "id": id, "address": i.address, "status": "deleted", "deleted_at": deleted_at,
+        "id": id, "address": d.address, "status": "deleted", "deleted_at": d.deleted_at,
     }))
     .into_response())
 }
@@ -319,7 +237,7 @@ pub async fn messages(
     Path(id): Path<String>,
     headers: HeaderMap,
 ) -> ApiResult {
-    let i = authorize(&s, &id, &headers).await?;
+    let i = authorize_temp(&s, &id, &headers).await?;
     let c = &s.config;
     let account = mail_account(&s).await?;
     let list = s
@@ -344,7 +262,7 @@ pub async fn message(
     Path((id, message_id)): Path<(String, String)>,
     headers: HeaderMap,
 ) -> ApiResult {
-    let i = authorize(&s, &id, &headers).await?;
+    let i = authorize_temp(&s, &id, &headers).await?;
     if !valid_message_id(&message_id) {
         return Err(ApiError(StatusCode::BAD_REQUEST, "invalid_request"));
     }
@@ -377,7 +295,7 @@ async fn temp_message(
     message_id: &str,
     headers: &HeaderMap,
 ) -> Result<(String, iris_mail::MessageDetail), ApiError> {
-    let i = authorize(s, id, headers).await?;
+    let i = authorize_temp(s, id, headers).await?;
     if !valid_message_id(message_id) {
         return Err(ApiError(StatusCode::BAD_REQUEST, "invalid_request"));
     }
@@ -462,6 +380,7 @@ pub async fn message_attachment_preview(
 mod tests {
     use super::*;
     use axum::extract::State;
+    use iris_config::limits::{ACTIVE_PER_CLIENT, IP_CREATES_PER_HOUR};
     use std::sync::Arc;
 
     #[test]
@@ -602,6 +521,203 @@ mod tests {
             .await
             .unwrap();
         serde_json::from_slice(&bytes).unwrap()
+    }
+
+    async fn seed_rate_limit(
+        s: &Arc<crate::AppState>,
+        subject: &str,
+        occurred_at: &str,
+        outcome: &str,
+        n: i64,
+    ) {
+        for i in 0..n {
+            sqlx::query(
+                "INSERT INTO rate_limit_events (id,subject_hash,action,occurred_at,outcome) VALUES (?,?,'temp_create',?,?)",
+            )
+            .bind(format!("seed-{subject}-{i}"))
+            .bind(subject)
+            .bind(occurred_at)
+            .bind(outcome)
+            .execute(&s.pool)
+            .await
+            .unwrap();
+        }
+    }
+
+    fn peer() -> axum::extract::ConnectInfo<SocketAddr> {
+        axum::extract::ConnectInfo(SocketAddr::from(([127, 0, 0, 1], 1234)))
+    }
+
+    #[tokio::test]
+    async fn create_happy_path_returns_token_and_logs_allowed() {
+        let s = test_state().await;
+        let resp = super::create(State(s.clone()), peer(), HeaderMap::new())
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), StatusCode::CREATED);
+        let set_cookie = resp
+            .headers()
+            .get(header::SET_COOKIE)
+            .unwrap()
+            .to_str()
+            .unwrap()
+            .to_string();
+        assert!(set_cookie.starts_with("iris_temp_client="), "{set_cookie}");
+        let v = body_json(resp).await;
+        assert_eq!(v["expires_in_seconds"], 3600);
+        assert!(v["address"].as_str().unwrap().ends_with("@example.test"));
+        let token = v["access_token"].as_str().unwrap().to_string();
+        let id = v["id"].as_str().unwrap().to_string();
+        let row: (String, String, String) = sqlx::query_as(
+            "SELECT address,access_token_hash,status FROM temporary_inboxes WHERE id=?",
+        )
+        .bind(&id)
+        .fetch_one(&s.pool)
+        .await
+        .unwrap();
+        assert_eq!(row.0, v["address"].as_str().unwrap());
+        assert_eq!(row.1, auth::hash_token(&token));
+        assert_eq!(row.2, "active");
+        // Both subjects logged "allowed" in the same transaction.
+        let n: i64 = sqlx::query_scalar(
+            "SELECT COUNT(*) FROM rate_limit_events WHERE action='temp_create' AND outcome='allowed'",
+        )
+        .fetch_one(&s.pool)
+        .await
+        .unwrap();
+        assert_eq!(n, 2);
+    }
+
+    #[tokio::test]
+    async fn create_ip_rate_limit_blocks_and_logs() {
+        let s = test_state().await;
+        let now = Utc::now();
+        let ip_subject = auth::hash_token("test-secret:temp-ip:127.0.0.1");
+        seed_rate_limit(
+            &s,
+            &ip_subject,
+            &super::ts(now - Duration::minutes(30)),
+            "allowed",
+            IP_CREATES_PER_HOUR,
+        )
+        .await;
+        let err = super::create(State(s.clone()), peer(), HeaderMap::new())
+            .await
+            .unwrap_err();
+        assert_eq!(
+            (err.0, err.1),
+            (StatusCode::TOO_MANY_REQUESTS, "rate_limited")
+        );
+        // The attempt is logged, and no inbox was created.
+        let n: i64 = sqlx::query_scalar(
+            "SELECT COUNT(*) FROM rate_limit_events WHERE subject_hash=? AND outcome='blocked'",
+        )
+        .bind(&ip_subject)
+        .fetch_one(&s.pool)
+        .await
+        .unwrap();
+        assert_eq!(n, 1);
+        let n: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM temporary_inboxes")
+            .fetch_one(&s.pool)
+            .await
+            .unwrap();
+        assert_eq!(n, 0);
+    }
+
+    #[tokio::test]
+    async fn create_concurrent_creates_never_exceed_client_quota() {
+        // Two creates racing with one quota slot left: exactly one
+        // lands, the other answers quota_exceeded. Without the
+        // organize_lock in create_temp_inbox both can read a count
+        // below the limit and both land.
+        let s = test_state().await;
+        let now = Utc::now();
+        let client = "b".repeat(64);
+        let client_subject = auth::hash_token(&format!("temp-client:{client}"));
+        seed_rate_limit(
+            &s,
+            &client_subject,
+            &super::ts(now - Duration::minutes(30)),
+            "allowed",
+            ACTIVE_PER_CLIENT - 1,
+        )
+        .await;
+        let mut headers = HeaderMap::new();
+        headers.insert(
+            header::COOKIE,
+            format!("{CLIENT_COOKIE}={client}").parse().unwrap(),
+        );
+        let (a, b) = tokio::join!(
+            super::create(State(s.clone()), peer(), headers.clone()),
+            super::create(State(s.clone()), peer(), headers),
+        );
+        let mut created = 0;
+        let mut blocked = 0;
+        for r in [a, b] {
+            match r {
+                Ok(resp) => {
+                    assert_eq!(resp.status(), StatusCode::CREATED);
+                    created += 1;
+                }
+                Err(err) => {
+                    assert_eq!(
+                        (err.0, err.1),
+                        (StatusCode::TOO_MANY_REQUESTS, "quota_exceeded")
+                    );
+                    blocked += 1;
+                }
+            }
+        }
+        assert_eq!((created, blocked), (1, 1));
+        let n: i64 = sqlx::query_scalar(
+            "SELECT COUNT(*) FROM rate_limit_events WHERE subject_hash=? AND action='temp_create' AND outcome='allowed'",
+        )
+        .bind(&client_subject)
+        .fetch_one(&s.pool)
+        .await
+        .unwrap();
+        assert_eq!(n, ACTIVE_PER_CLIENT);
+    }
+
+    #[tokio::test]
+    async fn create_client_quota_blocks_and_logs() {
+        let s = test_state().await;
+        let now = Utc::now();
+        let client = "a".repeat(64);
+        let client_subject = auth::hash_token(&format!("temp-client:{client}"));
+        seed_rate_limit(
+            &s,
+            &client_subject,
+            &super::ts(now - Duration::minutes(30)),
+            "allowed",
+            ACTIVE_PER_CLIENT,
+        )
+        .await;
+        let mut headers = HeaderMap::new();
+        headers.insert(
+            header::COOKIE,
+            format!("{CLIENT_COOKIE}={client}").parse().unwrap(),
+        );
+        let err = super::create(State(s.clone()), peer(), headers)
+            .await
+            .unwrap_err();
+        assert_eq!(
+            (err.0, err.1),
+            (StatusCode::TOO_MANY_REQUESTS, "quota_exceeded")
+        );
+        let n: i64 = sqlx::query_scalar(
+            "SELECT COUNT(*) FROM rate_limit_events WHERE subject_hash=? AND outcome='blocked'",
+        )
+        .bind(&client_subject)
+        .fetch_one(&s.pool)
+        .await
+        .unwrap();
+        assert_eq!(n, 1);
+        let n: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM temporary_inboxes")
+            .fetch_one(&s.pool)
+            .await
+            .unwrap();
+        assert_eq!(n, 0);
     }
 
     #[tokio::test]

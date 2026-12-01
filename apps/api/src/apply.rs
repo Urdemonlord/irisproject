@@ -32,15 +32,29 @@
 //! password (see `unlock_mailbox`). `organize_lock` is NOT removed:
 //! a SQLite transaction cannot cover the mail-server write (see the
 //! lock's comment in `main.rs`).
+//!
+//! The TempInbox orchestrators at the end of this file are the
+//! pure-SQLite shape: snapshot, pure decide, one repository
+//! transaction, no audit (temp inboxes were never audited).
+//! `create_temp_inbox` is the one exception: it takes
+//! `organize_lock`, because the limit counts are read outside the
+//! insert transaction and check+insert must serialize (see its
+//! comment). The capability check (`authorize_temp_inbox`) is the
+//! one place the token is compared and the expiry flip and access
+//! touch happen, so every temp endpoint shares it.
 
 use crate::{audit, mailbox_creds, organize, valid_message_id, ApiError, AppState, CurrentUser};
 use axum::http::StatusCode;
 use iris_auth as auth;
 use iris_config::{
     is_admin_email,
-    limits::{MAX_ALIASES_PER_USER, MAX_FILTERS, MAX_FILTER_VALUE_CHARS, MAX_LABELS},
+    limits::{
+        ACTIVE_PER_CLIENT, IP_CREATES_PER_HOUR, MAX_ALIASES_PER_USER, MAX_FILTERS,
+        MAX_FILTER_VALUE_CHARS, MAX_LABELS,
+    },
 };
 use iris_database::mailbox::{self, AliasError, CreateLabel, FilterError, LabelError, MailAlias};
+use iris_database::temp as temp_db;
 use iris_mail::{
     admin::{AdminClient, DomainInfo, EmailAlias},
     MailError, CUSTOM_ROLE,
@@ -1217,4 +1231,224 @@ pub(crate) async fn set_signature(
     )
     .await;
     Ok(crate::signatures::SignatureBody { text, html })
+}
+
+// ----- temp inboxes (slice 4) -----
+
+/// What a temp-inbox create leaves behind, for the response.
+pub(crate) struct CreatedTempInbox {
+    pub id: String,
+    pub address: String,
+    pub access_token: String,
+    pub created_at: String,
+    pub expires_at: String,
+    pub expires_in_seconds: i64,
+}
+
+/// Input a temp-inbox create needs beyond the clock. The handler
+/// derives these (client cookie, client IP, random local part,
+/// token); the orchestrator only decides and saves. All timestamps
+/// are seconds-precision RFC3339 UTC, the format `temp::ts`
+/// produces and the table stores.
+pub(crate) struct NewTempInbox<'a> {
+    pub id: &'a str,
+    pub address: &'a str,
+    pub token: &'a str,
+    pub ip_subject: &'a str,
+    pub client_subject: &'a str,
+    pub created_at: &'a str,
+    pub expires_at: &'a str,
+    pub expires_in_seconds: i64,
+    pub ip_window_start: &'a str,
+    pub client_window_start: &'a str,
+}
+
+/// Creates a temporary inbox, through the apply path: read both
+/// recent-creation counts, decide the limit purely (IP first, as
+/// the handler has always answered it), save the inbox row and the
+/// two "allowed" rate-limit events in one repository transaction,
+/// audit: none (temp inboxes were never audited). No lock: a
+/// pure-SQLite write, the transaction is the guard. A blocked
+/// attempt still logs its "blocked" event, as before, then answers
+/// 429. Only the token's hash is stored; the raw token is returned
+/// once, for the response.
+pub(crate) async fn create_temp_inbox(
+    s: &AppState,
+    input: &NewTempInbox<'_>,
+) -> Result<CreatedTempInbox, ApiError> {
+    // The two counts and the insert must serialize: without the lock,
+    // two concurrent creates can both read a count below the limit and
+    // both land, overshooting the quota. Same pattern as link_mailbox
+    // (check under lock + the insert in one transaction). No external
+    // I/O happens under this lock, only two indexed COUNTs and one
+    // insert, so the hold is short.
+    let _guard = s.organize_lock.lock().await;
+    // Both counts are read up front so the limit decision is one
+    // pure function. Reading the client count on an IP-blocked
+    // request costs one extra indexed COUNT and writes nothing.
+    let ip_count =
+        temp_db::count_temp_creates(&s.pool, input.ip_subject, input.ip_window_start).await?;
+    let client_count =
+        temp_db::count_temp_creates(&s.pool, input.client_subject, input.client_window_start)
+            .await?;
+    if let Err(limit) = temp_db::check_temp_create_limits(
+        ip_count,
+        client_count,
+        IP_CREATES_PER_HOUR,
+        ACTIVE_PER_CLIENT,
+    ) {
+        let (subject, code) = match limit {
+            temp_db::TempCreateLimit::RateLimited => (input.ip_subject, "rate_limited"),
+            temp_db::TempCreateLimit::QuotaExceeded => (input.client_subject, "quota_exceeded"),
+        };
+        let event_id = uuid::Uuid::new_v4().to_string();
+        temp_db::log_temp_create(&s.pool, &event_id, subject, input.created_at, "blocked").await?;
+        return Err(ApiError(StatusCode::TOO_MANY_REQUESTS, code));
+    }
+    let inbox = temp_db::TempInbox {
+        id: input.id.to_string(),
+        address: input.address.to_string(),
+        access_token_hash: auth::hash_token(input.token),
+        status: "active".to_string(),
+        created_at: input.created_at.to_string(),
+        expires_at: input.expires_at.to_string(),
+        last_accessed_at: None,
+        extensions: 0,
+        created_ip_hash: Some(input.ip_subject.to_string()),
+    };
+    let ip_event_id = uuid::Uuid::new_v4().to_string();
+    let client_event_id = uuid::Uuid::new_v4().to_string();
+    let create = temp_db::TempInboxCreate {
+        inbox: &inbox,
+        ip_subject_hash: input.ip_subject,
+        client_subject_hash: input.client_subject,
+        ip_event_id: &ip_event_id,
+        client_event_id: &client_event_id,
+    };
+    temp_db::insert_temp_inbox(&s.pool, &create).await?;
+    Ok(CreatedTempInbox {
+        id: input.id.to_string(),
+        address: input.address.to_string(),
+        access_token: input.token.to_string(),
+        created_at: input.created_at.to_string(),
+        expires_at: input.expires_at.to_string(),
+        expires_in_seconds: input.expires_in_seconds,
+    })
+}
+
+/// The capability-checked inbox a temp endpoint works with: the
+/// row's address and lifetime, after the token matched and the
+/// expiry check passed.
+pub(crate) struct TempInboxView {
+    pub address: String,
+    pub created_at: String,
+    pub expires_at: String,
+    pub extensions: i64,
+}
+
+/// Capability check: the Bearer token must match, the inbox must
+/// be active and unexpired. Expired inboxes are flipped to
+/// `expired` and answer 410 Gone. Same 404 for an unknown id and
+/// a wrong token: no inbox enumeration. The access touch lands on
+/// every authorized call, as before.
+pub(crate) async fn authorize_temp_inbox(
+    s: &AppState,
+    id: &str,
+    token: &str,
+) -> Result<TempInboxView, ApiError> {
+    let inbox = temp_db::load_temp_inbox(&s.pool, id)
+        .await?
+        .filter(|row| auth::ct_eq(&row.access_token_hash, &auth::hash_token(token)))
+        .ok_or(ApiError(StatusCode::NOT_FOUND, "not_found"))?;
+    let now = crate::temp::ts(chrono::Utc::now());
+    if inbox.is_expired(&now) {
+        if inbox.status == "active" {
+            temp_db::mark_expired(&s.pool, id).await?;
+        }
+        return Err(ApiError(StatusCode::GONE, "expired"));
+    }
+    temp_db::touch_last_accessed(&s.pool, id, &now).await?;
+    Ok(TempInboxView {
+        address: inbox.address,
+        created_at: inbox.created_at,
+        expires_at: inbox.expires_at,
+        extensions: inbox.extensions,
+    })
+}
+
+/// What a temp-inbox extension leaves behind, for the response.
+pub(crate) struct ExtendedTempInbox {
+    pub address: String,
+    pub created_at: String,
+    pub expires_at: String,
+    pub expires_in_seconds: i64,
+    pub extensions: i64,
+}
+
+/// Pushes the expiry forward by one hour from now (or from the
+/// current expiry, whichever is later), capped at 24 hours total
+/// life and at five extensions. Same Bearer-token check as every
+/// other temp endpoint, so one browser can never extend another
+/// browser's inbox. The conditional update is the race guard: if
+/// the row stopped being active between the authorize check and
+/// this write (expiry, delete), nothing changes and the caller
+/// hears 410 instead of a phantom extension.
+pub(crate) async fn extend_temp_inbox(
+    s: &AppState,
+    id: &str,
+    token: &str,
+) -> Result<ExtendedTempInbox, ApiError> {
+    let view = authorize_temp_inbox(s, id, token).await?;
+    let now = chrono::Utc::now();
+    let created_at = crate::temp::parse_ts(&view.created_at).ok_or(ApiError(
+        StatusCode::INTERNAL_SERVER_ERROR,
+        "internal_error",
+    ))?;
+    let expires_at = crate::temp::parse_ts(&view.expires_at).ok_or(ApiError(
+        StatusCode::INTERNAL_SERVER_ERROR,
+        "internal_error",
+    ))?;
+    let Some(next) = crate::temp::extended_expiry(now, expires_at, created_at, view.extensions)
+    else {
+        return Err(ApiError(StatusCode::CONFLICT, "extension_limit_reached"));
+    };
+    let updated = temp_db::extend_temp_inbox(&s.pool, id, &crate::temp::ts(next)).await?;
+    if updated == 0 {
+        return Err(ApiError(StatusCode::GONE, "expired"));
+    }
+    Ok(ExtendedTempInbox {
+        address: view.address,
+        created_at: view.created_at,
+        expires_at: crate::temp::ts(next),
+        expires_in_seconds: (next - now).num_seconds().max(0),
+        extensions: view.extensions + 1,
+    })
+}
+
+/// What a temp-inbox delete leaves behind, for the response.
+pub(crate) struct DeletedTempInbox {
+    pub address: String,
+    pub deleted_at: String,
+}
+
+/// Deletes an address early, through the apply path: same Bearer
+/// check as every other temp endpoint, then the shared delete
+/// write (the row goes to `deletion_pending`, the queue the
+/// retention job already purges through JMAP). A delete that finds
+/// no active row answers 410, as before.
+pub(crate) async fn delete_temp_inbox(
+    s: &AppState,
+    id: &str,
+    token: &str,
+) -> Result<DeletedTempInbox, ApiError> {
+    let view = authorize_temp_inbox(s, id, token).await?;
+    let Some(deleted_at) =
+        temp_db::mark_deletion_pending(&s.pool, id, &crate::temp::ts(chrono::Utc::now())).await?
+    else {
+        return Err(ApiError(StatusCode::GONE, "expired"));
+    };
+    Ok(DeletedTempInbox {
+        address: view.address,
+        deleted_at,
+    })
 }
