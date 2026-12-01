@@ -888,7 +888,7 @@ pub(crate) async fn delete_integration_app(
 }
 
 /// Delete an active temp inbox early. Same write as the user-facing
-/// delete (`temp::mark_deletion_pending`): the address dies at once
+/// delete (`iris_database::temp::mark_deletion_pending`): the address dies at once
 /// and the retention job purges the mail. No Bearer token is involved:
 /// the admin gate replaces the capability check.
 pub(crate) async fn delete_temp_inbox(
@@ -908,7 +908,13 @@ pub(crate) async fn delete_temp_inbox(
     if status != "active" {
         return Err(ApiError(StatusCode::CONFLICT, "temp_inbox_not_active"));
     }
-    let Some(deleted_at) = crate::temp::mark_deletion_pending(&s.pool, &id).await? else {
+    let Some(deleted_at) = iris_database::temp::mark_deletion_pending(
+        &s.pool,
+        &id,
+        &crate::temp::ts(chrono::Utc::now()),
+    )
+    .await?
+    else {
         return Err(ApiError(StatusCode::CONFLICT, "temp_inbox_not_active"));
     };
     crate::audit::record(
