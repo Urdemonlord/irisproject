@@ -2,7 +2,7 @@
 //! Mailbox context's rows change.
 //!
 //! Handlers validate input and render responses; they never issue
-//! sqlx directly. Every Mailbox write runs through one of the three
+//! sqlx directly. Every Mailbox write runs through one of the
 //! orchestrators here, in the same order the alias code has always
 //! used, now formalized:
 //!
@@ -24,14 +24,17 @@
 //! 6. **Audit last**: `audit::record` after commit, best-effort,
 //!    result ignored, exactly as before.
 //!
-//! Pure-SQLite mutations would skip steps 3 and 5; the alias and
-//! catch-all writes here both span SQLite and Stalwart, so both
-//! keep the full shape. `organize_lock` is NOT removed: a SQLite
-//! transaction cannot cover the Stalwart write (see the lock's
-//! comment in `main.rs`).
+//! Pure-SQLite mutations would skip steps 3 and 5; the alias,
+//! catch-all, and linked-mailbox writes here span SQLite and the
+//! mail server, so they keep the full shape, except `unlock`, whose
+//! single-row upsert is atomic by itself and touches no shared
+//! invariant, so it takes no lock. `organize_lock` is NOT removed:
+//! a SQLite transaction cannot cover the mail-server write (see the
+//! lock's comment in `main.rs`).
 
 use crate::{audit, ApiError, AppState, CurrentUser};
 use axum::http::StatusCode;
+use iris_auth as auth;
 use iris_config::{is_admin_email, limits::MAX_ALIASES_PER_USER};
 use iris_database::mailbox::{self, AliasError, MailAlias};
 use iris_mail::{
@@ -619,4 +622,237 @@ pub(crate) async fn set_catch_all(
     )
     .await;
     Ok(target)
+}
+
+/// Verify credentials with a real JMAP login, then mint a per-session
+/// app password for the account. Returns (mail-server account id,
+/// credential id, app secret). A wrong password answers 401, like login.
+async fn verify_and_mint(
+    s: &AppState,
+    email: &str,
+    password: &str,
+) -> Result<(String, String, String), ApiError> {
+    let account_id = match s.jmap.login(email, password).await {
+        Ok(a) => a,
+        Err(iris_mail::MailError::Auth) => {
+            return Err(ApiError(StatusCode::UNAUTHORIZED, "invalid_credentials"));
+        }
+        Err(e) => return Err(e.into()),
+    };
+    let expiry = auth::expiry_at();
+    let (cred_id, app_secret) = s
+        .jmap
+        .create_app_password(
+            email,
+            password,
+            "IRIS web session",
+            &expiry.to_rfc3339_opts(chrono::SecondsFormat::Secs, true),
+        )
+        .await?;
+    Ok((account_id, cred_id, app_secret))
+}
+
+/// Best-effort compensation for a minted app password whose mirror
+/// write never landed: destroy it on the server so no live password
+/// is left without its IRIS rows. Failures are logged, never
+/// reported: the mirror error is already the answer.
+async fn destroy_minted(s: &AppState, email: &str, app_secret: &str, cred_id: &str) {
+    let _ = s
+        .jmap
+        .destroy_app_password(email, app_secret, cred_id)
+        .await;
+}
+
+/// What a successful link leaves behind: the new mailbox id and
+/// address, for the response.
+pub(crate) struct LinkedMailbox {
+    pub id: String,
+    pub email: String,
+}
+
+/// Links a mail-server account to this login, through the apply
+/// path: under `organize_lock`, refuse an address already linked to
+/// anyone (409), verify the credentials and mint a per-session app
+/// password on the server, mirror the mailbox row and the sealed
+/// credential in one repository transaction, destroy the minted
+/// credential when the mirror write fails, audit last.
+///
+/// The lock serializes the duplicate check with the mirror write,
+/// so two concurrent links of the same address cannot both pass
+/// the check and mint: the second refuses before any mail-server
+/// call. The `UNIQUE(email_address)` constraint is the backstop
+/// either way. `email` comes from the handler normalized (trimmed,
+/// lowercased) and validated.
+pub(crate) async fn link_mailbox(
+    s: &AppState,
+    u: &CurrentUser,
+    email: &str,
+    password: &str,
+) -> Result<LinkedMailbox, ApiError> {
+    let _guard = s.organize_lock.lock().await;
+    if mailbox::is_mailbox_address_taken(&s.pool, email).await? {
+        return Err(ApiError(StatusCode::CONFLICT, "mailbox_already_linked"));
+    }
+    let (account_id, cred_id, app_secret) = verify_and_mint(s, email, password).await?;
+    let now = auth::now();
+    let mailbox_id = uuid::Uuid::new_v4().to_string();
+    let mirror = mailbox::LinkedMailboxMirror {
+        mailbox_id: mailbox_id.clone(),
+        user_id: u.user_id.clone(),
+        email: email.to_string(),
+        account_id,
+        session_id: u.session_id.clone(),
+        sealed_credential: auth::seal(&s.config.session_secret, &u.session_token, &app_secret),
+        credential_id: cred_id.clone(),
+        created_at: now,
+    };
+    if let Err(e) = mailbox::insert_linked_mailbox_mirror(&s.pool, &mirror).await {
+        destroy_minted(s, email, &app_secret, &cred_id).await;
+        return Err(match e {
+            sqlx::Error::Database(ref d) if d.is_unique_violation() => {
+                ApiError(StatusCode::CONFLICT, "mailbox_already_linked")
+            }
+            e => ApiError::from(e),
+        });
+    }
+    audit::record(
+        &s.pool,
+        Some(&u.user_id),
+        &u.email,
+        audit::MAILBOX_LINK,
+        Some("mailbox"),
+        Some(&mailbox_id),
+        json!({"email": email}),
+        Some(&u.ip),
+    )
+    .await;
+    Ok(LinkedMailbox {
+        id: mailbox_id,
+        email: email.to_string(),
+    })
+}
+
+/// Unlocks a linked mailbox for this session, through the apply
+/// path: snapshot the aggregate the caller owns (404 otherwise),
+/// refuse the primary (409) and an empty password (400), verify
+/// the password and mint a fresh app password, destroy the
+/// previous one first, store the new sealed credential, destroy
+/// the minted one when the store fails, audit last.
+///
+/// No lock: the unlock touches no shared invariant with
+/// link/unlink/create; the single-row upsert is the serialization
+/// point, and two concurrent unlocks converge on whichever
+/// credential lands last.
+pub(crate) async fn unlock_mailbox(
+    s: &AppState,
+    u: &CurrentUser,
+    mailbox_id: &str,
+    password: &str,
+) -> Result<(), ApiError> {
+    let mb = mailbox::load_mailbox_for_user(&s.pool, mailbox_id, &u.user_id)
+        .await?
+        .ok_or(ApiError(StatusCode::NOT_FOUND, "not_found"))?;
+    if mb.email == u.email {
+        return Err(ApiError(StatusCode::CONFLICT, "already_unlocked"));
+    }
+    if password.is_empty() {
+        return Err(ApiError(StatusCode::BAD_REQUEST, "invalid_request"));
+    }
+    let (_account, cred_id, app_secret) = verify_and_mint(s, &mb.email, password).await?;
+    if let Some((sealed, old_id)) =
+        mailbox::load_session_credential(&s.pool, &u.session_id, mailbox_id).await?
+    {
+        if let Some(old_pass) = auth::open(&s.config.session_secret, &u.session_token, &sealed) {
+            let _ = s
+                .jmap
+                .destroy_app_password(&mb.email, &old_pass, &old_id)
+                .await;
+        }
+    }
+    if let Err(e) = mailbox::upsert_session_credential(
+        &s.pool,
+        &u.session_id,
+        mailbox_id,
+        &auth::seal(&s.config.session_secret, &u.session_token, &app_secret),
+        &cred_id,
+        &auth::now(),
+    )
+    .await
+    {
+        let _ = s
+            .jmap
+            .destroy_app_password(&mb.email, &app_secret, &cred_id)
+            .await;
+        return Err(e.into());
+    }
+    audit::record(
+        &s.pool,
+        Some(&u.user_id),
+        &u.email,
+        audit::MAILBOX_UNLOCK,
+        Some("mailbox"),
+        Some(mailbox_id),
+        json!({"email": mb.email}),
+        Some(&u.ip),
+    )
+    .await;
+    Ok(())
+}
+
+/// Unlinks a linked mailbox, through the apply path: under
+/// `organize_lock`, snapshot the aggregate the caller owns (404
+/// otherwise), refuse the primary and any mailbox that still owns
+/// aliases (409, decided purely from the snapshot), destroy this
+/// session's server-side app password (best effort), delete the
+/// mailbox and every IRIS row it owns in one repository
+/// transaction, audit last.
+///
+/// The lock is taken before the snapshot: a `create_alias` that
+/// waited behind it sees the mailbox gone afterwards and fails to
+/// find it, and an alias created before the lock lands in the
+/// snapshot and refuses the unlink. The credential destroy runs
+/// before the delete, as before: the sealed row survives a failed
+/// delete, so the unlink can be retried and the destroy repeated
+/// harmlessly.
+pub(crate) async fn unlink_mailbox(
+    s: &AppState,
+    u: &CurrentUser,
+    mailbox_id: &str,
+) -> Result<(), ApiError> {
+    let _guard = s.organize_lock.lock().await;
+    let mb = mailbox::load_mailbox_for_user(&s.pool, mailbox_id, &u.user_id)
+        .await?
+        .ok_or(ApiError(StatusCode::NOT_FOUND, "not_found"))?;
+    if mb.email == u.email {
+        return Err(ApiError(StatusCode::CONFLICT, "cannot_unlink_primary"));
+    }
+    if !mb.aliases.is_empty() {
+        return Err(ApiError(StatusCode::CONFLICT, "mailbox_has_aliases"));
+    }
+    // Destroy this session's app password for the mailbox (best effort):
+    // the row delete below removes the sealed copies for every session,
+    // but only the current session can still open its own.
+    let own_cred: Option<String> =
+        mailbox::load_session_credential(&s.pool, &u.session_id, mailbox_id)
+            .await?
+            .map(|(_, cred_id)| cred_id);
+    if let (Some(creds), Some(cred_id)) = (u.creds_for(mailbox_id), own_cred) {
+        let _ = s
+            .jmap
+            .destroy_app_password(&mb.email, &creds.pass, &cred_id)
+            .await;
+    }
+    mailbox::delete_linked_mailbox_mirror(&s.pool, &u.user_id, mailbox_id).await?;
+    audit::record(
+        &s.pool,
+        Some(&u.user_id),
+        &u.email,
+        audit::MAILBOX_UNLINK,
+        Some("mailbox"),
+        Some(mailbox_id),
+        json!({"email": mb.email}),
+        Some(&u.ip),
+    )
+    .await;
+    Ok(())
 }
