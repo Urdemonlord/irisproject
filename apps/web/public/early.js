@@ -20,7 +20,7 @@
       '/api/v1/session': get('/api/v1/session'),
       '/api/v1/mailboxes': get('/api/v1/mailboxes'),
     };
-  } catch (e) { /* fetch unavailable; the app fetches normally */ }
+  } catch { /* fetch unavailable; the app fetches normally */ }
 
   var links = document.querySelectorAll('link[rel="preload"][as="style"]');
   for (var i = 0; i < links.length; i++) links[i].rel = 'stylesheet';

@@ -33,7 +33,7 @@ jobs:
         run: cargo test --all-targets
 
   web:
-    name: Web (typecheck, build)
+    name: Web (typecheck, test, lint, build)
     runs-on: ubuntu-latest
     defaults:
       run:
@@ -50,6 +50,12 @@ jobs:
         run: npm ci
       - name: Typecheck (tsc --noEmit)
         run: npm run typecheck
+      - name: Test (vitest run)
+        run: npm test
+      - name: Lint (eslint)
+        run: npm run lint
+      - name: Format check (prettier)
+        run: npm run format:check
       - name: Production build (vite build)
         run: npm run build
 
