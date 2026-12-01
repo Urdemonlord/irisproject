@@ -3,6 +3,8 @@ use sqlx::sqlite::{SqliteConnectOptions, SqliteJournalMode, SqlitePool};
 use std::str::FromStr;
 use std::time::Duration;
 
+pub mod mailbox;
+
 pub async fn init_pool(database_url: &str) -> Result<SqlitePool> {
     // WAL + busy timeout, applied to every pooled connection:
     // - journal_mode=WAL: readers no longer block the single writer (and
