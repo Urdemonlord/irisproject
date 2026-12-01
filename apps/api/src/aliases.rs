@@ -44,7 +44,7 @@
 
 use crate::{
     audit, email_address::valid_email_address, owned_mailbox, ApiError, ApiResult, AppState,
-    CurrentUser, S,
+    CurrentUser, OwnedMailbox, S,
 };
 use axum::{
     extract::{Path, State},
@@ -53,7 +53,7 @@ use axum::{
     Extension, Json,
 };
 use iris_config::limits::MAX_ALIASES_PER_USER;
-use iris_mail::admin::{AdminClient, EmailAlias};
+use iris_mail::admin::{AdminClient, DomainInfo, EmailAlias};
 use serde::Deserialize;
 use serde_json::json;
 
@@ -234,6 +234,194 @@ pub(crate) struct CreateAliasBody {
     mailbox_id: String,
 }
 
+/// A validated `POST /api/v1/aliases` body: normalized address plus
+/// its split parts. Pure input shaping, no I/O.
+struct CreateAliasInput {
+    address: String,
+    domain: String,
+    local: String,
+}
+
+/// Normalizes and validates the create body: a well-formed address
+/// on some domain, with a non-empty mailbox id.
+fn parse_create_alias_input(address: &str, mailbox_id: &str) -> Result<CreateAliasInput, ApiError> {
+    let address = address.trim().to_lowercase();
+    if address.is_empty() || !valid_email_address(&address) || mailbox_id.is_empty() {
+        return Err(ApiError(StatusCode::BAD_REQUEST, "invalid_request"));
+    }
+    let Some(domain) = domain_of(&address).map(str::to_string) else {
+        return Err(ApiError(StatusCode::BAD_REQUEST, "invalid_request"));
+    };
+    let local = address
+        .split_once('@')
+        .map(|(local, _)| local.to_string())
+        .unwrap_or_default();
+    Ok(CreateAliasInput {
+        address,
+        domain,
+        local,
+    })
+}
+
+/// Ownership and policy checks for a create, run under
+/// `organize_lock` (see `create_alias`): the mailbox belongs to the
+/// caller, the alias domain matches the mailbox's domain, the alias
+/// is not the mailbox's own address, the caller is under the cap,
+/// and the address is not already mirrored.
+async fn authorize_create_alias(
+    s: &AppState,
+    u: &CurrentUser,
+    mailbox_id: &str,
+    input: &CreateAliasInput,
+) -> Result<OwnedMailbox, ApiError> {
+    let mb = owned_mailbox(s, u, mailbox_id).await?;
+    let Some(mb_domain) = domain_of(&mb.email) else {
+        return Err(ApiError(StatusCode::BAD_REQUEST, "invalid_request"));
+    };
+    if !input.domain.eq_ignore_ascii_case(mb_domain) || input.address == mb.email {
+        return Err(ApiError(StatusCode::CONFLICT, "alias_taken"));
+    }
+    let count: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM mail_aliases WHERE user_id=?")
+        .bind(&u.user_id)
+        .fetch_one(&s.pool)
+        .await?;
+    if count >= MAX_ALIASES_PER_USER {
+        return Err(ApiError(StatusCode::CONFLICT, "alias_limit_reached"));
+    }
+    let taken: Option<String> = sqlx::query_scalar("SELECT id FROM mail_aliases WHERE address=?")
+        .bind(&input.address)
+        .fetch_optional(&s.pool)
+        .await?;
+    if taken.is_some() {
+        return Err(ApiError(StatusCode::CONFLICT, "alias_taken"));
+    }
+    Ok(mb)
+}
+
+/// The server side of a create: resolves the alias domain, then
+/// adds the entry to the account's server list when it is not there
+/// already, through the verify-and-retry loop (see
+/// `update_alias_list`). Returns the resolved domain, the verified
+/// post-write list, and whether a `set` of ours landed.
+async fn ensure_alias_on_server(
+    admin: &AdminClient,
+    account_id: &str,
+    input: &CreateAliasInput,
+) -> Result<(DomainInfo, Vec<EmailAlias>, bool), ApiError> {
+    let domain_info = admin
+        .resolve_domain(&input.domain)
+        .await?
+        .ok_or(ApiError(StatusCode::NOT_FOUND, "not_found"))?;
+    let mut aliases = admin.get_account_aliases(account_id).await?;
+    // Whether the server change actually landed: only then does a
+    // failed mirror insert need to undo it.
+    let mut server_changed = false;
+    if !alias_present(&aliases, &input.local, &domain_info.id) {
+        // Write through the verify-and-retry loop (see
+        // `update_alias_list`): the change is computed from a fresh
+        // read, so an alias added out of band between the reads is
+        // kept instead of erased by our whole-list write, and a
+        // concurrent writer overwriting our change is repaired.
+        (aliases, server_changed) = update_alias_list(admin, account_id, |list| {
+            if !alias_present(list, &input.local, &domain_info.id) {
+                list.push(EmailAlias {
+                    name: input.local.clone(),
+                    domain_id: domain_info.id.clone(),
+                    enabled: true,
+                });
+            }
+        })
+        .await?;
+    }
+    Ok((domain_info, aliases, server_changed))
+}
+
+/// Mirror reconciliation for a create: the server list must hold an
+/// enabled entry for the alias. The entry we now own on the server
+/// was written by us above, a leftover of a previous attempt whose
+/// mirror write never landed (self-heal), or added out of band
+/// while we worked. Self-heal only reconciles an entry that can be
+/// ours. IRIS only ever creates enabled aliases and has no toggle
+/// endpoint, so a disabled entry is provably not from a failed IRIS
+/// create: it is refused as taken, never adopted and never reported
+/// as enabled while Stalwart still rejects its mail. An enabled
+/// entry with no mirror row cannot be proven either way from the
+/// server data (an EmailAlias carries no owner marker), so it is
+/// adopted: adoption changes nothing on the server, it only records
+/// the mirror row for an alias that already delivers into the
+/// caller's own mailbox, and refusing it would orphan every alias
+/// whose mirror write failed, which is the failure the self-heal
+/// exists for.
+fn reconcile_server_alias(
+    aliases: &[EmailAlias],
+    input: &CreateAliasInput,
+    domain_id: &str,
+) -> Result<bool, ApiError> {
+    let Some(server_entry) = aliases
+        .iter()
+        .find(|a| a.name.eq_ignore_ascii_case(&input.local) && a.domain_id == domain_id)
+    else {
+        return Err(ApiError(StatusCode::BAD_GATEWAY, "mail_server_unavailable"));
+    };
+    if !server_entry.enabled {
+        return Err(ApiError(StatusCode::CONFLICT, "alias_taken"));
+    }
+    Ok(server_entry.enabled)
+}
+
+/// Inserts the mirror row for a server alias that already landed.
+/// Returns the new row id and its timestamp. On error the caller
+/// undoes the server change (see `undo_alias_on_server`).
+async fn insert_alias_mirror(
+    s: &AppState,
+    u: &CurrentUser,
+    mailbox_id: &str,
+    input: &CreateAliasInput,
+    account_id: &str,
+    enabled: bool,
+) -> Result<(String, String), sqlx::Error> {
+    let now = iris_auth::now();
+    let alias_id = uuid::Uuid::new_v4().to_string();
+    sqlx::query(
+        "INSERT INTO mail_aliases (id,user_id,mailbox_id,address,stalwart_account_id,enabled,created_at) \
+         VALUES (?,?,?,?,?,?,?)",
+    )
+    .bind(&alias_id)
+    .bind(&u.user_id)
+    .bind(mailbox_id)
+    .bind(&input.address)
+    .bind(account_id)
+    .bind(i64::from(enabled))
+    .bind(&now)
+    .execute(&s.pool)
+    .await?;
+    Ok((alias_id, now))
+}
+
+/// Best-effort compensation for a failed mirror insert: removes
+/// exactly our entry from the server list as it now stands, never
+/// by popping the last entry: the list is re-read first, so
+/// out-of-band aliases added since are kept, and the
+/// verify-and-retry loop applies here too. Failures are logged,
+/// never reported: the mirror error is already the answer.
+async fn undo_alias_on_server(
+    admin: &AdminClient,
+    account_id: &str,
+    input: &CreateAliasInput,
+    domain_id: &str,
+) {
+    if let Err(undo_err) = update_alias_list(admin, account_id, |list| {
+        list.retain(|a| !(a.name.eq_ignore_ascii_case(&input.local) && a.domain_id == domain_id));
+    })
+    .await
+    {
+        tracing::error!(
+            "create_alias: failed to undo server alias for account {account_id} address {}: {undo_err}",
+            input.address
+        );
+    }
+}
+
 /// POST /api/v1/aliases. Creates an alias on one of the caller's own
 /// mailboxes: the alias domain must equal the mailbox's domain, the
 /// address must not already exist (here or on the server), and the
@@ -246,17 +434,7 @@ pub(crate) async fn create_alias(
     Json(b): Json<CreateAliasBody>,
 ) -> ApiResult {
     let admin = admin_client(&s)?;
-    let address = b.address.trim().to_lowercase();
-    if address.is_empty() || !valid_email_address(&address) || b.mailbox_id.is_empty() {
-        return Err(ApiError(StatusCode::BAD_REQUEST, "invalid_request"));
-    }
-    let Some(domain) = domain_of(&address) else {
-        return Err(ApiError(StatusCode::BAD_REQUEST, "invalid_request"));
-    };
-    let local = address
-        .split_once('@')
-        .map(|(local, _)| local.to_string())
-        .unwrap_or_default();
+    let input = parse_create_alias_input(&b.address, &b.mailbox_id)?;
     // Serialize the whole read-modify-write: the mailbox lookup, the
     // cap and mirror checks, the server read and the mirror insert
     // all happen under the lock, so two concurrent creates cannot
@@ -265,122 +443,28 @@ pub(crate) async fn create_alias(
     // and the server write (the lookup would then be stale and the
     // alias would land on a deleted mailbox).
     let _guard = s.organize_lock.lock().await;
-    let mb = owned_mailbox(&s, &u, &b.mailbox_id).await?;
-    let Some(mb_domain) = domain_of(&mb.email) else {
-        return Err(ApiError(StatusCode::BAD_REQUEST, "invalid_request"));
-    };
-    if !domain.eq_ignore_ascii_case(mb_domain) || address == mb.email {
-        return Err(ApiError(StatusCode::CONFLICT, "alias_taken"));
-    }
-    let count: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM mail_aliases WHERE user_id=?")
-        .bind(&u.user_id)
-        .fetch_one(&s.pool)
-        .await?;
-    if count >= MAX_ALIASES_PER_USER {
-        return Err(ApiError(StatusCode::CONFLICT, "alias_limit_reached"));
-    }
-    let taken: Option<String> = sqlx::query_scalar("SELECT id FROM mail_aliases WHERE address=?")
-        .bind(&address)
-        .fetch_optional(&s.pool)
-        .await?;
-    if taken.is_some() {
-        return Err(ApiError(StatusCode::CONFLICT, "alias_taken"));
-    }
-    let domain_info = admin
-        .resolve_domain(domain)
-        .await?
-        .ok_or(ApiError(StatusCode::NOT_FOUND, "not_found"))?;
-    let mut aliases = admin.get_account_aliases(&mb.account_id).await?;
-    // Whether the server change actually landed: only then does a
-    // failed mirror insert need to undo it.
-    let mut server_changed = false;
-    if !alias_present(&aliases, &local, &domain_info.id) {
-        // Write through the verify-and-retry loop (see
-        // `update_alias_list`): the change is computed from a fresh
-        // read, so an alias added out of band between the reads is
-        // kept instead of erased by our whole-list write, and a
-        // concurrent writer overwriting our change is repaired.
-        (aliases, server_changed) = update_alias_list(&admin, &mb.account_id, |list| {
-            if !alias_present(list, &local, &domain_info.id) {
-                list.push(EmailAlias {
-                    name: local.clone(),
-                    domain_id: domain_info.id.clone(),
-                    enabled: true,
-                });
-            }
-        })
-        .await?;
-    }
-    // The entry we now own on the server: written by us above, a
-    // leftover of a previous attempt whose mirror write never landed
-    // (self-heal), or added out of band while we worked. Self-heal
-    // only reconciles an entry that can be ours. IRIS only ever
-    // creates enabled aliases and has no toggle endpoint, so a
-    // disabled entry is provably not from a failed IRIS create: it
-    // is refused as taken, never adopted and never reported as
-    // enabled while Stalwart still rejects its mail. An enabled
-    // entry with no mirror row cannot be proven either way from the
-    // server data (an EmailAlias carries no owner marker), so it is
-    // adopted: adoption changes nothing on the server, it only
-    // records the mirror row for an alias that already delivers into
-    // the caller's own mailbox, and refusing it would orphan every
-    // alias whose mirror write failed, which is the failure the
-    // self-heal exists for.
-    let Some(server_entry) = aliases
-        .iter()
-        .find(|a| a.name.eq_ignore_ascii_case(&local) && a.domain_id == domain_info.id)
-    else {
-        return Err(ApiError(StatusCode::BAD_GATEWAY, "mail_server_unavailable"));
-    };
-    if !server_entry.enabled {
-        return Err(ApiError(StatusCode::CONFLICT, "alias_taken"));
-    }
-    let enabled = server_entry.enabled;
+    let mb = authorize_create_alias(&s, &u, &b.mailbox_id, &input).await?;
+    let (domain_info, aliases, server_changed) =
+        ensure_alias_on_server(&admin, &mb.account_id, &input).await?;
+    let enabled = reconcile_server_alias(&aliases, &input, &domain_info.id)?;
     // The Stalwart change landed; a failed mirror write undoes it, so
     // no live alias is ever left without its IRIS row (and the next
     // create of the same address does not hit a phantom conflict).
-    let now = iris_auth::now();
-    let alias_id = uuid::Uuid::new_v4().to_string();
-    if let Err(e) = sqlx::query(
-        "INSERT INTO mail_aliases (id,user_id,mailbox_id,address,stalwart_account_id,enabled,created_at) \
-         VALUES (?,?,?,?,?,?,?)",
-    )
-    .bind(&alias_id)
-    .bind(&u.user_id)
-    .bind(&b.mailbox_id)
-    .bind(&address)
-    .bind(&mb.account_id)
-    .bind(i64::from(enabled))
-    .bind(&now)
-    .execute(&s.pool)
-    .await
-    {
-        if server_changed {
-            // Undo by removing exactly our entry from the list as
-            // the server now holds it, never by popping the last
-            // entry: the list is re-read first, so out-of-band
-            // aliases added since are kept, and the verify-and-retry
-            // loop applies here too.
-            if let Err(undo_err) = update_alias_list(&admin, &mb.account_id, |list| {
-                list.retain(|a| {
-                    !(a.name.eq_ignore_ascii_case(&local) && a.domain_id == domain_info.id)
+    let (alias_id, now) =
+        match insert_alias_mirror(&s, &u, &b.mailbox_id, &input, &mb.account_id, enabled).await {
+            Ok(row) => row,
+            Err(e) => {
+                if server_changed {
+                    undo_alias_on_server(&admin, &mb.account_id, &input, &domain_info.id).await;
+                }
+                return Err(match e {
+                    sqlx::Error::Database(ref d) if d.is_unique_violation() => {
+                        ApiError(StatusCode::CONFLICT, "alias_taken")
+                    }
+                    e => ApiError::from(e),
                 });
-            })
-            .await
-            {
-                tracing::error!(
-                    "create_alias: failed to undo server alias for account {} address {address}: {undo_err}",
-                    mb.account_id
-                );
             }
-        }
-        return Err(match e {
-            sqlx::Error::Database(ref d) if d.is_unique_violation() => {
-                ApiError(StatusCode::CONFLICT, "alias_taken")
-            }
-            e => ApiError::from(e),
-        });
-    }
+        };
     audit::record(
         &s.pool,
         Some(&u.user_id),
@@ -388,13 +472,13 @@ pub(crate) async fn create_alias(
         audit::ALIAS_CREATE,
         Some("alias"),
         Some(&alias_id),
-        json!({"address": address, "mailbox_id": b.mailbox_id}),
+        json!({"address": input.address, "mailbox_id": b.mailbox_id}),
         Some(&u.ip),
     )
     .await;
     Ok(Json(alias_json(
         &alias_id,
-        &address,
+        &input.address,
         &b.mailbox_id,
         enabled,
         &now,
@@ -681,6 +765,123 @@ pub(crate) struct SetCatchAllBody {
     target_address: Option<String>,
 }
 
+/// A validated catch-all target: `Some` address on the domain, or
+/// `None` to disable catch-all so unknown recipients are rejected
+/// again.
+fn parse_catch_all_target(
+    domain: &str,
+    target: Option<String>,
+) -> Result<Option<String>, ApiError> {
+    match target.map(|t| t.trim().to_lowercase()) {
+        Some(t) if !t.is_empty() => {
+            if !valid_email_address(&t)
+                || domain_of(&t).is_some_and(|d| !d.eq_ignore_ascii_case(domain))
+            {
+                return Err(ApiError(StatusCode::BAD_REQUEST, "invalid_request"));
+            }
+            Ok(Some(t))
+        }
+        _ => Ok(None),
+    }
+}
+
+/// What the server write of a catch-all leaves behind: the domain
+/// id to write the mirror against, and the target the server held
+/// before, for compensation if the mirror write fails.
+struct CatchAllServerState {
+    domain_id: String,
+    previous_target: Option<String>,
+}
+
+/// The server side of a catch-all change: resolves the domain and
+/// applies the target. An ambiguous write is reconciled by reading
+/// the domain back: if the requested target is there, the write
+/// landed and the mirror/audit steps below still run; if the server
+/// still holds something else, the original error is returned; if
+/// the readback itself fails, the original error is returned and
+/// the failure is logged, the mirror keeps the old target and the
+/// next GET refreshes it from the server, so the disagreement stays
+/// visible instead of silent. Ambiguous means the outcome is
+/// unknown: a transport failure (`Unavailable`, response lost) or a
+/// malformed HTTP-200 response (`Protocol`, the server may have
+/// committed before the response broke). A definitive refusal, the
+/// `notUpdated` Protocol from `set_catch_all`, is reconciled too,
+/// harmlessly: the readback shows the old target still in place, so
+/// the original error is returned unchanged, at the cost of one
+/// extra read.
+async fn apply_catch_all_on_server(
+    admin: &AdminClient,
+    domain: &str,
+    target: Option<&str>,
+) -> Result<CatchAllServerState, ApiError> {
+    let info = admin
+        .resolve_domain(domain)
+        .await?
+        .ok_or(ApiError(StatusCode::NOT_FOUND, "not_found"))?;
+    let previous_target = info.catch_all.clone();
+    if let Err(e) = admin.set_catch_all(&info.id, target).await {
+        if matches!(
+            e,
+            iris_mail::MailError::Unavailable(_) | iris_mail::MailError::Protocol(_)
+        ) {
+            match admin.resolve_domain(domain).await {
+                Ok(Some(current)) if current.catch_all.as_deref() == target => {}
+                Ok(_) => return Err(e.into()),
+                Err(read_err) => {
+                    tracing::error!(
+                        "set_catch_all: reconcile readback failed for domain {domain}: {read_err}"
+                    );
+                    return Err(e.into());
+                }
+            }
+        } else {
+            return Err(e.into());
+        }
+    }
+    Ok(CatchAllServerState {
+        domain_id: info.id,
+        previous_target,
+    })
+}
+
+/// Upserts the mirror row for a catch-all target the server already
+/// holds.
+async fn record_catch_all_mirror(
+    s: &AppState,
+    domain: &str,
+    target: Option<&str>,
+) -> Result<(), sqlx::Error> {
+    sqlx::query(
+        "INSERT INTO domain_catch_all (domain,target_address,updated_at) VALUES (?,?,?) \
+         ON CONFLICT(domain) DO UPDATE SET target_address=excluded.target_address, updated_at=excluded.updated_at",
+    )
+    .bind(domain)
+    .bind(target)
+    .bind(iris_auth::now())
+    .execute(&s.pool)
+    .await?;
+    Ok(())
+}
+
+/// Best-effort compensation for a failed mirror write: restores the
+/// previous target on the server rather than leaving server and
+/// mirror disagreeing. Failures are logged, never reported: the
+/// mirror error is already the answer.
+async fn restore_previous_catch_all(
+    admin: &AdminClient,
+    domain: &str,
+    state: &CatchAllServerState,
+) {
+    if let Err(restore_err) = admin
+        .set_catch_all(&state.domain_id, state.previous_target.as_deref())
+        .await
+    {
+        tracing::error!(
+            "set_catch_all: failed to restore previous catch-all for domain {domain}: {restore_err}"
+        );
+    }
+}
+
 /// PUT /api/v1/domains/:domain/catch-all. Sets the catch-all target
 /// (an address on the same domain), or `null` to disable catch-all so
 /// unknown recipients are rejected again. Catch-all accepts every
@@ -703,76 +904,12 @@ pub(crate) async fn set_catch_all(
     if !can_manage_domain(&s, &u, &domain).await? {
         return Err(ApiError(StatusCode::FORBIDDEN, "forbidden"));
     }
-    let target = match b.target_address.map(|t| t.trim().to_lowercase()) {
-        Some(t) if !t.is_empty() => {
-            if !valid_email_address(&t)
-                || domain_of(&t).is_some_and(|d| !d.eq_ignore_ascii_case(&domain))
-            {
-                return Err(ApiError(StatusCode::BAD_REQUEST, "invalid_request"));
-            }
-            Some(t)
-        }
-        _ => None,
-    };
-    let info = admin
-        .resolve_domain(&domain)
-        .await?
-        .ok_or(ApiError(StatusCode::NOT_FOUND, "not_found"))?;
-    let previous_target = info.catch_all.clone();
-    // An ambiguous write is reconciled by reading the domain back:
-    // if the requested target is there, the write landed and the
-    // mirror/audit steps below still run; if the server still holds
-    // something else, the original error is returned; if the readback
-    // itself fails, the original error is returned and the failure is
-    // logged — the mirror keeps the old target and the next GET
-    // refreshes it from the server, so the disagreement stays visible
-    // instead of silent. Ambiguous means the outcome is unknown: a
-    // transport failure (`Unavailable`, response lost) or a malformed
-    // HTTP-200 response (`Protocol`, the server may have committed
-    // before the response broke). A definitive refusal — the
-    // `notUpdated` Protocol from `set_catch_all` — is reconciled too,
-    // harmlessly: the readback shows the old target still in place,
-    // so the original error is returned unchanged, at the cost of one
-    // extra read.
-    if let Err(e) = admin.set_catch_all(&info.id, target.as_deref()).await {
-        if matches!(
-            e,
-            iris_mail::MailError::Unavailable(_) | iris_mail::MailError::Protocol(_)
-        ) {
-            match admin.resolve_domain(&domain).await {
-                Ok(Some(current)) if current.catch_all == target => {}
-                Ok(_) => return Err(e.into()),
-                Err(read_err) => {
-                    tracing::error!(
-                        "set_catch_all: reconcile readback failed for domain {domain}: {read_err}"
-                    );
-                    return Err(e.into());
-                }
-            }
-        } else {
-            return Err(e.into());
-        }
-    }
-    if let Err(e) = sqlx::query(
-        "INSERT INTO domain_catch_all (domain,target_address,updated_at) VALUES (?,?,?) \
-         ON CONFLICT(domain) DO UPDATE SET target_address=excluded.target_address, updated_at=excluded.updated_at",
-    )
-    .bind(&domain)
-    .bind(&target)
-    .bind(iris_auth::now())
-    .execute(&s.pool)
-    .await
-    {
+    let target = parse_catch_all_target(&domain, b.target_address)?;
+    let server = apply_catch_all_on_server(&admin, &domain, target.as_deref()).await?;
+    if let Err(e) = record_catch_all_mirror(&s, &domain, target.as_deref()).await {
         // The Stalwart change already landed: restore the previous
         // target rather than leaving server and mirror disagreeing.
-        if let Err(restore_err) = admin
-            .set_catch_all(&info.id, previous_target.as_deref())
-            .await
-        {
-            tracing::error!(
-                "set_catch_all: failed to restore previous catch-all for domain {domain}: {restore_err}"
-            );
-        }
+        restore_previous_catch_all(&admin, &domain, &server).await;
         return Err(e.into());
     }
     audit::record(
