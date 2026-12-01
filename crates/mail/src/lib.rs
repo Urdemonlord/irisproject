@@ -359,7 +359,7 @@ impl JmapClient {
         using: &[&str],
         calls: Value,
     ) -> Result<Vec<Value>, MailError> {
-        // ponytail: posts to {base}/jmap/ instead of session.apiUrl (Stalwart advertises
+        // shortcut: posts to {base}/jmap/ instead of session.apiUrl (Stalwart advertises
         // the public hostname); switch to apiUrl if API and mail server get split.
         let resp = self
             .http
@@ -641,7 +641,7 @@ impl JmapClient {
     }
 
     /// Messages in `account` whose To: header contains exactly `to`, received after `after` (UTC RFC3339).
-    // ponytail: matches the To: header only, so Bcc'd mail is invisible; switch to the
+    // shortcut: matches the To: header only, so Bcc'd mail is invisible; switch to the
     // envelope recipient (Delivered-To / sieve tagging) if that matters.
     pub async fn list_to(
         &self,
