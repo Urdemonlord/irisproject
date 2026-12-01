@@ -228,20 +228,23 @@ impl Mailbox {
     /// the field is one of the three, the value is non-empty and
     /// within the length limit with no control characters, the
     /// action is one of the four with a target of the right kind
-    /// (a label target must be a label this mailbox defines), and
-    /// the mailbox is under the cap. `value` arrives trimmed and
-    /// `target` arrives normalized (a label target cleaned) by the
-    /// caller. The folder target is NOT decided here: folder
-    /// existence is server state, checked by the orchestrator
-    /// against the folder list it reads under the lock, like the
-    /// alias domain resolution.
+    /// (a label target must be a label this mailbox defines).
+    /// `value` arrives trimmed and `target` arrives normalized (a
+    /// label target cleaned) by the caller. The folder target is
+    /// NOT decided here: folder existence is server state, checked
+    /// by the orchestrator against the folder list it reads under
+    /// the lock, like the alias domain resolution. The cap is NOT
+    /// decided here either: it is checked separately by
+    /// [`Mailbox::check_filter_cap`], after the folder target, so
+    /// a doubly-invalid request answers the errors in the order
+    /// the endpoint has always answered them (bad shape first,
+    /// bad folder second, cap last).
     pub fn plan_create_filter(
         &self,
         field: &str,
         value: &str,
         action: &str,
         target: Option<&str>,
-        max_filters: i64,
         max_value_chars: i64,
     ) -> Result<(), FilterError> {
         if !["from", "to", "subject"].contains(&field) {
@@ -272,6 +275,16 @@ impl Mailbox {
             }
             _ => return Err(FilterError::InvalidFilter),
         }
+        Ok(())
+    }
+
+    /// Pure: whether the mailbox is under the filter cap. Kept
+    /// apart from [`Mailbox::plan_create_filter`] so the
+    /// orchestrator can validate the move folder between the shape
+    /// decision and the cap, the order the endpoint has always
+    /// answered. The repository's atomic insert stays the guard
+    /// under a race.
+    pub fn check_filter_cap(&self, max_filters: i64) -> Result<(), FilterError> {
         if self.filters.len() as i64 >= max_filters {
             return Err(FilterError::TooManyFilters);
         }
@@ -1059,39 +1072,45 @@ mod tests {
     fn plan_create_filter_validates_field_value_action_and_label_target() {
         let mb = mailbox_with_labels_filters(vec!["work"], vec![]);
         assert!(mb
-            .plan_create_filter("from", "a@x.id", "star", None, 50, 500)
+            .plan_create_filter("from", "a@x.id", "star", None, 500)
             .is_ok());
         assert_eq!(
-            mb.plan_create_filter("header", "a@x.id", "star", None, 50, 500),
+            mb.plan_create_filter("header", "a@x.id", "star", None, 500),
             Err(FilterError::InvalidFilter)
         );
         assert_eq!(
-            mb.plan_create_filter("from", "", "star", None, 50, 500),
+            mb.plan_create_filter("from", "", "star", None, 500),
             Err(FilterError::InvalidFilter)
         );
         assert_eq!(
-            mb.plan_create_filter("from", "a\u{1}b", "star", None, 50, 500),
+            mb.plan_create_filter("from", "a\u{1}b", "star", None, 500),
             Err(FilterError::InvalidFilter)
         );
         assert_eq!(
-            mb.plan_create_filter("from", "a@x.id", "label", Some("missing"), 50, 500),
+            mb.plan_create_filter("from", "a@x.id", "label", Some("missing"), 500),
             Err(FilterError::UnknownLabel)
         );
         assert!(mb
-            .plan_create_filter("from", "a@x.id", "label", Some("work"), 50, 500)
+            .plan_create_filter("from", "a@x.id", "label", Some("work"), 500)
             .is_ok());
         assert_eq!(
-            mb.plan_create_filter("from", "a@x.id", "move", None, 50, 500),
+            mb.plan_create_filter("from", "a@x.id", "move", None, 500),
             Err(FilterError::InvalidFilter)
         );
         assert_eq!(
-            mb.plan_create_filter("from", "a@x.id", "vacation", None, 50, 500),
+            mb.plan_create_filter("from", "a@x.id", "vacation", None, 500),
             Err(FilterError::InvalidFilter)
         );
-        assert_eq!(
-            mb.plan_create_filter("from", "a@x.id", "star", None, 0, 500),
-            Err(FilterError::TooManyFilters)
+    }
+
+    #[test]
+    fn check_filter_cap_refuses_a_full_mailbox() {
+        let mb = mailbox_with_labels_filters(
+            vec![],
+            vec![filter("r-1", "star", None), filter("r-2", "read", None)],
         );
+        assert_eq!(mb.check_filter_cap(2), Err(FilterError::TooManyFilters));
+        assert!(mb.check_filter_cap(3).is_ok());
     }
 
     async fn seeded_pool() -> SqlitePool {

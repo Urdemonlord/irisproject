@@ -83,8 +83,10 @@ pub(crate) async fn create_label(
     Path(mailbox_id): Path<String>,
     Json(b): Json<LabelBody>,
 ) -> ApiResult {
-    let name = clean_label(&b.name)?;
-    apply::create_label(&s, &u, &mailbox_id, &name).await?;
+    // The name is cleaned inside the orchestrator, after the
+    // ownership snapshot, so a bad name on someone else's mailbox
+    // answers 404, as the handler did before.
+    let name = apply::create_label(&s, &u, &mailbox_id, &b.name).await?;
     Ok((
         StatusCode::CREATED,
         Json(json!({ "label": { "name": name } })),
@@ -99,7 +101,8 @@ pub(crate) async fn delete_label(
     Extension(u): Extension<CurrentUser>,
     Path((mailbox_id, name)): Path<(String, String)>,
 ) -> ApiResult {
-    let name = clean_label(&name)?;
+    // The name is cleaned inside the orchestrator, after the
+    // ownership snapshot: see create_label above.
     apply::delete_label(&s, &u, &mailbox_id, &name).await?;
     Ok(StatusCode::NO_CONTENT.into_response())
 }

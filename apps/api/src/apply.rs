@@ -33,7 +33,7 @@
 //! a SQLite transaction cannot cover the mail-server write (see the
 //! lock's comment in `main.rs`).
 
-use crate::{audit, mailbox_creds, valid_message_id, ApiError, AppState, CurrentUser};
+use crate::{audit, mailbox_creds, organize, valid_message_id, ApiError, AppState, CurrentUser};
 use axum::http::StatusCode;
 use iris_auth as auth;
 use iris_config::{
@@ -888,46 +888,52 @@ pub(crate) async fn unlink_mailbox(
 
 /// Creates a label on one of the caller's own mailboxes, through
 /// the apply path: snapshot the aggregate the caller owns (404
-/// otherwise), decide purely (a name that already exists is an
-/// idempotent success, the cap refuses 409), write the row through
-/// the repository's atomic cap statement. No lock: the single
-/// statement is the guard, exactly as before, so a label create
-/// never blocks organize work. No audit: labels were never audited.
+/// otherwise), clean the name (400), decide purely (a name that
+/// already exists is an idempotent success, the cap refuses 409),
+/// write the row through the repository's atomic cap statement.
+/// The name is cleaned after the snapshot, so a bad name on
+/// someone else's mailbox answers 404, as the handler did before.
+/// No lock: the single statement is the guard, exactly as before,
+/// so a label create never blocks organize work. No audit: labels
+/// were never audited. Returns the cleaned name, for the response.
 pub(crate) async fn create_label(
     s: &AppState,
     u: &CurrentUser,
     mailbox_id: &str,
     name: &str,
-) -> Result<(), ApiError> {
+) -> Result<String, ApiError> {
     let mb = mailbox::load_mailbox_for_user(&s.pool, mailbox_id, &u.user_id)
         .await?
         .ok_or(ApiError(StatusCode::NOT_FOUND, "not_found"))?;
+    let name = organize::clean_label(name)?;
     match mb
-        .plan_create_label(name, MAX_LABELS)
+        .plan_create_label(&name, MAX_LABELS)
         .map_err(|e| match e {
             LabelError::TooManyLabels => ApiError(StatusCode::CONFLICT, "too_many_labels"),
         })? {
-        CreateLabel::AlreadyExists => return Ok(()),
+        CreateLabel::AlreadyExists => return Ok(name),
         CreateLabel::New => {}
     }
-    let rows = mailbox::insert_label(&s.pool, mailbox_id, name, MAX_LABELS, &auth::now()).await?;
+    let rows = mailbox::insert_label(&s.pool, mailbox_id, &name, MAX_LABELS, &auth::now()).await?;
     if rows == 0 {
         // The atomic insert refused: either a concurrent create won
         // the name (idempotent success) or the cap was hit first.
-        if mailbox::label_exists(&s.pool, mailbox_id, name).await? {
-            return Ok(());
+        if mailbox::label_exists(&s.pool, mailbox_id, &name).await? {
+            return Ok(name);
         }
         return Err(ApiError(StatusCode::CONFLICT, "too_many_labels"));
     }
-    Ok(())
+    Ok(name)
 }
 
 /// Deletes a label on one of the caller's own mailboxes, through
 /// the apply path: under `organize_lock`, snapshot the aggregate
-/// the caller owns (404 otherwise), refuse a label a filter still
-/// uses (409, decided purely from the snapshot), clear the keyword
-/// from the messages that carry it, delete the row, audit: none
-/// (labels were never audited).
+/// the caller owns (404 otherwise), clean the name (400), refuse
+/// a label a filter still uses (409, decided purely from the
+/// snapshot), clear the keyword from the messages that carry it,
+/// delete the row, audit: none (labels were never audited). The
+/// name is cleaned after the snapshot, so a bad name on someone
+/// else's mailbox answers 404, as the handler did before.
 ///
 /// The lock is taken before the snapshot: a filter created between
 /// the in-use check and the delete would otherwise keep pointing
@@ -948,17 +954,18 @@ pub(crate) async fn delete_label(
     let mb = mailbox::load_mailbox_for_user(&s.pool, mailbox_id, &u.user_id)
         .await?
         .ok_or(ApiError(StatusCode::NOT_FOUND, "not_found"))?;
+    let name = organize::clean_label(name)?;
     let creds = mailbox_creds(u, mailbox_id)?;
-    if mb.find_label(name).is_none() {
+    if mb.find_label(&name).is_none() {
         return Err(ApiError(StatusCode::NOT_FOUND, "not_found"));
     }
-    if mb.label_in_use(name) {
+    if mb.label_in_use(&name) {
         return Err(ApiError(StatusCode::CONFLICT, "label_in_use_by_filter"));
     }
     s.jmap
-        .clear_keyword(&creds.user, &creds.pass, &mb.account_id, name)
+        .clear_keyword(&creds.user, &creds.pass, &mb.account_id, &name)
         .await?;
-    if let Err(e) = mailbox::delete_label(&s.pool, mailbox_id, name).await {
+    if let Err(e) = mailbox::delete_label(&s.pool, mailbox_id, &name).await {
         tracing::error!(
             "delete_label: mirror delete failed for mailbox {mailbox_id} label {name}: {e}"
         );
@@ -1014,12 +1021,15 @@ async fn restore_filter_script(
 
 /// Creates a filter rule on one of the caller's own mailboxes,
 /// through the apply path: under `organize_lock`, snapshot the
-/// aggregate the caller owns (404 otherwise), validate the move
-/// target against the server's folder list when the rule moves mail
-/// (400), decide purely (field, value, action, label target, cap),
-/// install the rebuilt Sieve script first, write the mirror row
-/// second, restore the previous script when the mirror write
-/// fails, audit: none (filters were never audited).
+/// aggregate the caller owns (404 otherwise), decide purely
+/// (field, value, action, label target), validate the move target
+/// against the server's folder list when the rule moves mail
+/// (400), refuse at the cap (409), install the rebuilt Sieve
+/// script first, write the mirror row second, restore the
+/// previous script when the mirror write fails, audit: none
+/// (filters were never audited). The checks run in the order the
+/// handler has always answered them: bad shape first, bad folder
+/// second, cap last.
 ///
 /// `field`, `value`, and `target` arrive normalized by the handler
 /// (value trimmed, a label target cleaned, a star/read target
@@ -1038,9 +1048,22 @@ pub(crate) async fn create_filter(
         .await?
         .ok_or(ApiError(StatusCode::NOT_FOUND, "not_found"))?;
     let creds = mailbox_creds(u, mailbox_id)?;
+    mb.plan_create_filter(
+        field,
+        value,
+        action,
+        target.as_deref(),
+        MAX_FILTER_VALUE_CHARS as i64,
+    )
+    .map_err(|e| match e {
+        FilterError::InvalidFilter => ApiError(StatusCode::BAD_REQUEST, "invalid_filter"),
+        FilterError::UnknownLabel => ApiError(StatusCode::NOT_FOUND, "unknown_label"),
+        FilterError::TooManyFilters => ApiError(StatusCode::CONFLICT, "too_many_filters"),
+    })?;
     // The move target is server state: validate it against the
-    // folder list before the pure decision, so an invalid folder
-    // still beats the cap, as the handler did before.
+    // folder list after the pure decision, so a bad field still
+    // beats a bad folder, and an invalid folder still beats the
+    // cap, as the handler did before.
     let mut folders: Option<Vec<iris_mail::Folder>> = None;
     if action == "move" {
         let list = s
@@ -1059,19 +1082,9 @@ pub(crate) async fn create_filter(
         }
         folders = Some(list);
     }
-    mb.plan_create_filter(
-        field,
-        value,
-        action,
-        target.as_deref(),
-        MAX_FILTERS,
-        MAX_FILTER_VALUE_CHARS as i64,
-    )
-    .map_err(|e| match e {
-        FilterError::InvalidFilter => ApiError(StatusCode::BAD_REQUEST, "invalid_filter"),
-        FilterError::UnknownLabel => ApiError(StatusCode::NOT_FOUND, "unknown_label"),
-        FilterError::TooManyFilters => ApiError(StatusCode::CONFLICT, "too_many_filters"),
-    })?;
+    if let Err(FilterError::TooManyFilters) = mb.check_filter_cap(MAX_FILTERS) {
+        return Err(ApiError(StatusCode::CONFLICT, "too_many_filters"));
+    }
     let now = auth::now();
     let new_rule = mailbox::Filter {
         id: uuid::Uuid::new_v4().to_string(),

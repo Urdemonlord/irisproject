@@ -3901,6 +3901,111 @@ mod handler_integration_tests {
         assert!(jmap.requests.lock().unwrap().is_empty());
     }
 
+    /// A doubly-invalid filter create answers the shape error
+    /// first: a bad field beats a bad folder, the order the
+    /// endpoint has always answered. The folder list is never
+    /// read, so no JMAP call happens at all.
+    #[tokio::test]
+    async fn filter_create_refuses_an_invalid_field_before_an_invalid_folder() {
+        let jmap = fake_jmap(JmapScript::default()).await;
+        let s = test_state(&jmap, None).await;
+        let e = filters::create(
+            State(s.clone()),
+            Extension(user()),
+            Path("mbx-1".into()),
+            new_rule(
+                json!({"field": "header", "value": "x", "action": "move", "target": "f-inbox"}),
+            ),
+        )
+        .await
+        .unwrap_err();
+        assert_eq!(e.0, StatusCode::BAD_REQUEST);
+        assert_eq!(e.1, "invalid_filter");
+        assert_eq!(filter_count(&s).await, 0);
+        assert!(jmap.requests.lock().unwrap().is_empty());
+    }
+
+    /// A bad folder still beats the cap: with the mailbox full, a
+    /// move to a folder that cannot take mail answers
+    /// invalid_folder, not too_many_filters, and no rule is stored.
+    #[tokio::test]
+    async fn filter_create_refuses_an_invalid_folder_before_the_cap() {
+        let jmap = fake_jmap(JmapScript::default()).await;
+        let s = test_state(&jmap, None).await;
+        for i in 0..50 {
+            sqlx::query(
+                "INSERT INTO mail_filters (id, mailbox_id, field, value, action, target, created_at) \
+                 VALUES (?, 'mbx-1', 'from', 'x', 'read', NULL, '2026-01-01T00:00:00Z')",
+            )
+            .bind(format!("r-{i}"))
+            .execute(&s.pool)
+            .await
+            .unwrap();
+        }
+        assert_eq!(filter_count(&s).await, 50);
+        let e = filters::create(
+            State(s.clone()),
+            Extension(user()),
+            Path("mbx-1".into()),
+            new_rule(json!({"field": "from", "value": "x", "action": "move", "target": "f-inbox"})),
+        )
+        .await
+        .unwrap_err();
+        assert_eq!(e.0, StatusCode::BAD_REQUEST);
+        assert_eq!(e.1, "invalid_folder");
+        assert_eq!(filter_count(&s).await, 50);
+    }
+
+    /// A bad label name on someone else's mailbox answers 404,
+    /// not 400: the ownership snapshot runs before the name is
+    /// cleaned, as the handler did before. A bad name on the
+    /// caller's own mailbox still answers invalid_label.
+    #[tokio::test]
+    async fn label_name_is_cleaned_after_the_ownership_check() {
+        let jmap = fake_jmap(JmapScript::default()).await;
+        let s = test_state(&jmap, None).await;
+        let bad: organize::LabelBody =
+            serde_json::from_value(json!({"name": "bad name!!"})).unwrap();
+        let e = organize::delete_label(
+            State(s.clone()),
+            Extension(user()),
+            Path(("mbx-nope".into(), "bad name!!".into())),
+        )
+        .await
+        .unwrap_err();
+        assert_eq!(e.0, StatusCode::NOT_FOUND);
+        assert_eq!(e.1, "not_found");
+        let e = organize::create_label(
+            State(s.clone()),
+            Extension(user()),
+            Path("mbx-nope".into()),
+            Json(serde_json::from_value(json!({"name": "bad name!!"})).unwrap()),
+        )
+        .await
+        .unwrap_err();
+        assert_eq!(e.0, StatusCode::NOT_FOUND);
+        assert_eq!(e.1, "not_found");
+        let e = organize::delete_label(
+            State(s.clone()),
+            Extension(user()),
+            Path(("mbx-1".into(), "bad name!!".into())),
+        )
+        .await
+        .unwrap_err();
+        assert_eq!(e.0, StatusCode::BAD_REQUEST);
+        assert_eq!(e.1, "invalid_label");
+        let e = organize::create_label(
+            State(s.clone()),
+            Extension(user()),
+            Path("mbx-1".into()),
+            Json(bad),
+        )
+        .await
+        .unwrap_err();
+        assert_eq!(e.0, StatusCode::BAD_REQUEST);
+        assert_eq!(e.1, "invalid_label");
+    }
+
     /// Creating a filter whose mirror write fails reinstalls the
     /// previous script: the install succeeded, so without the restore
     /// the running script would hold a rule the database lacks. The
