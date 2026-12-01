@@ -305,7 +305,7 @@ pub async fn delete(
 }
 
 async fn mail_account(s: &crate::AppState) -> Result<String, ApiError> {
-    // ponytail: one session lookup per request; cache the account id if this gets hot.
+    // shortcut: one session lookup per request; cache the account id if this gets hot.
     Ok(s.jmap
         .login(
             &s.config.temp_inbox_mail_user,
