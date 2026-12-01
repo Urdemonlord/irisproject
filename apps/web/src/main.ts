@@ -202,7 +202,8 @@ function field(id: string, label: string, ic: string, input: HTMLInputElement, e
   const wrap = h('div', { className: 'field' }, h('label', { htmlFor: id }, label), h('div', { className: 'input-wrap' }, icon(ic), input, ...(extra ? [extra] : [])), err)
   const set = (msg: string) => {
     err.replaceChildren(...(msg ? [icon('alert', 'icon icon-sm'), msg] : []))
-    msg ? input.setAttribute('aria-invalid', 'true') : input.removeAttribute('aria-invalid')
+    if (msg) input.setAttribute('aria-invalid', 'true')
+    else input.removeAttribute('aria-invalid')
   }
   return { wrap, set }
 }
@@ -1134,7 +1135,7 @@ async function openComposer(base: string, d: ComposeDraft, onChange: () => void,
     const err = h('p', { className: 'field-error', id: `${id}-error` })
     el.setAttribute('aria-describedby', err.id)
     const row = h('div', { className: 'compose-row' }, h('label', { htmlFor: id }, label), el)
-    return { el, row, err, set: (m: string) => { err.textContent = m; m ? el.setAttribute('aria-invalid', 'true') : el.removeAttribute('aria-invalid') } }
+    return { el, row, err, set: (m: string) => { err.textContent = m; if (m) el.setAttribute('aria-invalid', 'true'); else el.removeAttribute('aria-invalid') } }
   }
   const to = input('c-to', 'To', (d.to ?? []).join(', '), 'email')
   const cc = input('c-cc', 'Cc', (d.cc ?? []).join(', '), 'email')
@@ -1174,7 +1175,7 @@ async function openComposer(base: string, d: ComposeDraft, onChange: () => void,
   // Attachments: kept in memory as base64 (same shape the API validates),
   // listed with name + size and a remove button. The file input is hidden
   // inside its label so the whole button opens the picker.
-  let atts: ComposeAttachmentIn[] = [...(d.attachments ?? [])]
+  const atts: ComposeAttachmentIn[] = [...(d.attachments ?? [])]
   const attachList = h('div', { className: 'compose-attach-list' })
   const fileInput = h('input', { type: 'file', multiple: true, ariaLabel: 'Choose files to attach' }) as HTMLInputElement
   const attachBtn = h('label', { className: 'btn btn-secondary btn-sm' }, 'Attach files', fileInput)
@@ -2914,7 +2915,7 @@ document.addEventListener('visibilitychange', () => onVisible?.())
 const stopTemp = () => { tempTimers.forEach(clearInterval); tempTimers = []; onVisible = null; mailStream?.close(); mailStream = null }
 const TEMP_KEY = 'iris_temp_inbox'
 const savedTemp = (): TempInbox | null => { try { return JSON.parse(sessionStorage.getItem(TEMP_KEY) ?? 'null') } catch { return null } }
-const saveTemp = (t: TempInbox | null) => { try { t ? sessionStorage.setItem(TEMP_KEY, JSON.stringify(t)) : sessionStorage.removeItem(TEMP_KEY) } catch { /* storage blocked */ } }
+const saveTemp = (t: TempInbox | null) => { try { if (t) sessionStorage.setItem(TEMP_KEY, JSON.stringify(t)); else sessionStorage.removeItem(TEMP_KEY) } catch { /* storage blocked */ } }
 
 function simplePage(cls: string, ...kids: HTMLElement[]) {
   app.className = 'auth-shell'

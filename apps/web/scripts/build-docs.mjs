@@ -29,6 +29,8 @@ function inline(line) {
   let out = escapeHtml(withPlaceholders)
   out = out.replace(/\*\*([^*]+)\*\*/g, '<strong>$1</strong>')
   out = out.replace(/\[([^\]]+)\]\(([^)\s]+)\)/g, '<a href="$2">$1</a>')
+  // NUL is the intentional placeholder delimiter for code spans (see above).
+  // eslint-disable-next-line no-control-regex
   out = out.replace(/\u0000(\d+)\u0000/g, (_, i) => codeSpans[Number(i)])
   return out
 }
