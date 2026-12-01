@@ -1470,6 +1470,9 @@ pub(crate) async fn delete_temp_inbox(
 pub(crate) struct Queued {
     pub(crate) id: String,
     pub(crate) send_at: String,
+    /// True when this submit answered from an identical row queued
+    /// moments ago (N5 dedupe), instead of queueing a second send.
+    pub(crate) deduped: bool,
 }
 
 /// What undoing a pending send leaves behind.
@@ -1488,6 +1491,16 @@ pub(crate) enum UndoOutcome {
 /// queued it is gone (the credential is sealed with the server
 /// secret alone, like the primary's). One INSERT: no lock, the
 /// statement is atomic by itself.
+///
+/// A double-submit answers from the row that is already there:
+/// same user, mailbox, and byte-identical payload, still `pending`
+/// and created within the undo window, returns the existing row
+/// instead of queueing a second send. The lookup and the insert
+/// run in one `BEGIN IMMEDIATE` transaction, so two concurrent
+/// double-submits cannot both pass the lookup. Deliberate
+/// trade-off, no schema change and no Idempotency-Key header: two
+/// intentionally identical emails inside 10 seconds collapse to
+/// one.
 pub(crate) async fn queue_pending_send(
     s: &AppState,
     u: &CurrentUser,
@@ -1502,6 +1515,23 @@ pub(crate) async fn queue_pending_send(
     let id = uuid::Uuid::new_v4().to_string();
     let payload = serde_json::to_string(&body)
         .map_err(|_| ApiError(StatusCode::INTERNAL_SERVER_ERROR, "internal_error"))?;
+    let mut tx = s.pool.begin_with("BEGIN IMMEDIATE").await?;
+    if let Some(existing) = sending_db::find_duplicate_pending_send(
+        &mut tx,
+        &u.user_id,
+        mailbox_id,
+        &payload,
+        &crate::temp::ts(now - chrono::Duration::seconds(sending_db::UNDO_WINDOW_SECS)),
+    )
+    .await?
+    {
+        tx.commit().await?;
+        return Ok(Queued {
+            id: existing.id,
+            send_at: existing.send_at,
+            deduped: true,
+        });
+    }
     let send = sending_db::PendingSend {
         id: id.clone(),
         user_id: u.user_id.clone(),
@@ -1520,10 +1550,12 @@ pub(crate) async fn queue_pending_send(
         error: None,
         created_at: crate::temp::ts(now),
     };
-    sending_db::insert_pending_send(&s.pool, &send).await?;
+    sending_db::insert_pending_send_tx(&mut tx, &send).await?;
+    tx.commit().await?;
     Ok(Queued {
         id,
         send_at: crate::temp::ts(send_at),
+        deduped: false,
     })
 }
 
@@ -1741,7 +1773,15 @@ async fn mark_failed_or_release(s: &AppState, row: &sending_db::PendingSend, rea
 /// until the retry deadline.
 async fn deliver_pending_send(s: &AppState, row: &sending_db::PendingSend) -> Result<(), String> {
     let Some(pass) = auth::open_server(&s.config.session_secret, &row.credential_sealed) else {
-        mark_failed_or_release(s, row, "credential_unsealed").await;
+        // A rotated server secret unseals nothing: this is a
+        // transient failure, not a refusal. Defer the row like any
+        // other transient failure, so the send still goes out if
+        // the old secret comes back (or the credential is re-sealed
+        // by hand) before the retry deadline fails it. Failing it
+        // outright here would drop every queued send on rotation.
+        // (B2's mark_failed_or_release stays the failure path for
+        // the other branches below; only this branch defers.)
+        defer_pending_send(s, &row.id, row.attempts).await;
         return Err("credential_unsealed".into());
     };
     let Ok(body) = serde_json::from_str::<ComposeBody>(&row.payload) else {
@@ -1771,9 +1811,12 @@ async fn deliver_pending_send(s: &AppState, row: &sending_db::PendingSend) -> Re
     };
     let now = chrono::Utc::now();
     let subject = auth::hash_token(&format!("send:{}", row.user_id));
+    // The reservation id is kept so a transient failure can give
+    // the slot back (see the refund in the transient arm below).
+    let event_id = uuid::Uuid::new_v4().to_string();
     match sending_db::reserve_send_slot(
         &s.pool,
-        &uuid::Uuid::new_v4().to_string(),
+        &event_id,
         &subject,
         &crate::temp::ts(now),
         &crate::temp::ts(now - chrono::Duration::hours(1)),
@@ -1854,6 +1897,15 @@ async fn deliver_pending_send(s: &AppState, row: &sending_db::PendingSend) -> Re
             Err(detail)
         }
         Err(e) => {
+            // A transient failure must not eat the hourly cap: give
+            // this attempt's slot back, so a flapping relay cannot
+            // burn SENDS_PER_HOUR one slot per retry. A permanent
+            // refusal above keeps its slot (the row is failed).
+            // A refund that itself fails only gets logged: the row
+            // still defers, and the worst case is one lost slot.
+            if let Err(refund_err) = sending_db::refund_send_slot(&s.pool, &event_id).await {
+                tracing::warn!("pending send {} slot refund failed: {refund_err}", row.id);
+            }
             defer_pending_send(s, &row.id, row.attempts).await;
             Err(e.to_string())
         }

@@ -181,10 +181,15 @@ pub async fn reset_stuck_claims(pool: &SqlitePool) -> Result<(), SqlxError> {
 }
 
 /// Mark rows past their retry deadline failed, so the sweep never
-/// dispatches a send the user stopped waiting for.
+/// dispatches a send the user stopped waiting for. Both `pending`
+/// rows and stuck `sending` claims fail here: a live delivery
+/// takes seconds while the retry window is an hour, so a `sending`
+/// row past its deadline can only be a stuck claim (crash, or a
+/// dispatch that never returned). A claim still inside its window
+/// is untouched by the `retry_until` predicate.
 pub async fn fail_expired_pending_sends(pool: &SqlitePool, now: &str) -> Result<(), SqlxError> {
     sqlx::query(
-        "UPDATE pending_sends SET status='failed', error='retry_expired' WHERE status='pending' AND retry_until<=?",
+        "UPDATE pending_sends SET status='failed', error='retry_expired' WHERE status IN ('pending','sending') AND retry_until<=?",
     )
     .bind(now)
     .execute(pool)
@@ -330,6 +335,76 @@ pub async fn reserve_send_slot(
     .execute(pool)
     .await?;
     Ok(reserved.rows_affected() > 0)
+}
+
+/// Give one reserved slot back: delete the reservation event the
+/// caller made for an attempt that never sent anything (a transient
+/// relay failure that defers the row). A refunded slot frees the
+/// cap for the retry instead of letting a flapping relay eat the
+/// user's hourly sends one slot per attempt. Deleting an unknown
+/// id is a no-op, so a double refund cannot free a slot twice.
+pub async fn refund_send_slot(pool: &SqlitePool, event_id: &str) -> Result<(), SqlxError> {
+    sqlx::query("DELETE FROM rate_limit_events WHERE id=? AND action='send'")
+        .bind(event_id)
+        .execute(pool)
+        .await?;
+    Ok(())
+}
+
+/// Find a still-undoable duplicate of a compose request: same user
+/// and mailbox, byte-identical payload, still `pending`, created
+/// within the undo window. Runs inside the caller's transaction,
+/// next to the insert, so two concurrent double-submits cannot
+/// both pass the lookup and both insert. `None` means no duplicate:
+/// the caller inserts a fresh row.
+pub async fn find_duplicate_pending_send(
+    tx: &mut SqliteTx<'_>,
+    user_id: &str,
+    mailbox_id: &str,
+    payload: &str,
+    since: &str,
+) -> Result<Option<PendingSend>, SqlxError> {
+    sqlx::query_as(
+        "SELECT id,user_id,mailbox_id,account_id,email,payload,credential_sealed,send_at,retry_until,next_try_at,attempts,status,error,created_at FROM pending_sends WHERE user_id=? AND mailbox_id=? AND payload=? AND status='pending' AND created_at>=? ORDER BY created_at DESC LIMIT 1",
+    )
+    .bind(user_id)
+    .bind(mailbox_id)
+    .bind(payload)
+    .bind(since)
+    .fetch_optional(&mut **tx)
+    .await
+}
+
+/// Persist one queued compose request inside the caller's
+/// transaction (the `BEGIN IMMEDIATE` queue transaction that also
+/// runs the duplicate lookup). Same row as `insert_pending_send`,
+/// which stays the pool-level entry point for callers without a
+/// transaction.
+pub async fn insert_pending_send_tx(
+    tx: &mut SqliteTx<'_>,
+    send: &PendingSend,
+) -> Result<(), SqlxError> {
+    sqlx::query(
+        "INSERT INTO pending_sends (id,user_id,mailbox_id,account_id,email,payload,credential_sealed,send_at,retry_until,next_try_at,attempts,status,error,created_at) \
+         VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
+    )
+    .bind(&send.id)
+    .bind(&send.user_id)
+    .bind(&send.mailbox_id)
+    .bind(&send.account_id)
+    .bind(&send.email)
+    .bind(&send.payload)
+    .bind(&send.credential_sealed)
+    .bind(&send.send_at)
+    .bind(&send.retry_until)
+    .bind(&send.next_try_at)
+    .bind(send.attempts)
+    .bind(&send.status)
+    .bind(&send.error)
+    .bind(&send.created_at)
+    .execute(&mut **tx)
+    .await?;
+    Ok(())
 }
 
 /// One row of `integration_email_requests`: the whole
@@ -764,6 +839,131 @@ mod tests {
         assert!(reserve_send_slot(&pool, "ev4", "subj-u2", now, since, 2)
             .await
             .unwrap());
+    }
+
+    #[tokio::test]
+    async fn refund_send_slot_frees_the_cap_once() {
+        let pool = init_pool("sqlite::memory:").await.unwrap();
+        let now = "2026-01-01T00:30:00+00:00";
+        let since = "2025-12-31T23:30:00+00:00";
+        assert!(reserve_send_slot(&pool, "ev1", "subj-u1", now, since, 1)
+            .await
+            .unwrap());
+        assert!(!reserve_send_slot(&pool, "ev2", "subj-u1", now, since, 1)
+            .await
+            .unwrap());
+        refund_send_slot(&pool, "ev1").await.unwrap();
+        assert!(reserve_send_slot(&pool, "ev3", "subj-u1", now, since, 1)
+            .await
+            .unwrap());
+        // A double refund deletes nothing and frees nothing twice.
+        refund_send_slot(&pool, "ev1").await.unwrap();
+        assert!(!reserve_send_slot(&pool, "ev4", "subj-u1", now, since, 1)
+            .await
+            .unwrap());
+        // Refunding an unknown id is a no-op, not an error.
+        refund_send_slot(&pool, "nope").await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn fail_expired_fails_stuck_sending_rows_past_deadline() {
+        let pool = init_pool("sqlite::memory:").await.unwrap();
+        let mut stuck = pending_send("x1");
+        stuck.status = "sending".to_string();
+        stuck.retry_until = "2026-01-01T01:00:10+00:00".to_string();
+        insert_pending_send(&pool, &stuck).await.unwrap();
+        let mut live = pending_send("x2");
+        live.status = "sending".to_string();
+        live.retry_until = "2026-01-01T02:00:10+00:00".to_string();
+        insert_pending_send(&pool, &live).await.unwrap();
+        let mut pending_past = pending_send("x3");
+        pending_past.retry_until = "2026-01-01T01:00:10+00:00".to_string();
+        insert_pending_send(&pool, &pending_past).await.unwrap();
+        fail_expired_pending_sends(&pool, "2026-01-01T01:00:10+00:00")
+            .await
+            .unwrap();
+        assert_eq!(
+            load_pending_send(&pool, "x1")
+                .await
+                .unwrap()
+                .unwrap()
+                .status,
+            "failed",
+            "stuck sending claim past its deadline fails"
+        );
+        assert_eq!(
+            load_pending_send(&pool, "x1")
+                .await
+                .unwrap()
+                .unwrap()
+                .error
+                .as_deref(),
+            Some("retry_expired")
+        );
+        assert_eq!(
+            load_pending_send(&pool, "x2")
+                .await
+                .unwrap()
+                .unwrap()
+                .status,
+            "sending",
+            "a live claim inside its window stays sending"
+        );
+        assert_eq!(
+            load_pending_send(&pool, "x3")
+                .await
+                .unwrap()
+                .unwrap()
+                .status,
+            "failed",
+            "a pending row past its deadline still fails"
+        );
+    }
+
+    #[tokio::test]
+    async fn duplicate_lookup_matches_pending_row_in_window_only() {
+        let pool = init_pool("sqlite::memory:").await.unwrap();
+        let mut tx = pool.begin_with("BEGIN IMMEDIATE").await.unwrap();
+        let send = pending_send("d1");
+        insert_pending_send_tx(&mut tx, &send).await.unwrap();
+        // Same user, mailbox, payload, created within the window.
+        let found =
+            find_duplicate_pending_send(&mut tx, "u1", "mb1", "{}", "2025-12-31T23:59:55+00:00")
+                .await
+                .unwrap();
+        assert_eq!(found.as_ref().map(|row| row.id.as_str()), Some("d1"));
+        // A different payload is not a duplicate.
+        assert_eq!(
+            find_duplicate_pending_send(
+                &mut tx,
+                "u1",
+                "mb1",
+                "{\"other\":1}",
+                "2025-12-31T23:59:55+00:00"
+            )
+            .await
+            .unwrap(),
+            None
+        );
+        // A window that starts after the row was created misses it.
+        assert_eq!(
+            find_duplicate_pending_send(&mut tx, "u1", "mb1", "{}", "2026-01-01T00:00:01+00:00")
+                .await
+                .unwrap(),
+            None
+        );
+        tx.commit().await.unwrap();
+        // A claimed (sending) row is not a duplicate: it is past
+        // its undo window by construction.
+        claim_pending_send(&pool, "d1").await.unwrap();
+        let mut tx = pool.begin_with("BEGIN IMMEDIATE").await.unwrap();
+        assert_eq!(
+            find_duplicate_pending_send(&mut tx, "u1", "mb1", "{}", "2025-12-31T23:59:55+00:00")
+                .await
+                .unwrap(),
+            None
+        );
+        tx.commit().await.unwrap();
     }
 
     #[tokio::test]

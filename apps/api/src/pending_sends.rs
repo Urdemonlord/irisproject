@@ -479,6 +479,124 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn double_submit_queues_once() {
+        let state = state_with_relay(None).await;
+        let q1 = queued(&state).await;
+        let q2 = queued(&state).await;
+        assert_eq!(
+            q1.id, q2.id,
+            "second identical submit answers from the first row"
+        );
+        assert!(q2.deduped);
+        let count: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM pending_sends")
+            .fetch_one(&state.pool)
+            .await
+            .unwrap();
+        assert_eq!(count, 1);
+        // A genuinely different send still queues a second row.
+        let mut other = body();
+        other.subject = "different".into();
+        let q3 = crate::apply::queue_pending_send(
+            &state,
+            &test_user(),
+            "mb1",
+            "acc1",
+            "me@x.id",
+            &test_user().creds,
+            other,
+        )
+        .await
+        .unwrap();
+        assert_ne!(q3.id, q1.id);
+        assert!(!q3.deduped);
+        let count: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM pending_sends")
+            .fetch_one(&state.pool)
+            .await
+            .unwrap();
+        assert_eq!(count, 2);
+    }
+
+    #[tokio::test]
+    async fn unsealable_credential_defers_instead_of_failing() {
+        let fake = fake_relay("200 OK", r#"{"id":"resend-1"}"#).await;
+        let state = state_with_relay(Some(relay_chain(&fake))).await;
+        let q = queued(&state).await;
+        // Simulate a rotated server secret: the credential was
+        // sealed under a secret this process no longer knows.
+        let sealed = auth::seal_server("rotated-secret", "secret");
+        sqlx::query("UPDATE pending_sends SET credential_sealed=? WHERE id=?")
+            .bind(&sealed)
+            .bind(&q.id)
+            .execute(&state.pool)
+            .await
+            .unwrap();
+        set_due(&state.pool, &q.id).await;
+        crate::apply::sweep_pending_sends(&state).await.unwrap();
+        assert_eq!(calls(&fake), 0, "nothing was sent");
+        assert_eq!(
+            row_status(&state.pool, &q.id).await.as_deref(),
+            Some("pending"),
+            "an unopenable credential defers, it does not fail the row"
+        );
+        let next_try: Option<String> =
+            sqlx::query_scalar("SELECT next_try_at FROM pending_sends WHERE id=?")
+                .bind(&q.id)
+                .fetch_one(&state.pool)
+                .await
+                .unwrap();
+        assert!(next_try.is_some(), "deferred row waits out its backoff");
+    }
+
+    async fn reserved_slots(pool: &sqlx::SqlitePool) -> i64 {
+        let subject = auth::hash_token("send:u1");
+        sqlx::query_scalar(
+            "SELECT COUNT(*) FROM rate_limit_events WHERE subject_hash=? AND action='send'",
+        )
+        .bind(&subject)
+        .fetch_one(pool)
+        .await
+        .unwrap()
+    }
+
+    #[tokio::test]
+    async fn transient_relay_failure_refunds_the_slot() {
+        let fake = fake_relay("500 Internal Server Error", r#"{"message":"boom"}"#).await;
+        let state = state_with_relay(Some(relay_chain(&fake))).await;
+        let q = queued(&state).await;
+        set_due(&state.pool, &q.id).await;
+        crate::apply::sweep_pending_sends(&state).await.unwrap();
+        assert_eq!(calls(&fake), 1);
+        assert_eq!(
+            row_status(&state.pool, &q.id).await.as_deref(),
+            Some("pending"),
+            "a transient failure defers the row"
+        );
+        assert_eq!(
+            reserved_slots(&state.pool).await,
+            0,
+            "the transient attempt's slot goes back"
+        );
+    }
+
+    #[tokio::test]
+    async fn rejected_send_keeps_its_slot() {
+        let fake = fake_relay("400 Bad Request", r#"{"message":"bad recipient"}"#).await;
+        let state = state_with_relay(Some(relay_chain(&fake))).await;
+        let q = queued(&state).await;
+        set_due(&state.pool, &q.id).await;
+        crate::apply::sweep_pending_sends(&state).await.unwrap();
+        assert_eq!(
+            row_status(&state.pool, &q.id).await.as_deref(),
+            Some("failed")
+        );
+        assert_eq!(
+            reserved_slots(&state.pool).await,
+            1,
+            "a permanent refusal keeps its slot"
+        );
+    }
+
+    #[tokio::test]
     async fn rate_limit_at_dispatch_keeps_row_pending() {
         let fake = fake_relay("200 OK", r#"{"id":"resend-1"}"#).await;
         let state = state_with_relay(Some(relay_chain(&fake))).await;
