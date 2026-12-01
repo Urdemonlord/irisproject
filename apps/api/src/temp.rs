@@ -625,6 +625,61 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn create_concurrent_creates_never_exceed_client_quota() {
+        // Two creates racing with one quota slot left: exactly one
+        // lands, the other answers quota_exceeded. Without the
+        // organize_lock in create_temp_inbox both can read a count
+        // below the limit and both land.
+        let s = test_state().await;
+        let now = Utc::now();
+        let client = "b".repeat(64);
+        let client_subject = auth::hash_token(&format!("temp-client:{client}"));
+        seed_rate_limit(
+            &s,
+            &client_subject,
+            &super::ts(now - Duration::minutes(30)),
+            "allowed",
+            ACTIVE_PER_CLIENT - 1,
+        )
+        .await;
+        let mut headers = HeaderMap::new();
+        headers.insert(
+            header::COOKIE,
+            format!("{CLIENT_COOKIE}={client}").parse().unwrap(),
+        );
+        let (a, b) = tokio::join!(
+            super::create(State(s.clone()), peer(), headers.clone()),
+            super::create(State(s.clone()), peer(), headers),
+        );
+        let mut created = 0;
+        let mut blocked = 0;
+        for r in [a, b] {
+            match r {
+                Ok(resp) => {
+                    assert_eq!(resp.status(), StatusCode::CREATED);
+                    created += 1;
+                }
+                Err(err) => {
+                    assert_eq!(
+                        (err.0, err.1),
+                        (StatusCode::TOO_MANY_REQUESTS, "quota_exceeded")
+                    );
+                    blocked += 1;
+                }
+            }
+        }
+        assert_eq!((created, blocked), (1, 1));
+        let n: i64 = sqlx::query_scalar(
+            "SELECT COUNT(*) FROM rate_limit_events WHERE subject_hash=? AND action='temp_create' AND outcome='allowed'",
+        )
+        .bind(&client_subject)
+        .fetch_one(&s.pool)
+        .await
+        .unwrap();
+        assert_eq!(n, ACTIVE_PER_CLIENT);
+    }
+
+    #[tokio::test]
     async fn create_client_quota_blocks_and_logs() {
         let s = test_state().await;
         let now = Utc::now();

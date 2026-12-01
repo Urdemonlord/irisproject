@@ -1274,6 +1274,13 @@ pub(crate) async fn create_temp_inbox(
     s: &AppState,
     input: &NewTempInbox<'_>,
 ) -> Result<CreatedTempInbox, ApiError> {
+    // The two counts and the insert must serialize: without the lock,
+    // two concurrent creates can both read a count below the limit and
+    // both land, overshooting the quota. Same pattern as link_mailbox
+    // (check under lock + the insert in one transaction). No external
+    // I/O happens under this lock, only two indexed COUNTs and one
+    // insert, so the hold is short.
+    let _guard = s.organize_lock.lock().await;
     // Both counts are read up front so the limit decision is one
     // pure function. Reading the client count on an IP-blocked
     // request costs one extra indexed COUNT and writes nothing.
@@ -1349,7 +1356,7 @@ pub(crate) async fn authorize_temp_inbox(
 ) -> Result<TempInboxView, ApiError> {
     let inbox = temp_db::load_temp_inbox(&s.pool, id)
         .await?
-        .filter(|row| row.access_token_hash == auth::hash_token(token))
+        .filter(|row| auth::ct_eq(&row.access_token_hash, &auth::hash_token(token)))
         .ok_or(ApiError(StatusCode::NOT_FOUND, "not_found"))?;
     let now = crate::temp::ts(chrono::Utc::now());
     if inbox.is_expired(&now) {
