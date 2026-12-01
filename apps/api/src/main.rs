@@ -29,6 +29,7 @@ use std::{sync::Arc, time::Duration};
 
 mod admin;
 mod aliases;
+mod apply;
 mod audit;
 mod cleanup;
 mod compose;
