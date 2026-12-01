@@ -219,7 +219,6 @@ pub async fn replace_app(
     id: &str,
     host: &str,
     templates: &[NewTemplate],
-    _now: &str,
 ) -> Result<ReplaceAppOutcome, SqlxError> {
     let mut tx = pool.begin_with("BEGIN IMMEDIATE").await?;
     let created_at: Option<String> =
@@ -530,15 +529,9 @@ mod tests {
             intro: "Recover.".to_string(),
             closing: "Ignore.".to_string(),
         }];
-        let outcome = replace_app(
-            &pool,
-            "alpha",
-            "renamed.example.com",
-            &replacement,
-            "2026-01-02T00:00:00+00:00",
-        )
-        .await
-        .unwrap();
+        let outcome = replace_app(&pool, "alpha", "renamed.example.com", &replacement)
+            .await
+            .unwrap();
         assert_eq!(
             outcome,
             ReplaceAppOutcome::Replaced {
@@ -550,15 +543,9 @@ mod tests {
         assert_eq!(loaded[0].templates.len(), 1);
         assert_eq!(loaded[0].templates[0].id, "auth.recovery");
         assert_eq!(
-            replace_app(
-                &pool,
-                "nosuchapp",
-                "x.example.com",
-                &replacement,
-                "2026-01-02T00:00:00+00:00"
-            )
-            .await
-            .unwrap(),
+            replace_app(&pool, "nosuchapp", "x.example.com", &replacement,)
+                .await
+                .unwrap(),
             ReplaceAppOutcome::NotFound
         );
         insert_app(
@@ -569,15 +556,9 @@ mod tests {
         .await
         .unwrap();
         assert_eq!(
-            replace_app(
-                &pool,
-                "alpha",
-                "beta.example.com",
-                &replacement,
-                "2026-01-02T00:00:00+00:00"
-            )
-            .await
-            .unwrap(),
+            replace_app(&pool, "alpha", "beta.example.com", &replacement,)
+                .await
+                .unwrap(),
             ReplaceAppOutcome::DuplicateHost
         );
     }

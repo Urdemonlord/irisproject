@@ -2364,9 +2364,7 @@ pub(crate) async fn update_integration_app(
     app: &crate::integration_apps::IntegrationApp,
 ) -> Result<String, ApiError> {
     let new_app = integration_new_app(app);
-    match integration_db::replace_app(&s.pool, id, &app.host, &new_app.templates, &auth::now())
-        .await?
-    {
+    match integration_db::replace_app(&s.pool, id, &app.host, &new_app.templates).await? {
         integration_db::ReplaceAppOutcome::Replaced { created_at } => {
             refresh_registry(s).await?;
             Ok(created_at)
