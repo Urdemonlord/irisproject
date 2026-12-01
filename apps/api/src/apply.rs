@@ -33,16 +33,22 @@
 //! a SQLite transaction cannot cover the mail-server write (see the
 //! lock's comment in `main.rs`).
 
-use crate::{audit, ApiError, AppState, CurrentUser};
+use crate::{audit, mailbox_creds, organize, valid_message_id, ApiError, AppState, CurrentUser};
 use axum::http::StatusCode;
 use iris_auth as auth;
-use iris_config::{is_admin_email, limits::MAX_ALIASES_PER_USER};
-use iris_database::mailbox::{self, AliasError, MailAlias};
+use iris_config::{
+    is_admin_email,
+    limits::{MAX_ALIASES_PER_USER, MAX_FILTERS, MAX_FILTER_VALUE_CHARS, MAX_LABELS},
+};
+use iris_database::mailbox::{self, AliasError, CreateLabel, FilterError, LabelError, MailAlias};
 use iris_mail::{
     admin::{AdminClient, DomainInfo, EmailAlias},
-    MailError,
+    MailError, CUSTOM_ROLE,
 };
 use serde_json::json;
+use std::collections::HashMap;
+
+use crate::filters::{self, Rule};
 
 pub(crate) fn domain_of(address: &str) -> Option<&str> {
     address.rsplit_once('@').map(|(_, domain)| domain)
@@ -878,4 +884,337 @@ pub(crate) async fn unlink_mailbox(
     )
     .await;
     Ok(())
+}
+
+/// Creates a label on one of the caller's own mailboxes, through
+/// the apply path: snapshot the aggregate the caller owns (404
+/// otherwise), clean the name (400), decide purely (a name that
+/// already exists is an idempotent success, the cap refuses 409),
+/// write the row through the repository's atomic cap statement.
+/// The name is cleaned after the snapshot, so a bad name on
+/// someone else's mailbox answers 404, as the handler did before.
+/// No lock: the single statement is the guard, exactly as before,
+/// so a label create never blocks organize work. No audit: labels
+/// were never audited. Returns the cleaned name, for the response.
+pub(crate) async fn create_label(
+    s: &AppState,
+    u: &CurrentUser,
+    mailbox_id: &str,
+    name: &str,
+) -> Result<String, ApiError> {
+    let mb = mailbox::load_mailbox_for_user(&s.pool, mailbox_id, &u.user_id)
+        .await?
+        .ok_or(ApiError(StatusCode::NOT_FOUND, "not_found"))?;
+    let name = organize::clean_label(name)?;
+    match mb
+        .plan_create_label(&name, MAX_LABELS)
+        .map_err(|e| match e {
+            LabelError::TooManyLabels => ApiError(StatusCode::CONFLICT, "too_many_labels"),
+        })? {
+        CreateLabel::AlreadyExists => return Ok(name),
+        CreateLabel::New => {}
+    }
+    let rows = mailbox::insert_label(&s.pool, mailbox_id, &name, MAX_LABELS, &auth::now()).await?;
+    if rows == 0 {
+        // The atomic insert refused: either a concurrent create won
+        // the name (idempotent success) or the cap was hit first.
+        if mailbox::label_exists(&s.pool, mailbox_id, &name).await? {
+            return Ok(name);
+        }
+        return Err(ApiError(StatusCode::CONFLICT, "too_many_labels"));
+    }
+    Ok(name)
+}
+
+/// Deletes a label on one of the caller's own mailboxes, through
+/// the apply path: under `organize_lock`, snapshot the aggregate
+/// the caller owns (404 otherwise), clean the name (400), refuse
+/// a label a filter still uses (409, decided purely from the
+/// snapshot), clear the keyword from the messages that carry it,
+/// delete the row, audit: none (labels were never audited). The
+/// name is cleaned after the snapshot, so a bad name on someone
+/// else's mailbox answers 404, as the handler did before.
+///
+/// The lock is taken before the snapshot: a filter created between
+/// the in-use check and the delete would otherwise keep pointing
+/// at a label that no longer exists. The keyword clear runs before
+/// the row delete, as before: a failed delete leaves the row in
+/// place, so the delete can be retried and the clear repeated
+/// harmlessly. There is no faithful restore for a cleared keyword
+/// (the server does not say which messages carried it), so a
+/// failed mirror delete only logs: the row survives, the next
+/// delete attempt re-clears and deletes.
+pub(crate) async fn delete_label(
+    s: &AppState,
+    u: &CurrentUser,
+    mailbox_id: &str,
+    name: &str,
+) -> Result<(), ApiError> {
+    let _guard = s.organize_lock.lock().await;
+    let mb = mailbox::load_mailbox_for_user(&s.pool, mailbox_id, &u.user_id)
+        .await?
+        .ok_or(ApiError(StatusCode::NOT_FOUND, "not_found"))?;
+    let name = organize::clean_label(name)?;
+    let creds = mailbox_creds(u, mailbox_id)?;
+    if mb.find_label(&name).is_none() {
+        return Err(ApiError(StatusCode::NOT_FOUND, "not_found"));
+    }
+    if mb.label_in_use(&name) {
+        return Err(ApiError(StatusCode::CONFLICT, "label_in_use_by_filter"));
+    }
+    s.jmap
+        .clear_keyword(&creds.user, &creds.pass, &mb.account_id, &name)
+        .await?;
+    if let Err(e) = mailbox::delete_label(&s.pool, mailbox_id, &name).await {
+        tracing::error!(
+            "delete_label: mirror delete failed for mailbox {mailbox_id} label {name}: {e}"
+        );
+        return Err(e.into());
+    }
+    Ok(())
+}
+
+/// The mailbox's rules as the API type, for the Sieve build: the
+/// repository's `Filter` is the same shape without `created_at`.
+fn rules_as_api(filters: &[mailbox::Filter]) -> Vec<Rule> {
+    filters.iter().map(Rule::from).collect()
+}
+
+/// Installs the Sieve script built from `rules` (or removes the
+/// script when there are none) on the mail server.
+async fn install_filter_script(
+    s: &AppState,
+    creds: &crate::Creds,
+    account: &str,
+    rules: &[Rule],
+    folder_names: &HashMap<String, String>,
+) -> Result<(), ApiError> {
+    let script = filters::sieve_script(rules, folder_names);
+    s.jmap
+        .put_filter_script(&creds.user, &creds.pass, account, script.as_deref())
+        .await?;
+    Ok(())
+}
+
+/// Best-effort restore of the previous script after a failed mirror
+/// write: reinstalls the script the snapshot's rules build, so the
+/// running script still matches the stored rules. Failures are
+/// logged, never reported: the mirror error is already the answer.
+/// If the process dies between install and mirror, or the restore
+/// itself fails, the next filter change rebuilds from the stored
+/// rules and installs, which heals the disagreement.
+async fn restore_filter_script(
+    s: &AppState,
+    creds: &crate::Creds,
+    account: &str,
+    rules: &[Rule],
+    folder_names: &HashMap<String, String>,
+) {
+    if let Err(restore_err) = install_filter_script(s, creds, account, rules, folder_names).await {
+        tracing::error!(
+            "filter: failed to restore previous Sieve script for account {account}: {} {}",
+            restore_err.0,
+            restore_err.1
+        );
+    }
+}
+
+/// Creates a filter rule on one of the caller's own mailboxes,
+/// through the apply path: under `organize_lock`, snapshot the
+/// aggregate the caller owns (404 otherwise), decide purely
+/// (field, value, action, label target), validate the move target
+/// against the server's folder list when the rule moves mail
+/// (400), refuse at the cap (409), install the rebuilt Sieve
+/// script first, write the mirror row second, restore the
+/// previous script when the mirror write fails, audit: none
+/// (filters were never audited). The checks run in the order the
+/// handler has always answered them: bad shape first, bad folder
+/// second, cap last.
+///
+/// `field`, `value`, and `target` arrive normalized by the handler
+/// (value trimmed, a label target cleaned, a star/read target
+/// dropped). Returns the created rule, for the response.
+pub(crate) async fn create_filter(
+    s: &AppState,
+    u: &CurrentUser,
+    mailbox_id: &str,
+    field: &str,
+    value: &str,
+    action: &str,
+    target: Option<String>,
+) -> Result<Rule, ApiError> {
+    let _guard = s.organize_lock.lock().await;
+    let mb = mailbox::load_mailbox_for_user(&s.pool, mailbox_id, &u.user_id)
+        .await?
+        .ok_or(ApiError(StatusCode::NOT_FOUND, "not_found"))?;
+    let creds = mailbox_creds(u, mailbox_id)?;
+    mb.plan_create_filter(
+        field,
+        value,
+        action,
+        target.as_deref(),
+        MAX_FILTER_VALUE_CHARS as i64,
+    )
+    .map_err(|e| match e {
+        FilterError::InvalidFilter => ApiError(StatusCode::BAD_REQUEST, "invalid_filter"),
+        FilterError::UnknownLabel => ApiError(StatusCode::NOT_FOUND, "unknown_label"),
+        FilterError::TooManyFilters => ApiError(StatusCode::CONFLICT, "too_many_filters"),
+    })?;
+    // The move target is server state: validate it against the
+    // folder list after the pure decision, so a bad field still
+    // beats a bad folder, and an invalid folder still beats the
+    // cap, as the handler did before.
+    let mut folders: Option<Vec<iris_mail::Folder>> = None;
+    if action == "move" {
+        let list = s
+            .jmap
+            .folders(&creds.user, &creds.pass, &mb.account_id)
+            .await?;
+        let Some(id) = target.as_deref() else {
+            return Err(ApiError(StatusCode::BAD_REQUEST, "invalid_folder"));
+        };
+        if !valid_message_id(id)
+            || !list
+                .iter()
+                .any(|f| f.id == id && ["archive", "trash", CUSTOM_ROLE].contains(&f.role.as_str()))
+        {
+            return Err(ApiError(StatusCode::BAD_REQUEST, "invalid_folder"));
+        }
+        folders = Some(list);
+    }
+    if let Err(FilterError::TooManyFilters) = mb.check_filter_cap(MAX_FILTERS) {
+        return Err(ApiError(StatusCode::CONFLICT, "too_many_filters"));
+    }
+    let now = auth::now();
+    let new_rule = mailbox::Filter {
+        id: uuid::Uuid::new_v4().to_string(),
+        field: field.to_string(),
+        value: value.to_string(),
+        action: action.to_string(),
+        target: target.clone(),
+        created_at: now,
+    };
+    // The script is built from the merged rule set (snapshot plus
+    // the new rule); the folder names come from the list read above
+    // when the rule moves mail, or a fresh read when an older move
+    // rule needs its name.
+    let mut merged = rules_as_api(&mb.filters);
+    merged.push(Rule::from(&new_rule));
+    let folder_names: HashMap<String, String> = match folders {
+        Some(list) => list.into_iter().map(|f| (f.id, f.name)).collect(),
+        None => {
+            if merged.iter().any(|r| r.action == "move") {
+                s.jmap
+                    .folders(&creds.user, &creds.pass, &mb.account_id)
+                    .await?
+                    .into_iter()
+                    .map(|f| (f.id, f.name))
+                    .collect()
+            } else {
+                HashMap::new()
+            }
+        }
+    };
+    // Save, external first: the new script must install before the
+    // rule is stored, or the stored rules and the running script
+    // disagree.
+    install_filter_script(s, creds, &mb.account_id, &merged, &folder_names).await?;
+    let old_rules = rules_as_api(&mb.filters);
+    let rows = mailbox::insert_filter(&s.pool, mailbox_id, &new_rule, MAX_FILTERS).await;
+    match rows {
+        Ok(1) => Ok(Rule::from(&new_rule)),
+        Ok(_) => {
+            // The atomic cap statement refused: the installed script
+            // holds a rule that is not stored, so restore the old one.
+            restore_filter_script(s, creds, &mb.account_id, &old_rules, &folder_names).await;
+            Err(ApiError(StatusCode::CONFLICT, "too_many_filters"))
+        }
+        Err(e) => {
+            restore_filter_script(s, creds, &mb.account_id, &old_rules, &folder_names).await;
+            Err(e.into())
+        }
+    }
+}
+
+/// Deletes a filter rule on one of the caller's own mailboxes,
+/// through the apply path: under `organize_lock`, snapshot the
+/// aggregate the caller owns (404 otherwise), refuse a missing rule
+/// (404), install the rebuilt Sieve script first, delete the mirror
+/// row second, restore the previous script when the mirror delete
+/// fails, audit: none (filters were never audited).
+pub(crate) async fn delete_filter(
+    s: &AppState,
+    u: &CurrentUser,
+    mailbox_id: &str,
+    filter_id: &str,
+) -> Result<(), ApiError> {
+    let _guard = s.organize_lock.lock().await;
+    let mb = mailbox::load_mailbox_for_user(&s.pool, mailbox_id, &u.user_id)
+        .await?
+        .ok_or(ApiError(StatusCode::NOT_FOUND, "not_found"))?;
+    let creds = mailbox_creds(u, mailbox_id)?;
+    if mb.find_filter(filter_id).is_none() {
+        return Err(ApiError(StatusCode::NOT_FOUND, "not_found"));
+    }
+    // The folder names come from the server when any stored rule
+    // moves mail: the new script and the restore script both need
+    // them.
+    let folder_names: HashMap<String, String> = if mb.filters.iter().any(|r| r.action == "move") {
+        s.jmap
+            .folders(&creds.user, &creds.pass, &mb.account_id)
+            .await?
+            .into_iter()
+            .map(|f| (f.id, f.name))
+            .collect()
+    } else {
+        HashMap::new()
+    };
+    let old_rules = rules_as_api(&mb.filters);
+    let mut remaining = old_rules.clone();
+    remaining.retain(|r| r.id != filter_id);
+    install_filter_script(s, creds, &mb.account_id, &remaining, &folder_names).await?;
+    if let Err(e) = mailbox::delete_filter(&s.pool, filter_id).await {
+        restore_filter_script(s, creds, &mb.account_id, &old_rules, &folder_names).await;
+        return Err(e.into());
+    }
+    Ok(())
+}
+
+/// Sets the signature of one of the caller's own mailboxes, through
+/// the apply path: snapshot the aggregate the caller owns (404
+/// otherwise), derive the missing form purely (the sanitize and
+/// derive are pure text transforms), write the row in one
+/// repository statement (upsert, or delete when both forms are
+/// empty), audit last. No lock: a pure-SQLite write, the single
+/// statement is the guard, exactly as before.
+pub(crate) async fn set_signature(
+    s: &AppState,
+    u: &CurrentUser,
+    mailbox_id: &str,
+    text: &str,
+    html: &str,
+) -> Result<crate::signatures::SignatureBody, ApiError> {
+    mailbox::load_mailbox_for_user(&s.pool, mailbox_id, &u.user_id)
+        .await?
+        .ok_or(ApiError(StatusCode::NOT_FOUND, "not_found"))?;
+    let (text, html) = crate::signatures::derive_forms(text, html);
+    let cleared = text.is_empty() && html.trim().is_empty();
+    if cleared {
+        mailbox::delete_signature(&s.pool, &u.user_id, mailbox_id).await?;
+    } else {
+        mailbox::upsert_signature(&s.pool, &u.user_id, mailbox_id, &text, &html, &auth::now())
+            .await?;
+    }
+    audit::record(
+        &s.pool,
+        Some(&u.user_id),
+        &u.email,
+        audit::SIGNATURE_SAVE,
+        Some("mailbox"),
+        Some(mailbox_id),
+        json!({"mailbox_id": mailbox_id, "cleared": cleared}),
+        Some(&u.ip),
+    )
+    .await;
+    Ok(crate::signatures::SignatureBody { text, html })
 }

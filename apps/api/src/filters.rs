@@ -6,19 +6,14 @@
 //! at delivery time, even while nobody is signed in. If installing fails,
 //! the database change is undone, so the stored rules and the running
 //! script stay the same.
-use crate::{
-    mailbox_creds, organize, owned_account, valid_message_id, ApiError, ApiResult, AppState, Creds,
-    CurrentUser, S,
-};
+use crate::{apply, organize, owned_account, ApiResult, CurrentUser, S};
 use axum::{
     extract::{Path, State},
     http::StatusCode,
     response::IntoResponse,
     Extension, Json,
 };
-use iris_auth as auth;
-use iris_config::limits::{MAX_FILTERS, MAX_FILTER_VALUE_CHARS};
-use iris_mail::CUSTOM_ROLE;
+use iris_database::mailbox;
 use serde::{Deserialize, Serialize};
 use serde_json::json;
 use std::collections::HashMap;
@@ -34,6 +29,20 @@ pub(crate) struct Rule {
     pub(crate) action: String,
     /// move: mailbox id; label: label name; otherwise none.
     pub(crate) target: Option<String>,
+}
+
+/// The repository's `Filter` is the same rule with its `created_at`;
+/// the API type drops it.
+impl From<&mailbox::Filter> for Rule {
+    fn from(f: &mailbox::Filter) -> Self {
+        Rule {
+            id: f.id.clone(),
+            field: f.field.clone(),
+            value: f.value.clone(),
+            action: f.action.clone(),
+            target: f.target.clone(),
+        }
+    }
 }
 
 /// Quotes a Sieve string: backslash and double quote are escaped. Callers
@@ -104,61 +113,14 @@ pub(crate) fn sieve_script(
     Some(out)
 }
 
-async fn rules(s: &AppState, mailbox_id: &str) -> Result<Vec<Rule>, ApiError> {
-    Ok(sqlx::query_as::<_, Rule>(
-        "SELECT id, field, value, action, target FROM mail_filters WHERE mailbox_id=? ORDER BY created_at, id",
-    )
-    .bind(mailbox_id)
-    .fetch_all(&s.pool)
-    .await?)
-}
-
-/// True when a rule of `action` points at `target` (a label or folder).
-pub(crate) async fn target_in_use(
-    s: &AppState,
-    mailbox_id: &str,
-    action: &str,
-    target: &str,
-) -> Result<bool, ApiError> {
-    let n: i64 = sqlx::query_scalar(
-        "SELECT COUNT(*) FROM mail_filters WHERE mailbox_id=? AND action=? AND target=?",
-    )
-    .bind(mailbox_id)
-    .bind(action)
-    .bind(target)
-    .fetch_one(&s.pool)
-    .await?;
-    Ok(n > 0)
-}
-
-/// Rebuilds and installs the mailbox's Sieve script from the stored rules.
-async fn sync(
-    s: &AppState,
-    creds: &Creds,
-    account: &str,
-    mailbox_id: &str,
-) -> Result<(), ApiError> {
-    let rules = rules(s, mailbox_id).await?;
-    let mut names = HashMap::new();
-    if rules.iter().any(|r| r.action == "move") {
-        for f in s.jmap.folders(&creds.user, &creds.pass, account).await? {
-            names.insert(f.id, f.name);
-        }
-    }
-    let script = sieve_script(&rules, &names);
-    s.jmap
-        .put_filter_script(&creds.user, &creds.pass, account, script.as_deref())
-        .await?;
-    Ok(())
-}
-
 pub(crate) async fn list(
     State(s): S,
     Extension(u): Extension<CurrentUser>,
     Path(mailbox_id): Path<String>,
 ) -> ApiResult {
     owned_account(&s, &u, &mailbox_id).await?;
-    let rules = rules(&s, &mailbox_id).await?;
+    let filters = mailbox::list_filter_rules(&s.pool, &mailbox_id).await?;
+    let rules: Vec<Rule> = filters.iter().map(Rule::from).collect();
     Ok(Json(json!({ "filters": rules })).into_response())
 }
 
@@ -176,82 +138,21 @@ pub(crate) async fn create(
     Path(mailbox_id): Path<String>,
     Json(b): Json<NewRule>,
 ) -> ApiResult {
-    let account = owned_account(&s, &u, &mailbox_id).await?;
-    let creds = mailbox_creds(&u, &mailbox_id)?;
-    // Held across validation, the insert and the Sieve install: the
-    // install must read the rule set this insert just wrote, with no
-    // concurrent filter change or label/folder delete in between.
-    // See `organize_lock`.
-    let _guard = s.organize_lock.lock().await;
-    let bad = |code| ApiError(StatusCode::BAD_REQUEST, code);
-    if !["from", "to", "subject"].contains(&b.field.as_str()) {
-        return Err(bad("invalid_filter"));
-    }
+    // Normalize the input here (trim the value, clean a label target,
+    // drop a star/read target); the orchestrator decides and writes.
+    // A doubly-invalid request answers the label error first when
+    // the label target is the bad part: the clean runs before the
+    // orchestrator's field/value checks (see the design addendum).
     let value = b.value.trim().to_string();
-    let len = value.chars().count();
-    if len == 0 || len > MAX_FILTER_VALUE_CHARS || value.chars().any(char::is_control) {
-        return Err(bad("invalid_filter"));
-    }
     let target = match b.action.as_str() {
         "star" | "read" => None,
-        "label" => {
-            let name = organize::clean_label(b.target.as_deref().unwrap_or_default())?;
-            if !organize::label_exists(&s, &mailbox_id, &name).await? {
-                return Err(ApiError(StatusCode::NOT_FOUND, "unknown_label"));
-            }
-            Some(name)
-        }
-        "move" => {
-            let id = b.target.unwrap_or_default();
-            if !valid_message_id(&id) {
-                return Err(bad("invalid_folder"));
-            }
-            // Only Archive, Trash or a custom folder: filling Inbox is what
-            // no filter does, and Sent/Drafts are not for incoming mail.
-            let folders = s.jmap.folders(&creds.user, &creds.pass, &account).await?;
-            let ok = folders.iter().any(|f| {
-                f.id == id && ["archive", "trash", CUSTOM_ROLE].contains(&f.role.as_str())
-            });
-            if !ok {
-                return Err(bad("invalid_folder"));
-            }
-            Some(id)
-        }
-        _ => return Err(bad("invalid_filter")),
+        "label" => Some(organize::clean_label(
+            b.target.as_deref().unwrap_or_default(),
+        )?),
+        _ => b.target,
     };
-    let id = uuid::Uuid::new_v4().to_string();
-    let r = sqlx::query(
-        "INSERT INTO mail_filters (id, mailbox_id, field, value, action, target, created_at) \
-         SELECT ?, ?, ?, ?, ?, ?, ? WHERE (SELECT COUNT(*) FROM mail_filters WHERE mailbox_id = ?) < ?",
-    )
-    .bind(&id)
-    .bind(&mailbox_id)
-    .bind(&b.field)
-    .bind(&value)
-    .bind(&b.action)
-    .bind(&target)
-    .bind(auth::now())
-    .bind(&mailbox_id)
-    .bind(MAX_FILTERS)
-    .execute(&s.pool)
-    .await?;
-    if r.rows_affected() == 0 {
-        return Err(ApiError(StatusCode::CONFLICT, "too_many_filters"));
-    }
-    if let Err(e) = sync(&s, creds, &account, &mailbox_id).await {
-        sqlx::query("DELETE FROM mail_filters WHERE id=?")
-            .bind(&id)
-            .execute(&s.pool)
-            .await?;
-        return Err(e);
-    }
-    let rule = Rule {
-        id,
-        field: b.field,
-        value,
-        action: b.action,
-        target,
-    };
+    let rule =
+        apply::create_filter(&s, &u, &mailbox_id, &b.field, &value, &b.action, target).await?;
     Ok((StatusCode::CREATED, Json(json!({ "filter": rule }))).into_response())
 }
 
@@ -260,40 +161,7 @@ pub(crate) async fn delete(
     Extension(u): Extension<CurrentUser>,
     Path((mailbox_id, id)): Path<(String, String)>,
 ) -> ApiResult {
-    let account = owned_account(&s, &u, &mailbox_id).await?;
-    let creds = mailbox_creds(&u, &mailbox_id)?;
-    // Held across the delete and the Sieve install: same reason as in
-    // `create`, so a concurrent change cannot install a stale script.
-    let _guard = s.organize_lock.lock().await;
-    let row: Option<(String, String, String, Option<String>, String)> = sqlx::query_as(
-        "SELECT field, value, action, target, created_at FROM mail_filters WHERE id=? AND mailbox_id=?",
-    )
-    .bind(&id)
-    .bind(&mailbox_id)
-    .fetch_optional(&s.pool)
-    .await?;
-    let Some((field, value, action, target, created_at)) = row else {
-        return Err(ApiError(StatusCode::NOT_FOUND, "not_found"));
-    };
-    sqlx::query("DELETE FROM mail_filters WHERE id=?")
-        .bind(&id)
-        .execute(&s.pool)
-        .await?;
-    if let Err(e) = sync(&s, creds, &account, &mailbox_id).await {
-        sqlx::query(
-            "INSERT INTO mail_filters (id, mailbox_id, field, value, action, target, created_at) VALUES (?,?,?,?,?,?,?)",
-        )
-        .bind(&id)
-        .bind(&mailbox_id)
-        .bind(field)
-        .bind(value)
-        .bind(action)
-        .bind(target)
-        .bind(created_at)
-        .execute(&s.pool)
-        .await?;
-        return Err(e);
-    }
+    apply::delete_filter(&s, &u, &mailbox_id, &id).await?;
     Ok(StatusCode::NO_CONTENT.into_response())
 }
 

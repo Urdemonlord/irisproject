@@ -3862,6 +3862,205 @@ mod handler_integration_tests {
         );
     }
 
+    /// Deleting a label a filter still uses is refused, and the
+    /// keyword is never cleared: the label and the filter agree
+    /// afterwards, so the filter never points at nothing.
+    #[tokio::test]
+    async fn delete_label_refuses_a_label_a_filter_uses() {
+        let jmap = fake_jmap(JmapScript::default()).await;
+        let s = test_state(&jmap, None).await;
+        sqlx::query(
+            "INSERT INTO mailbox_labels (mailbox_id, name, created_at) VALUES ('mbx-1', 'work', '2026-01-01T00:00:00Z')",
+        )
+        .execute(&s.pool)
+        .await
+        .unwrap();
+        sqlx::query(
+            "INSERT INTO mail_filters (id, mailbox_id, field, value, action, target, created_at) \
+             VALUES ('r-1', 'mbx-1', 'from', 'x', 'label', 'work', '2026-01-01T00:00:00Z')",
+        )
+        .execute(&s.pool)
+        .await
+        .unwrap();
+        let e = organize::delete_label(
+            State(s.clone()),
+            Extension(user()),
+            Path(("mbx-1".into(), "work".into())),
+        )
+        .await
+        .unwrap_err();
+        assert_eq!(e.0, StatusCode::CONFLICT);
+        assert_eq!(e.1, "label_in_use_by_filter");
+        assert!(
+            iris_database::mailbox::label_exists(&s.pool, "mbx-1", "work")
+                .await
+                .unwrap()
+        );
+        // The refusal happens before any server call: no keyword
+        // was cleared.
+        assert!(jmap.requests.lock().unwrap().is_empty());
+    }
+
+    /// A doubly-invalid filter create answers the shape error
+    /// first: a bad field beats a bad folder, the order the
+    /// endpoint has always answered. The folder list is never
+    /// read, so no JMAP call happens at all.
+    #[tokio::test]
+    async fn filter_create_refuses_an_invalid_field_before_an_invalid_folder() {
+        let jmap = fake_jmap(JmapScript::default()).await;
+        let s = test_state(&jmap, None).await;
+        let e = filters::create(
+            State(s.clone()),
+            Extension(user()),
+            Path("mbx-1".into()),
+            new_rule(
+                json!({"field": "header", "value": "x", "action": "move", "target": "f-inbox"}),
+            ),
+        )
+        .await
+        .unwrap_err();
+        assert_eq!(e.0, StatusCode::BAD_REQUEST);
+        assert_eq!(e.1, "invalid_filter");
+        assert_eq!(filter_count(&s).await, 0);
+        assert!(jmap.requests.lock().unwrap().is_empty());
+    }
+
+    /// A bad folder still beats the cap: with the mailbox full, a
+    /// move to a folder that cannot take mail answers
+    /// invalid_folder, not too_many_filters, and no rule is stored.
+    #[tokio::test]
+    async fn filter_create_refuses_an_invalid_folder_before_the_cap() {
+        let jmap = fake_jmap(JmapScript::default()).await;
+        let s = test_state(&jmap, None).await;
+        for i in 0..50 {
+            sqlx::query(
+                "INSERT INTO mail_filters (id, mailbox_id, field, value, action, target, created_at) \
+                 VALUES (?, 'mbx-1', 'from', 'x', 'read', NULL, '2026-01-01T00:00:00Z')",
+            )
+            .bind(format!("r-{i}"))
+            .execute(&s.pool)
+            .await
+            .unwrap();
+        }
+        assert_eq!(filter_count(&s).await, 50);
+        let e = filters::create(
+            State(s.clone()),
+            Extension(user()),
+            Path("mbx-1".into()),
+            new_rule(json!({"field": "from", "value": "x", "action": "move", "target": "f-inbox"})),
+        )
+        .await
+        .unwrap_err();
+        assert_eq!(e.0, StatusCode::BAD_REQUEST);
+        assert_eq!(e.1, "invalid_folder");
+        assert_eq!(filter_count(&s).await, 50);
+    }
+
+    /// A bad label name on someone else's mailbox answers 404,
+    /// not 400: the ownership snapshot runs before the name is
+    /// cleaned, as the handler did before. A bad name on the
+    /// caller's own mailbox still answers invalid_label.
+    #[tokio::test]
+    async fn label_name_is_cleaned_after_the_ownership_check() {
+        let jmap = fake_jmap(JmapScript::default()).await;
+        let s = test_state(&jmap, None).await;
+        let bad: organize::LabelBody =
+            serde_json::from_value(json!({"name": "bad name!!"})).unwrap();
+        let e = organize::delete_label(
+            State(s.clone()),
+            Extension(user()),
+            Path(("mbx-nope".into(), "bad name!!".into())),
+        )
+        .await
+        .unwrap_err();
+        assert_eq!(e.0, StatusCode::NOT_FOUND);
+        assert_eq!(e.1, "not_found");
+        let e = organize::create_label(
+            State(s.clone()),
+            Extension(user()),
+            Path("mbx-nope".into()),
+            Json(serde_json::from_value(json!({"name": "bad name!!"})).unwrap()),
+        )
+        .await
+        .unwrap_err();
+        assert_eq!(e.0, StatusCode::NOT_FOUND);
+        assert_eq!(e.1, "not_found");
+        let e = organize::delete_label(
+            State(s.clone()),
+            Extension(user()),
+            Path(("mbx-1".into(), "bad name!!".into())),
+        )
+        .await
+        .unwrap_err();
+        assert_eq!(e.0, StatusCode::BAD_REQUEST);
+        assert_eq!(e.1, "invalid_label");
+        let e = organize::create_label(
+            State(s.clone()),
+            Extension(user()),
+            Path("mbx-1".into()),
+            Json(bad),
+        )
+        .await
+        .unwrap_err();
+        assert_eq!(e.0, StatusCode::BAD_REQUEST);
+        assert_eq!(e.1, "invalid_label");
+    }
+
+    /// Creating a filter whose mirror write fails reinstalls the
+    /// previous script: the install succeeded, so without the restore
+    /// the running script would hold a rule the database lacks. The
+    /// mirror failure is forced with a trigger, the way slices 1-2
+    /// force theirs.
+    #[tokio::test]
+    async fn filter_create_restores_the_old_script_when_the_mirror_write_fails() {
+        let jmap = fake_jmap(JmapScript::default()).await;
+        let s = test_state(&jmap, None).await;
+        sqlx::query(
+            "INSERT INTO mail_filters (id, mailbox_id, field, value, action, target, created_at) \
+             VALUES ('r-1', 'mbx-1', 'subject', 'news', 'read', NULL, '2026-01-01T00:00:00Z')",
+        )
+        .execute(&s.pool)
+        .await
+        .unwrap();
+        sqlx::query(
+            "CREATE TRIGGER fail_filter_insert BEFORE INSERT ON mail_filters \
+             BEGIN SELECT RAISE(ABORT, 'mirror boom'); END;",
+        )
+        .execute(&s.pool)
+        .await
+        .unwrap();
+        let e = filters::create(
+            State(s.clone()),
+            Extension(user()),
+            Path("mbx-1".into()),
+            new_rule(json!({"field": "from", "value": "shop.test", "action": "star"})),
+        )
+        .await
+        .unwrap_err();
+        assert_eq!(e.0, StatusCode::INTERNAL_SERVER_ERROR);
+        assert_eq!(e.1, "internal_error");
+        assert_eq!(filter_count(&s).await, 1);
+        let reqs = jmap.requests.lock().unwrap();
+        let uploads: Vec<&str> = reqs.iter().filter_map(|r| r["upload"].as_str()).collect();
+        // Two installs: the merged script, then the restore of the
+        // script the stored rules build.
+        assert_eq!(uploads.len(), 2);
+        let old_rule = filters::Rule {
+            id: "r-1".into(),
+            field: "subject".into(),
+            value: "news".into(),
+            action: "read".into(),
+            target: None,
+        };
+        let old_script = filters::sieve_script(
+            std::slice::from_ref(&old_rule),
+            &std::collections::HashMap::new(),
+        )
+        .unwrap();
+        assert_eq!(uploads[1], old_script);
+        assert!(!uploads[1].contains("shop.test"));
+    }
+
     /// Deleting a label clears the keyword from every message, not just
     /// the first query page: the mock answers the messages once, then
     /// nothing, like a server whose matches disappear once cleared.
@@ -3888,7 +4087,11 @@ mod handler_integration_tests {
         )
         .await
         .unwrap();
-        assert!(!organize::label_exists(&s, "mbx-1", "work").await.unwrap());
+        assert!(
+            !iris_database::mailbox::label_exists(&s.pool, "mbx-1", "work")
+                .await
+                .unwrap()
+        );
         let reqs = jmap.requests.lock().unwrap();
         // Two queries: one found the messages, the second came back empty.
         assert_eq!(
