@@ -18,9 +18,9 @@
 //!   `failed` / `unknown` (migration 003 CHECK).
 //!
 //! Invariants are decided by pure functions on the loaded snapshot
-//! (`PendingSend::is_due`, `is_expired`, `backoff_delay_secs`,
-//! `check_daily_quota`, `cap_error`): no I/O, no sqlx, no HTTP in
-//! the decision, so the rules are unit-testable without a database.
+//! (`backoff_delay_secs`, `check_daily_quota`, `cap_error`): no I/O,
+//! no sqlx, no HTTP in the decision, so the rules are unit-testable
+//! without a database.
 //! The repository functions below are the only way these rows are
 //! read or written.
 //!
@@ -58,26 +58,6 @@ pub struct PendingSend {
     pub status: String,
     pub error: Option<String>,
     pub created_at: String,
-}
-
-impl PendingSend {
-    /// Pure: true when the sweeper may dispatch this row now: it
-    /// is still `pending`, its undo window has passed, and no
-    /// retry backoff is still running. All timestamps are
-    /// seconds-precision RFC3339 UTC, so lexicographic order is
-    /// chronological order, exactly as the sweep query compared
-    /// them before.
-    pub fn is_due(&self, now: &str) -> bool {
-        self.status == "pending"
-            && self.send_at.as_str() <= now
-            && self.next_try_at.as_deref().is_none_or(|next| next <= now)
-    }
-
-    /// Pure: true when the retry deadline has passed, so the row
-    /// must be marked failed instead of dispatched.
-    pub fn is_expired(&self, now: &str) -> bool {
-        self.retry_until.as_str() <= now
-    }
 }
 
 /// How long a queued send waits before the sweeper may dispatch it.
@@ -457,20 +437,23 @@ pub async fn load_request_by_idempotency(
 /// the count sits at limit-1); `BEGIN IMMEDIATE` serializes the
 /// transactions so a concurrent commit is visible before this
 /// count runs. `exclude_id` is the request being counted for,
-/// still `sending` itself at this point.
+/// still `sending` itself at this point. `None` when the key row
+/// is gone (deleted between authentication and this count): the
+/// caller answers that explicitly instead of a misleading
+/// database error.
 pub async fn count_requests_today(
     tx: &mut SqliteTx<'_>,
     key_id: &str,
     since: &str,
     exclude_id: &str,
-) -> Result<(i64, i64), SqlxError> {
+) -> Result<Option<(i64, i64)>, SqlxError> {
     sqlx::query_as(
         "SELECT COUNT(r.id), k.daily_send_limit FROM integration_keys k LEFT JOIN integration_email_requests r ON r.key_id=k.key_id AND r.created_at>=? AND r.status IN ('sending','accepted') AND r.id<>? WHERE k.key_id=? GROUP BY k.key_id",
     )
     .bind(since)
     .bind(exclude_id)
     .bind(key_id)
-    .fetch_one(&mut **tx)
+    .fetch_optional(&mut **tx)
     .await
 }
 
@@ -539,22 +522,6 @@ mod tests {
             error: None,
             created_at: "2026-01-01T00:00:00+00:00".to_string(),
         }
-    }
-
-    #[test]
-    fn due_only_when_pending_and_window_passed_and_no_backoff() {
-        let due = pending_send("d1");
-        assert!(due.is_due("2026-01-01T00:00:10+00:00"));
-        assert!(!due.is_due("2026-01-01T00:00:09+00:00"));
-        let mut sending = pending_send("d2");
-        sending.status = "sending".to_string();
-        assert!(!sending.is_due("2026-01-01T00:00:10+00:00"));
-        let mut backing_off = pending_send("d3");
-        backing_off.next_try_at = Some("2026-01-01T00:05:00+00:00".to_string());
-        assert!(!backing_off.is_due("2026-01-01T00:00:10+00:00"));
-        assert!(backing_off.is_due("2026-01-01T00:05:00+00:00"));
-        assert!(due.is_expired("2026-01-01T01:00:10+00:00"));
-        assert!(!due.is_expired("2026-01-01T01:00:09+00:00"));
     }
 
     #[test]
@@ -780,7 +747,7 @@ mod tests {
             count_requests_today(&mut tx, "k1", "2026-01-01T00:00:00+00:00", "req-1")
                 .await
                 .unwrap(),
-            (0, 2)
+            Some((0, 2))
         );
         tx.commit().await.unwrap();
         update_request_outcome(
@@ -800,7 +767,7 @@ mod tests {
             count_requests_today(&mut tx, "k1", "2026-01-01T00:00:00+00:00", "req-2")
                 .await
                 .unwrap(),
-            (1, 2)
+            Some((1, 2))
         );
         tx.commit().await.unwrap();
     }

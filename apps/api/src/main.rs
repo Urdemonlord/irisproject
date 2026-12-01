@@ -2184,6 +2184,16 @@ mod password_reset_webhook_tests {
                 .await
                 .unwrap();
         assert_eq!(stored_requests, 0);
+        // The refused send must not touch the key: the delivery
+        // gate runs before authentication, so `last_used_at`
+        // stays NULL for a request that could never be delivered.
+        let last_used: Option<String> =
+            sqlx::query_scalar("SELECT last_used_at FROM integration_keys WHERE key_id=?")
+                .bind(&generated.key_id)
+                .fetch_one(&app.pool)
+                .await
+                .unwrap();
+        assert_eq!(last_used, None);
         assert_no_relay_call(&mut relay).await;
     }
 

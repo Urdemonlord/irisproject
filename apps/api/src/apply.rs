@@ -1501,7 +1501,7 @@ pub(crate) async fn queue_pending_send(
     let send_at = now + chrono::Duration::seconds(sending_db::UNDO_WINDOW_SECS);
     let id = uuid::Uuid::new_v4().to_string();
     let payload = serde_json::to_string(&body)
-        .map_err(|_| ApiError(StatusCode::INTERNAL_SERVER_ERROR, "database_unavailable"))?;
+        .map_err(|_| ApiError(StatusCode::INTERNAL_SERVER_ERROR, "internal_error"))?;
     let send = sending_db::PendingSend {
         id: id.clone(),
         user_id: u.user_id.clone(),
@@ -1580,7 +1580,14 @@ async fn dispatch_pending_send(s: &AppState, id: &str) {
         return;
     };
     if let Err(reason) = deliver_pending_send(s, &row).await {
-        tracing::warn!("pending send {} failed: {reason}", row.id);
+        // Capped like the reason stored in the row: a relay
+        // rejection can carry the recipient address, so the raw
+        // reason never goes to the log.
+        tracing::warn!(
+            "pending send {} failed: {}",
+            row.id,
+            sending_db::cap_error(&reason)
+        );
     }
 }
 
@@ -1723,8 +1730,8 @@ pub(crate) async fn send_transactional_email(
     idempotency_key: &str,
 ) -> crate::ApiResult {
     let required_scope = format!("email:template:{}", body.template_id);
-    let principal =
-        crate::transactional_email::authenticate(&s.pool, token, &required_scope).await?;
+    // The delivery gate runs before authentication: a request that
+    // cannot be delivered must not touch the key's `last_used_at`.
     if !s.config.integration_email_enabled
         || s.relay.is_none()
         || !crate::email_address::valid_email_address(&s.config.integration_email_from)
@@ -1734,6 +1741,8 @@ pub(crate) async fn send_transactional_email(
             "delivery_disabled",
         ));
     }
+    let principal =
+        crate::transactional_email::authenticate(&s.pool, token, &required_scope).await?;
     let mut message = {
         // The app behind the key, from the live registry: an app
         // deleted from the dashboard after the key was issued can no
@@ -1811,7 +1820,7 @@ pub(crate) async fn send_transactional_email(
     let utc_start = chrono::Utc::now()
         .date_naive()
         .and_hms_opt(0, 0, 0)
-        .unwrap()
+        .expect("midnight is always a valid time of day")
         .and_utc()
         .to_rfc3339();
     // Daily quota counts accepted sends plus in-flight (`sending`) rows of
@@ -1821,9 +1830,17 @@ pub(crate) async fn send_transactional_email(
     // still `sending` here) closes the window. BEGIN IMMEDIATE serializes
     // the transactions so a concurrent commit is visible before this
     // count runs.
-    let (accepted_today, daily_limit) =
+    // The key was authenticated moments ago, but it can be deleted
+    // from the dashboard in between. A missing key answers
+    // `unauthorized`, the same code `authenticate` gives for an
+    // unknown key, not a 503 that would blame the database.
+    let Some((accepted_today, daily_limit)) =
         sending_db::count_requests_today(&mut tx, &principal.key_id, &utc_start, &request_id)
-            .await?;
+            .await?
+    else {
+        tx.rollback().await?;
+        return Err(ApiError(StatusCode::UNAUTHORIZED, "unauthorized"));
+    };
     if !sending_db::check_daily_quota(accepted_today, daily_limit) {
         tx.rollback().await?;
         return Err(ApiError(
@@ -1833,12 +1850,13 @@ pub(crate) async fn send_transactional_email(
     }
     tx.commit().await?;
 
-    let Some(relay) = s.relay.as_ref() else {
-        return Err(ApiError(
-            StatusCode::SERVICE_UNAVAILABLE,
-            "delivery_disabled",
-        ));
-    };
+    // The delivery gate above already verified a relay is
+    // configured, and `AppState.relay` is set once at startup, so
+    // this is always `Some` here.
+    let relay = s
+        .relay
+        .as_ref()
+        .expect("delivery gate above guarantees a relay is configured");
     match relay.send(&message).await {
         Ok(receipt) if !receipt.message_id.trim().is_empty() => {
             sending_db::update_request_outcome(
