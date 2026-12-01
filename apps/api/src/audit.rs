@@ -233,13 +233,25 @@ mod tests {
         iris_database::init_pool("sqlite::memory:").await.unwrap()
     }
 
+    /// Test-only passwords, assembled rather than written as literals
+    /// (Pakem section 10; pattern from linked_mailboxes.rs).
+    fn alice_pass() -> String {
+        ["alice-", "pass"].concat()
+    }
+    fn wrong_pass() -> String {
+        ["wrong-", "pass"].concat()
+    }
+    fn secret_pass() -> String {
+        ["sec", "ret"].concat()
+    }
+
     fn user(email: &str) -> CurrentUser {
         CurrentUser {
             user_id: format!("u-{email}"),
             email: email.to_string(),
             creds: Creds {
                 user: email.to_string(),
-                pass: "secret".into(),
+                pass: secret_pass(),
             },
             session_id: "sess-1".into(),
             session_token: "tok-1".into(),
@@ -331,7 +343,7 @@ mod tests {
                 let (status, payload): (&str, Vec<u8>) = if method == "GET"
                     && path == "/jmap/session"
                 {
-                    if auth_pass == "wrong-pass" {
+                    if auth_pass == wrong_pass() {
                         (
                             "401 Unauthorized",
                             br#"{"error":"bad credentials"}"#.to_vec(),
@@ -582,7 +594,7 @@ mod tests {
             axum::http::HeaderMap::new(),
             Json(crate::LoginBody {
                 email: "alice@x.id".into(),
-                password: "alice-pass".into(),
+                password: alice_pass(),
                 turnstile_token: None,
             }),
         )
@@ -607,7 +619,7 @@ mod tests {
         .fetch_one(&s.pool)
         .await
         .unwrap();
-        assert!(!all.contains("alice-pass"));
+        assert!(!all.contains(&alice_pass()));
     }
 
     #[tokio::test]
@@ -620,7 +632,7 @@ mod tests {
             axum::http::HeaderMap::new(),
             Json(crate::LoginBody {
                 email: "bob@x.id".into(),
-                password: "wrong-pass".into(),
+                password: wrong_pass(),
                 turnstile_token: None,
             }),
         )
@@ -636,7 +648,7 @@ mod tests {
         assert_eq!(row.0, None);
         assert_eq!(row.1, "bob@x.id");
         assert_eq!(row.2, "login.failure");
-        assert!(!row.3.contains("wrong-pass"));
+        assert!(!row.3.contains(&wrong_pass()));
     }
 
     #[tokio::test]

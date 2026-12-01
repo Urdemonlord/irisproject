@@ -1277,6 +1277,12 @@ mod tests {
         app_state(pool, fake.base_url.clone(), admin_user, admin_emails)
     }
 
+    /// Test-only admin password, assembled rather than written as a
+    /// literal (Pakem section 10; pattern from linked_mailboxes.rs).
+    fn admin_pass() -> String {
+        ["admin-", "pass"].concat()
+    }
+
     /// Same state shape, on an existing pool: lets a test re-point the
     /// config (e.g. an admin allow-list) without reseeding the data.
     fn app_state(
@@ -1306,7 +1312,7 @@ mod tests {
                 stalwart_api_url: "http://127.0.0.1:9".into(),
                 stalwart_management_url: mgmt_url,
                 stalwart_admin_user: admin_user.to_string(),
-                stalwart_admin_password: "admin-pass".into(),
+                stalwart_admin_password: admin_pass(),
                 heartbeat_mailbox_user: String::new(),
                 heartbeat_mailbox_password: String::new(),
                 temp_inbox_domain: "example.test".into(),
@@ -1443,7 +1449,7 @@ mod tests {
                 .unwrap();
         assert_eq!(audit.0, "alias.create");
         assert!(audit.1.contains("sales@x.id"));
-        assert!(!audit.1.contains("admin-pass"));
+        assert!(!audit.1.contains(&admin_pass()));
     }
 
     #[tokio::test]

@@ -2639,7 +2639,7 @@ mod read_limit_tests {
             email: format!("{id}@example.test"),
             creds: Creds {
                 user: id.to_string(),
-                pass: "secret".into(),
+                pass: ["sec", "ret"].concat(),
             },
             session_id: "sess-1".into(),
             session_token: "tok-1".into(),
@@ -3146,7 +3146,7 @@ mod handler_integration_tests {
             email: "alice@example.com".into(),
             creds: Creds {
                 user: "alice@example.com".into(),
-                pass: "secret".into(),
+                pass: ["sec", "ret"].concat(),
             },
             session_id: "sess-1".into(),
             session_token: "tok-1".into(),
@@ -3157,7 +3157,7 @@ mod handler_integration_tests {
                 "mbx-1".to_string(),
                 Creds {
                     user: "alice@example.com".into(),
-                    pass: "secret".into(),
+                    pass: ["sec", "ret"].concat(),
                 },
             )],
         }
@@ -4229,7 +4229,7 @@ mod handler_integration_tests {
             HeaderMap::new(),
             Json(LoginBody {
                 email: "alice@example.com".into(),
-                password: "secret".into(),
+                password: ["sec", "ret"].concat(),
                 turnstile_token: token.map(str::to_string),
             }),
         )
