@@ -12,10 +12,10 @@ use axum::{
 use iris_auth as auth;
 use iris_config::limits::{
     DEFAULT_LIST_LIMIT, MAIL_WATCH_KEEPALIVE_SECS, MAX_ATTACHMENT_BYTES, MAX_COMPOSE_JSON_BYTES,
-    MAX_FAILED_LOGINS, MAX_FAILED_LOGINS_PER_IP, MAX_HTML_BODY_BYTES, MAX_LIST_LIMIT,
-    MAX_PASSWORD_RESET_BODY_BYTES, MAX_PREVIEW_BYTES, MAX_RAW_BYTES, MAX_READS_PER_WINDOW,
-    MAX_SEARCH_QUERY_CHARS, MAX_TRANSACTIONAL_EMAIL_BODY_BYTES, MAX_TURNSTILE_ATTEMPTS_PER_IP,
-    READ_WINDOW_MINUTES,
+    MAX_FAILED_LOGINS, MAX_FAILED_LOGINS_PER_IP, MAX_FAILED_LOGINS_PER_IP_PER_MINUTE,
+    MAX_HTML_BODY_BYTES, MAX_LIST_LIMIT, MAX_PASSWORD_RESET_BODY_BYTES, MAX_PREVIEW_BYTES,
+    MAX_RAW_BYTES, MAX_READS_PER_WINDOW, MAX_SEARCH_QUERY_CHARS,
+    MAX_TRANSACTIONAL_EMAIL_BODY_BYTES, MAX_TURNSTILE_ATTEMPTS_PER_IP, READ_WINDOW_MINUTES,
 };
 use iris_config::Config;
 use iris_mail::{
@@ -759,6 +759,17 @@ async fn login(
         "SELECT COUNT(*) FROM rate_limit_events WHERE subject_hash=? AND action='login' AND outcome='blocked' AND occurred_at>?",
     ).bind(&ip_subject).bind(&since).fetch_one(&s.pool).await?;
     if ip_failures >= MAX_FAILED_LOGINS_PER_IP {
+        return Err(ApiError(StatusCode::TOO_MANY_REQUESTS, "too_many_attempts"));
+    }
+    // Pakem A8 (finding 014): at most 5 failed logins per minute per IP.
+    // The 15-minute bucket above still bounds sustained abuse, but it
+    // lets 50 passwords through inside a single minute; this 1-minute
+    // bucket bounds the burst. Only failures count, as before.
+    let since_minute = (chrono::Utc::now() - chrono::Duration::minutes(1)).to_rfc3339();
+    let ip_failures_minute: i64 = sqlx::query_scalar(
+        "SELECT COUNT(*) FROM rate_limit_events WHERE subject_hash=? AND action='login' AND outcome='blocked' AND occurred_at>?",
+    ).bind(&ip_subject).bind(&since_minute).fetch_one(&s.pool).await?;
+    if ip_failures_minute >= MAX_FAILED_LOGINS_PER_IP_PER_MINUTE {
         return Err(ApiError(StatusCode::TOO_MANY_REQUESTS, "too_many_attempts"));
     }
 
@@ -4796,5 +4807,53 @@ mod handler_integration_tests {
             MAX_TURNSTILE_ATTEMPTS_PER_IP as usize
         );
         assert_jmap_untouched(&jmap);
+    }
+
+    /// Seed N failed-login events for the login IP bucket, as the
+    /// handler records them on `MailError::Auth` (`main.rs`, `login`).
+    async fn seed_failed_logins_for_ip(s: &Arc<AppState>, n: i64) {
+        let ip_subject = auth::hash_token("login-ip:127.0.0.1");
+        for i in 0..n {
+            sqlx::query(
+                "INSERT INTO rate_limit_events (id,subject_hash,action,occurred_at,outcome) VALUES (?,?,'login',?,'blocked')",
+            )
+            .bind(format!("seed-login-ip-{i}"))
+            .bind(&ip_subject)
+            .bind(auth::now())
+            .execute(&s.pool)
+            .await
+            .unwrap();
+        }
+    }
+
+    /// Finding 014 / Pakem A8: 5 failed logins per minute per IP, not
+    /// 50 per 15 minutes. The 6th attempt in the minute is capped
+    /// before JMAP is reached.
+    #[tokio::test]
+    async fn login_per_ip_minute_limit_returns_429_after_five_failures() {
+        let jmap = fake_jmap(JmapScript::default()).await;
+        let s = test_state(&jmap, None).await;
+        seed_failed_logins_for_ip(&s, MAX_FAILED_LOGINS_PER_IP_PER_MINUTE).await;
+        assert_api_error(
+            login_attempt(&s, None).await,
+            StatusCode::TOO_MANY_REQUESTS,
+            "too_many_attempts",
+        );
+        assert_jmap_untouched(&jmap);
+    }
+
+    /// Boundary: four failures in the minute still reach JMAP (the
+    /// fake 404s /jmap/session, which surfaces as 502).
+    #[tokio::test]
+    async fn login_per_ip_minute_limit_allows_four_failures() {
+        let jmap = fake_jmap(JmapScript::default()).await;
+        let s = test_state(&jmap, None).await;
+        seed_failed_logins_for_ip(&s, MAX_FAILED_LOGINS_PER_IP_PER_MINUTE - 1).await;
+        assert_api_error(
+            login_attempt(&s, None).await,
+            StatusCode::BAD_GATEWAY,
+            "mail_server_unavailable",
+        );
+        assert_eq!(jmap.session_calls.load(Ordering::SeqCst), 1);
     }
 }
