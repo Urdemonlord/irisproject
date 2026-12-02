@@ -63,6 +63,18 @@
 //! still fails it answers 500 and the registry stays stale until
 //! the next successful refresh or restart, because the database
 //! write already committed.
+//!
+//! The Admin, Contacts, and Session orchestrators after them are
+//! the same pure-SQLite shape (slice 7): snapshot, pure decide,
+//! one repository call or transaction, audit last. Admin has no
+//! aggregate struct (each write is one conditional statement,
+//! atomic by itself); contacts is its own small aggregate; the
+//! login transaction (`persist_login`) spans the user, mailbox,
+//! and session rows in one tx, with the disabled check inside it.
+//! The DMARC scan and the retention job have no orchestrator here:
+//! their SQL moved to the repository, but the flows themselves
+//! span JMAP and stay where they are (`dmarc::scan`,
+//! `cleanup::once`).
 
 use crate::{
     audit, mailbox_creds, organize, valid_message_id, ApiError, AppState, Creds, CurrentUser,
@@ -72,13 +84,16 @@ use iris_auth as auth;
 use iris_config::{
     is_admin_email,
     limits::{
-        ACTIVE_PER_CLIENT, IP_CREATES_PER_HOUR, MAX_ALIASES_PER_USER, MAX_FILTERS,
-        MAX_FILTER_VALUE_CHARS, MAX_LABELS, SENDS_PER_HOUR,
+        ACTIVE_PER_CLIENT, IP_CREATES_PER_HOUR, MAX_ALIASES_PER_USER, MAX_CONTACTS_PER_USER,
+        MAX_FILTERS, MAX_FILTER_VALUE_CHARS, MAX_LABELS, SENDS_PER_HOUR,
     },
 };
+use iris_database::admin as admin_db;
+use iris_database::contacts as contacts_db;
 use iris_database::integration as integration_db;
 use iris_database::mailbox::{self, AliasError, CreateLabel, FilterError, LabelError, MailAlias};
 use iris_database::sending as sending_db;
+use iris_database::session as session_db;
 use iris_database::temp as temp_db;
 use iris_mail::{
     admin::{AdminClient, DomainInfo, EmailAlias},
@@ -88,6 +103,7 @@ use serde_json::json;
 use std::collections::HashMap;
 
 use crate::compose::{self, ComposeBody};
+use crate::contacts::Contact;
 use crate::filters::{self, Rule};
 
 pub(crate) fn domain_of(address: &str) -> Option<&str> {
@@ -2537,4 +2553,283 @@ pub(crate) async fn revoke_integration_key(
     )
     .await;
     Ok(app_id)
+}
+
+/// What a successful contact create or update leaves behind, for
+/// the response.
+pub(crate) async fn create_contact(
+    s: &AppState,
+    u: &CurrentUser,
+    name: &str,
+    email: &str,
+) -> Result<Contact, ApiError> {
+    let id = uuid::Uuid::new_v4().to_string();
+    let now = auth::now();
+    let inserted = contacts_db::insert_contact(
+        &s.pool,
+        &contacts_db::NewContact {
+            id: &id,
+            user_id: &u.user_id,
+            name,
+            email,
+            created_at: &now,
+            max_per_user: MAX_CONTACTS_PER_USER,
+        },
+    )
+    .await?;
+    if !inserted {
+        // Distinguish the two reasons the insert did not happen.
+        if contacts_db::contact_email_exists(&s.pool, &u.user_id, email).await? {
+            return Err(ApiError(StatusCode::CONFLICT, "contact_exists"));
+        }
+        return Err(ApiError(StatusCode::CONFLICT, "too_many_contacts"));
+    }
+    Ok(Contact {
+        id,
+        name: name.to_string(),
+        email: email.to_string(),
+    })
+}
+
+/// Update a contact's name and/or email (`None` keeps the current
+/// value). 404 when the id is not this user's contact; 409 when
+/// the new email already belongs to another of their contacts.
+/// The unique-violation map closes the pre-check race: two
+/// concurrent updates to the same email both pass the check, and
+/// the loser's UPDATE hits the UNIQUE backstop instead of
+/// answering 500.
+pub(crate) async fn update_contact(
+    s: &AppState,
+    u: &CurrentUser,
+    id: &str,
+    name: Option<&str>,
+    email: Option<&str>,
+) -> Result<Contact, ApiError> {
+    if contacts_db::load_contact(&s.pool, id, &u.user_id)
+        .await?
+        .is_none()
+    {
+        return Err(ApiError(StatusCode::NOT_FOUND, "not_found"));
+    };
+    if let Some(email) = email {
+        if contacts_db::contact_email_taken_by_other(&s.pool, &u.user_id, email, id).await? {
+            return Err(ApiError(StatusCode::CONFLICT, "contact_exists"));
+        }
+    }
+    let updated =
+        match contacts_db::update_contact(&s.pool, id, &u.user_id, name, email, &auth::now()).await
+        {
+            Ok(updated) => updated,
+            Err(sqlx::Error::Database(ref d)) if d.is_unique_violation() => {
+                return Err(ApiError(StatusCode::CONFLICT, "contact_exists"));
+            }
+            Err(e) => return Err(ApiError::from(e)),
+        };
+    if !updated {
+        return Err(ApiError(StatusCode::NOT_FOUND, "not_found"));
+    }
+    let row = contacts_db::load_contact(&s.pool, id, &u.user_id)
+        .await?
+        .ok_or(ApiError(StatusCode::NOT_FOUND, "not_found"))?;
+    Ok(Contact {
+        id: row.id,
+        name: row.name,
+        email: row.email,
+    })
+}
+
+/// Delete one contact. 404 when the id is unknown or not this
+/// user's.
+pub(crate) async fn delete_contact(
+    s: &AppState,
+    u: &CurrentUser,
+    id: &str,
+) -> Result<(), ApiError> {
+    if !contacts_db::delete_contact(&s.pool, id, &u.user_id).await? {
+        return Err(ApiError(StatusCode::NOT_FOUND, "not_found"));
+    }
+    Ok(())
+}
+
+/// What a successful user disable/enable leaves behind, for the
+/// response.
+pub(crate) struct UpdatedUserStatus {
+    pub id: String,
+    pub email: String,
+    pub status: String,
+}
+
+/// Flip a user's status from `from` to `to`, through the apply
+/// path: unknown id answers 404; a user in any other status
+/// answers 409. The write is conditional on the old status, so a
+/// second click (or a second admin) hears 409 instead of silently
+/// succeeding. Audit last, best-effort, outside any transaction.
+pub(crate) async fn set_user_status(
+    s: &AppState,
+    actor: &CurrentUser,
+    id: &str,
+    from: &str,
+    to: &str,
+) -> Result<UpdatedUserStatus, ApiError> {
+    let code = if to == "disabled" {
+        "user_not_active"
+    } else {
+        "user_not_disabled"
+    };
+    let Some((email, status)) = admin_db::load_user_status(&s.pool, id).await? else {
+        return Err(ApiError(StatusCode::NOT_FOUND, "not_found"));
+    };
+    if status != from {
+        return Err(ApiError(StatusCode::CONFLICT, code));
+    }
+    let now = auth::now();
+    if !admin_db::set_user_status_cond(&s.pool, id, from, to, &now).await? {
+        return Err(ApiError(StatusCode::CONFLICT, code));
+    }
+    audit::record(
+        &s.pool,
+        Some(&actor.user_id),
+        &actor.email,
+        if to == "disabled" {
+            audit::USER_DISABLE
+        } else {
+            audit::USER_ENABLE
+        },
+        Some("user"),
+        Some(id),
+        json!({"email": email}),
+        Some(&actor.ip),
+    )
+    .await;
+    Ok(UpdatedUserStatus {
+        id: id.to_string(),
+        email,
+        status: to.to_string(),
+    })
+}
+
+/// Revoke all of a user's live sessions, signing them out
+/// everywhere, through the apply path. Unknown user answers 404.
+/// Audit last, best-effort, outside any transaction.
+pub(crate) async fn revoke_user_sessions(
+    s: &AppState,
+    actor: &CurrentUser,
+    id: &str,
+) -> Result<u64, ApiError> {
+    if !admin_db::user_exists(&s.pool, id).await? {
+        return Err(ApiError(StatusCode::NOT_FOUND, "not_found"));
+    }
+    let revoked = admin_db::revoke_user_sessions(&s.pool, id, &auth::now()).await?;
+    audit::record(
+        &s.pool,
+        Some(&actor.user_id),
+        &actor.email,
+        audit::SESSIONS_REVOKE,
+        Some("user"),
+        Some(id),
+        json!({"revoked": revoked}),
+        Some(&actor.ip),
+    )
+    .await;
+    Ok(revoked)
+}
+
+/// What an admin temp-inbox delete leaves behind, for the
+/// response.
+pub(crate) struct DeletedTempInboxAsAdmin {
+    pub id: String,
+    pub address: String,
+    pub deleted_at: String,
+}
+
+/// Delete an active temp inbox early, through the apply path.
+/// Same write as the user-facing delete
+/// (`temp::mark_deletion_pending`): the address dies at once and
+/// the retention job purges the mail. No Bearer token is involved:
+/// the admin gate (in the handler) replaces the capability check.
+/// Audit last, best-effort, outside any transaction.
+pub(crate) async fn delete_temp_inbox_as_admin(
+    s: &AppState,
+    actor: &CurrentUser,
+    id: &str,
+) -> Result<DeletedTempInboxAsAdmin, ApiError> {
+    let inbox = temp_db::load_temp_inbox(&s.pool, id)
+        .await?
+        .ok_or(ApiError(StatusCode::NOT_FOUND, "not_found"))?;
+    if inbox.status != "active" {
+        return Err(ApiError(StatusCode::CONFLICT, "temp_inbox_not_active"));
+    }
+    let Some(deleted_at) =
+        temp_db::mark_deletion_pending(&s.pool, id, &crate::temp::ts(chrono::Utc::now())).await?
+    else {
+        return Err(ApiError(StatusCode::CONFLICT, "temp_inbox_not_active"));
+    };
+    audit::record(
+        &s.pool,
+        Some(&actor.user_id),
+        &actor.email,
+        audit::TEMP_DELETE,
+        Some("temp_inbox"),
+        Some(id),
+        json!({"address": inbox.address}),
+        Some(&actor.ip),
+    )
+    .await;
+    Ok(DeletedTempInboxAsAdmin {
+        id: id.to_string(),
+        address: inbox.address,
+        deleted_at,
+    })
+}
+
+/// Persist a successful login: upsert the user row, read their id
+/// and status, upsert their primary mailbox, insert the session,
+/// all in one transaction. A disabled account is a failed login,
+/// not an infra error: the check runs inside the transaction
+/// before the mailbox upsert, and the error returns without a
+/// commit, so the dropped transaction rolls everything back (the
+/// caller then destroys the just-minted app password, since the
+/// session row never landed).
+pub(crate) async fn persist_login(
+    s: &AppState,
+    email: &str,
+    account_id: &str,
+    token: &str,
+    session_expiry: &chrono::DateTime<chrono::Utc>,
+    app_secret: &str,
+    cred_id: &str,
+) -> Result<String, ApiError> {
+    let now = auth::now();
+    let mut tx = s.pool.begin().await?;
+    session_db::upsert_user(&mut tx, &uuid::Uuid::new_v4().to_string(), email, &now).await?;
+    let (user_id, status) = session_db::load_user_id_status(&mut tx, email).await?;
+    if status != "active" {
+        return Err(ApiError(StatusCode::FORBIDDEN, "account_disabled"));
+    }
+    session_db::upsert_mailbox(
+        &mut tx,
+        &uuid::Uuid::new_v4().to_string(),
+        &user_id,
+        email,
+        account_id,
+        &now,
+    )
+    .await?;
+    let session_id = uuid::Uuid::new_v4().to_string();
+    session_db::insert_session(
+        &mut tx,
+        &session_db::NewSession {
+            id: &session_id,
+            user_id: &user_id,
+            token_hash: &auth::hash_token(token),
+            expires_at: &session_expiry.to_rfc3339(),
+            created_at: &now,
+            credential_sealed: &auth::seal(&s.config.session_secret, token, app_secret),
+            credential_id: cred_id,
+        },
+    )
+    .await?;
+    tx.commit().await?;
+
+    Ok(user_id)
 }

@@ -3,9 +3,14 @@ use sqlx::sqlite::{SqliteConnectOptions, SqliteJournalMode, SqlitePool};
 use std::str::FromStr;
 use std::time::Duration;
 
+pub mod admin;
+pub mod cleanup;
+pub mod contacts;
+pub mod dmarc;
 pub mod integration;
 pub mod mailbox;
 pub mod sending;
+pub mod session;
 pub mod temp;
 
 pub async fn init_pool(database_url: &str) -> Result<SqlitePool> {
