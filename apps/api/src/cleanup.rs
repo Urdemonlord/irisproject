@@ -2,7 +2,7 @@
 //! JMAP (never by touching mail-server files), prune old sessions and rate-limit events.
 use crate::AppState;
 use chrono::{Duration, SecondsFormat, Utc};
-use sqlx::SqlitePool;
+use iris_database::cleanup as cleanup_db;
 use std::sync::Arc;
 
 const INTERVAL_SECS: u64 = 60;
@@ -33,55 +33,37 @@ fn ts(t: chrono::DateTime<Utc>) -> String {
     t.to_rfc3339_opts(SecondsFormat::Secs, true)
 }
 
-/// Step 1 (DB only): active/expired inboxes past expiry become `deletion_pending`; prune
-/// expired/revoked sessions after 7 days and rate-limit events after 2 days.
-pub async fn mark(pool: &SqlitePool) -> Result<u64, sqlx::Error> {
-    let now = Utc::now();
-    let n = sqlx::query("UPDATE temporary_inboxes SET status='deletion_pending' WHERE status IN ('active','expired') AND expires_at<=?")
-        .bind(ts(now)).execute(pool).await?.rows_affected();
-    // auth_sessions timestamps are chrono to_rfc3339 (+00:00); compare in the same format.
-    let week = (now - Duration::days(7)).to_rfc3339();
-    sqlx::query("DELETE FROM auth_sessions WHERE expires_at<? OR revoked_at<?")
-        .bind(&week)
-        .bind(&week)
-        .execute(pool)
-        .await?;
-    sqlx::query("DELETE FROM rate_limit_events WHERE occurred_at<?")
-        .bind(ts(now - Duration::days(2)))
-        .execute(pool)
-        .await?;
-    // Failed undo-send rows (permanent refusal, retry deadline) are kept
-    // a day for forensics, then pruned; sent rows are deleted on dispatch
-    // and undone rows on undo, so this is the only pending-sends growth.
-    sqlx::query("DELETE FROM pending_sends WHERE status='failed' AND created_at<?")
-        .bind(ts(now - Duration::days(1)))
-        .execute(pool)
-        .await?;
-    Ok(n)
-}
-
 async fn once(s: &AppState) -> anyhow::Result<()> {
-    let marked = mark(&s.pool).await?;
+    // Step 1 (DB only) lives in the repository now
+    // (`iris_database::cleanup::mark`); the cutoffs are formatted
+    // here, exactly as before.
+    let now = Utc::now();
+    let now_str = ts(now);
+    let week_ago = (now - Duration::days(7)).to_rfc3339();
+    let two_days_ago = ts(now - Duration::days(2));
+    let one_day_ago = ts(now - Duration::days(1));
+    let marked = cleanup_db::mark(
+        &s.pool,
+        &cleanup_db::RetentionCutoffs {
+            now: &now_str,
+            week_ago: &week_ago,
+            two_days_ago: &two_days_ago,
+            one_day_ago: &one_day_ago,
+        },
+    )
+    .await?;
     let c = &s.config;
     if c.temp_inbox_mail_user.is_empty() {
         return Ok(());
     }
-    let pending: Vec<(String, String)> = sqlx::query_as(
-        "SELECT id,address FROM temporary_inboxes WHERE status='deletion_pending' LIMIT 100",
-    )
-    .fetch_all(&s.pool)
-    .await?;
+    let pending = cleanup_db::load_deletion_pending(&s.pool).await?;
     let (user, pass) = (&c.temp_inbox_mail_user, &c.temp_inbox_mail_password);
     let account = s.jmap.login(user, pass).await?;
     let mut purged = 0;
     for (id, address) in &pending {
         // Row only flips to `deleted` after the mail server confirmed; failures retry next tick.
         purged += s.jmap.destroy_to(user, pass, &account, address).await?;
-        sqlx::query("UPDATE temporary_inboxes SET status='deleted', deleted_at=? WHERE id=?")
-            .bind(ts(Utc::now()))
-            .bind(id)
-            .execute(&s.pool)
-            .await?;
+        cleanup_db::mark_inbox_deleted(&s.pool, id, &ts(Utc::now())).await?;
     }
     let cutoff = Utc::now()
         - Duration::hours(c.temp_inbox_default_expiry_hours.max(1) as i64 + SWEEP_GRACE_HOURS);
@@ -99,37 +81,9 @@ async fn once(s: &AppState) -> anyhow::Result<()> {
 mod tests {
     use super::*;
 
-    #[tokio::test]
-    async fn mark_expires_only_past_inboxes() {
-        let pool = iris_database::init_pool("sqlite::memory:").await.unwrap();
-        let now = Utc::now();
-        for (id, exp, status) in [
-            ("past", now - Duration::minutes(1), "active"),
-            ("flipped", now - Duration::hours(2), "expired"),
-            ("future", now + Duration::minutes(30), "active"),
-            ("gone", now - Duration::hours(3), "deleted"),
-        ] {
-            sqlx::query("INSERT INTO temporary_inboxes (id,address,access_token_hash,status,created_at,expires_at) VALUES (?,?,?,?,?,?)")
-                .bind(id).bind(format!("{id}@x")).bind("h").bind(status).bind(ts(now)).bind(ts(exp)).execute(&pool).await.unwrap();
-        }
-        assert_eq!(super::mark(&pool).await.unwrap(), 2);
-        let rows: Vec<(String, String)> =
-            sqlx::query_as("SELECT id,status FROM temporary_inboxes ORDER BY id")
-                .fetch_all(&pool)
-                .await
-                .unwrap();
-        assert_eq!(
-            rows,
-            [
-                ("flipped", "deletion_pending"),
-                ("future", "active"),
-                ("gone", "deleted"),
-                ("past", "deletion_pending")
-            ]
-            .map(|(a, b)| (a.to_string(), b.to_string()))
-        );
-    }
-
+    // The `mark` test moved with the SQL to
+    // `crates/database/src/cleanup.rs`; only the `run_once` flow
+    // test stays here.
     #[tokio::test]
     async fn run_once_marks_expired_inboxes_without_jmap() {
         // Empty temp_inbox_mail_user: run_once stops after mark(), no JMAP call.

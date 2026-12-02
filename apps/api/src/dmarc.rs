@@ -25,13 +25,13 @@ use iris_config::limits::{
     MAX_DMARC_RECORDS_PER_REPORT, MAX_DMARC_REPORTS_PER_USER, MAX_DMARC_SCAN_ATTACHMENT_BYTES,
     MAX_DMARC_SCAN_MESSAGES,
 };
+use iris_database::dmarc as dmarc_db;
 use iris_mail::{
     dmarc::{dmarc_passed, parse_aggregate_report, DmarcReport},
     extract_text_attachment, MessageSummary,
 };
 use serde::Serialize;
 use serde_json::json;
-use sqlx::{FromRow, SqlitePool};
 use std::collections::HashSet;
 
 /// A report-shaped attachment: the same name / type test the preview
@@ -55,19 +55,12 @@ fn looks_like_report(name: &str, content_type: &str) -> bool {
 /// Totals count every record in the report; only the stored rows are
 /// capped, so the totals stay right while the drill-down stays bounded.
 async fn store_report(
-    pool: &SqlitePool,
+    pool: &sqlx::SqlitePool,
     user_id: &str,
     mailbox_id: &str,
     message_id: &str,
     report: &DmarcReport,
 ) -> Result<bool, sqlx::Error> {
-    let count: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM dmarc_reports WHERE user_id = ?")
-        .bind(user_id)
-        .fetch_one(pool)
-        .await?;
-    if count >= MAX_DMARC_REPORTS_PER_USER {
-        return Ok(false);
-    }
     let total: i64 = report.records.iter().map(|r| r.count as i64).sum();
     let passed: i64 = report
         .records
@@ -75,52 +68,52 @@ async fn store_report(
         .filter(|r| dmarc_passed(r))
         .map(|r| r.count as i64)
         .sum();
-    let id = uuid::Uuid::new_v4().to_string();
-    let inserted = sqlx::query(
-        "INSERT OR IGNORE INTO dmarc_reports
-            (id, user_id, mailbox_id, message_id, report_id, org_name, domain,
-             date_begin, date_end, total_messages, passed_messages, failed_messages,
-             records_stored, created_at)
-         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+    let capped = report.records.len().min(MAX_DMARC_RECORDS_PER_REPORT);
+    let report_id = uuid::Uuid::new_v4().to_string();
+    let created_at = iris_auth::now();
+    // Record ids are minted up front: the repository takes borrowed
+    // ids, and a uuid minted inside the iterator would not live
+    // long enough.
+    let record_ids: Vec<String> = (0..capped)
+        .map(|_| uuid::Uuid::new_v4().to_string())
+        .collect();
+    let records: Vec<dmarc_db::NewDmarcRecord<'_>> = report
+        .records
+        .iter()
+        .take(capped)
+        .zip(record_ids.iter())
+        .map(|(r, id)| dmarc_db::NewDmarcRecord {
+            id,
+            source_ip: &r.source_ip,
+            count: r.count as i64,
+            disposition: &r.disposition,
+            dkim_result: &r.dkim_result,
+            spf_result: &r.spf_result,
+            passed: dmarc_passed(r),
+        })
+        .collect();
+    dmarc_db::store_report(
+        pool,
+        &dmarc_db::NewDmarcReport {
+            id: &report_id,
+            user_id,
+            mailbox_id,
+            message_id,
+            report_id: &report.report_id,
+            org_name: &report.org_name,
+            domain: &report.domain,
+            date_begin: report.date_begin,
+            date_end: report.date_end,
+            total_messages: total,
+            passed_messages: passed,
+            failed_messages: total - passed,
+            records_stored: capped as i64,
+            created_at: &created_at,
+            records: &records,
+        },
+        MAX_DMARC_REPORTS_PER_USER,
     )
-    .bind(&id)
-    .bind(user_id)
-    .bind(mailbox_id)
-    .bind(message_id)
-    .bind(&report.report_id)
-    .bind(&report.org_name)
-    .bind(&report.domain)
-    .bind(report.date_begin)
-    .bind(report.date_end)
-    .bind(total)
-    .bind(passed)
-    .bind(total - passed)
-    .bind(report.records.len().min(MAX_DMARC_RECORDS_PER_REPORT) as i64)
-    .bind(iris_auth::now())
-    .execute(pool)
-    .await?
-    .rows_affected();
-    if inserted == 0 {
-        return Ok(false);
-    }
-    for r in report.records.iter().take(MAX_DMARC_RECORDS_PER_REPORT) {
-        sqlx::query(
-            "INSERT INTO dmarc_records
-                (id, report_id, source_ip, count, disposition, dkim_result, spf_result, passed)
-             VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
-        )
-        .bind(uuid::Uuid::new_v4().to_string())
-        .bind(&id)
-        .bind(&r.source_ip)
-        .bind(r.count as i64)
-        .bind(&r.disposition)
-        .bind(&r.dkim_result)
-        .bind(&r.spf_result)
-        .bind(dmarc_passed(r) as i64)
-        .execute(pool)
-        .await?;
-    }
-    Ok(true)
+    .await
 }
 
 /// Tries one inbox message as a DMARC report: the first attachment that
@@ -181,15 +174,8 @@ pub(crate) async fn scan(
     let account = owned_account(&s, &u, &mailbox_id).await?;
     let creds = mailbox_creds(&u, &mailbox_id)?;
     check_read_limit(&s, &u).await?;
-    let known: HashSet<String> = sqlx::query_scalar(
-        "SELECT message_id FROM dmarc_reports WHERE user_id = ? AND mailbox_id = ?",
-    )
-    .bind(&u.user_id)
-    .bind(&mailbox_id)
-    .fetch_all(&s.pool)
-    .await?
-    .into_iter()
-    .collect();
+    let known: HashSet<String> =
+        dmarc_db::load_known_message_ids(&s.pool, &u.user_id, &mailbox_id).await?;
     let candidates = s
         .jmap
         .list_attachment_messages(&creds.user, &creds.pass, &account, MAX_DMARC_SCAN_MESSAGES)
@@ -218,7 +204,7 @@ pub(crate) async fn scan(
     )
 }
 
-#[derive(Debug, Serialize, FromRow)]
+#[derive(Debug, Serialize)]
 pub(crate) struct DomainRow {
     pub(crate) domain: String,
     pub(crate) reports: i64,
@@ -228,12 +214,36 @@ pub(crate) struct DomainRow {
     pub(crate) last_end: i64,
 }
 
-#[derive(Debug, Serialize, FromRow)]
+impl From<dmarc_db::DomainRow> for DomainRow {
+    fn from(row: dmarc_db::DomainRow) -> Self {
+        DomainRow {
+            domain: row.domain,
+            reports: row.reports,
+            messages: row.messages,
+            passed: row.passed,
+            failed: row.failed,
+            last_end: row.last_end,
+        }
+    }
+}
+
+#[derive(Debug, Serialize)]
 pub(crate) struct OffenderRow {
     pub(crate) source_ip: String,
     pub(crate) messages: i64,
     pub(crate) passed: i64,
     pub(crate) failed: i64,
+}
+
+impl From<dmarc_db::OffenderRow> for OffenderRow {
+    fn from(row: dmarc_db::OffenderRow) -> Self {
+        OffenderRow {
+            source_ip: row.source_ip,
+            messages: row.messages,
+            passed: row.passed,
+            failed: row.failed,
+        }
+    }
 }
 
 #[derive(Debug, Serialize)]
@@ -249,68 +259,20 @@ pub(crate) struct Summary {
     pub(crate) offenders: Vec<OffenderRow>,
 }
 
-async fn summary_for(
-    pool: &SqlitePool,
-    user_id: &str,
-    mailbox_id: &str,
-) -> Result<Summary, sqlx::Error> {
-    let (reports, domains, messages, passed, failed, first_begin, last_end): (
-        i64,
-        i64,
-        i64,
-        i64,
-        i64,
-        Option<i64>,
-        Option<i64>,
-    ) = sqlx::query_as(
-        "SELECT COUNT(*), COUNT(DISTINCT domain),
-                COALESCE(SUM(total_messages), 0), COALESCE(SUM(passed_messages), 0),
-                COALESCE(SUM(failed_messages), 0), MIN(date_begin), MAX(date_end)
-         FROM dmarc_reports WHERE user_id = ? AND mailbox_id = ?",
-    )
-    .bind(user_id)
-    .bind(mailbox_id)
-    .fetch_one(pool)
-    .await?;
-    let per_domain: Vec<DomainRow> = sqlx::query_as(
-        "SELECT domain, COUNT(*) AS reports,
-                COALESCE(SUM(total_messages), 0) AS messages,
-                COALESCE(SUM(passed_messages), 0) AS passed,
-                COALESCE(SUM(failed_messages), 0) AS failed,
-                MAX(date_end) AS last_end
-         FROM dmarc_reports WHERE user_id = ? AND mailbox_id = ?
-         GROUP BY domain ORDER BY messages DESC",
-    )
-    .bind(user_id)
-    .bind(mailbox_id)
-    .fetch_all(pool)
-    .await?;
-    let offenders: Vec<OffenderRow> = sqlx::query_as(
-        "SELECT r.source_ip,
-                COALESCE(SUM(r.count), 0) AS messages,
-                COALESCE(SUM(CASE WHEN r.passed = 1 THEN r.count ELSE 0 END), 0) AS passed,
-                COALESCE(SUM(CASE WHEN r.passed = 0 THEN r.count ELSE 0 END), 0) AS failed
-         FROM dmarc_records r
-         JOIN dmarc_reports p ON p.id = r.report_id
-         WHERE p.user_id = ? AND p.mailbox_id = ?
-         GROUP BY r.source_ip
-         ORDER BY failed DESC, messages DESC LIMIT 10",
-    )
-    .bind(user_id)
-    .bind(mailbox_id)
-    .fetch_all(pool)
-    .await?;
-    Ok(Summary {
-        reports,
-        domains,
-        messages,
-        passed,
-        failed,
-        first_begin,
-        last_end,
-        per_domain,
-        offenders,
-    })
+impl From<dmarc_db::DmarcSummary> for Summary {
+    fn from(s: dmarc_db::DmarcSummary) -> Self {
+        Summary {
+            reports: s.reports,
+            domains: s.domains,
+            messages: s.messages,
+            passed: s.passed,
+            failed: s.failed,
+            first_begin: s.first_begin,
+            last_end: s.last_end,
+            per_domain: s.per_domain.into_iter().map(DomainRow::from).collect(),
+            offenders: s.offenders.into_iter().map(OffenderRow::from).collect(),
+        }
+    }
 }
 
 pub(crate) async fn summary(
@@ -320,11 +282,11 @@ pub(crate) async fn summary(
 ) -> ApiResult {
     let _account = owned_account(&s, &u, &mailbox_id).await?;
     check_read_limit(&s, &u).await?;
-    let summary = summary_for(&s.pool, &u.user_id, &mailbox_id).await?;
+    let summary = Summary::from(dmarc_db::load_summary(&s.pool, &u.user_id, &mailbox_id).await?);
     Ok(Json(json!({ "summary": summary })).into_response())
 }
 
-#[derive(Debug, Serialize, FromRow)]
+#[derive(Debug, Serialize)]
 pub(crate) struct ReportRow {
     pub(crate) id: String,
     pub(crate) org_name: String,
@@ -336,12 +298,38 @@ pub(crate) struct ReportRow {
     pub(crate) failed_messages: i64,
 }
 
-#[derive(Debug, Serialize, FromRow)]
+impl From<dmarc_db::ReportRow> for ReportRow {
+    fn from(row: dmarc_db::ReportRow) -> Self {
+        ReportRow {
+            id: row.id,
+            org_name: row.org_name,
+            report_id: row.report_id,
+            date_begin: row.date_begin,
+            date_end: row.date_end,
+            total_messages: row.total_messages,
+            passed_messages: row.passed_messages,
+            failed_messages: row.failed_messages,
+        }
+    }
+}
+
+#[derive(Debug, Serialize)]
 pub(crate) struct SourceRow {
     pub(crate) source_ip: String,
     pub(crate) messages: i64,
     pub(crate) passed: i64,
     pub(crate) failed: i64,
+}
+
+impl From<dmarc_db::SourceRow> for SourceRow {
+    fn from(row: dmarc_db::SourceRow) -> Self {
+        SourceRow {
+            source_ip: row.source_ip,
+            messages: row.messages,
+            passed: row.passed,
+            failed: row.failed,
+        }
+    }
 }
 
 #[derive(Debug, Serialize)]
@@ -373,61 +361,18 @@ pub(crate) fn valid_domain(domain: &str) -> bool {
         })
 }
 
-async fn domain_for(
-    pool: &SqlitePool,
-    user_id: &str,
-    mailbox_id: &str,
-    domain: &str,
-) -> Result<Option<DomainDetail>, sqlx::Error> {
-    let totals: Option<(i64, i64, i64, i64)> = sqlx::query_as(
-        "SELECT COUNT(*), COALESCE(SUM(total_messages), 0),
-                COALESCE(SUM(passed_messages), 0), COALESCE(SUM(failed_messages), 0)
-         FROM dmarc_reports WHERE user_id = ? AND mailbox_id = ? AND domain = ?",
-    )
-    .bind(user_id)
-    .bind(mailbox_id)
-    .bind(domain)
-    .fetch_optional(pool)
-    .await?;
-    let (reports, messages, passed, failed) = match totals {
-        Some((0, _, _, _)) | None => return Ok(None),
-        Some(t) => t,
-    };
-    let report_list: Vec<ReportRow> = sqlx::query_as(
-        "SELECT id, org_name, report_id, date_begin, date_end,
-                total_messages, passed_messages, failed_messages
-         FROM dmarc_reports WHERE user_id = ? AND mailbox_id = ? AND domain = ?
-         ORDER BY date_end DESC",
-    )
-    .bind(user_id)
-    .bind(mailbox_id)
-    .bind(domain)
-    .fetch_all(pool)
-    .await?;
-    let sources: Vec<SourceRow> = sqlx::query_as(
-        "SELECT r.source_ip,
-                COALESCE(SUM(r.count), 0) AS messages,
-                COALESCE(SUM(CASE WHEN r.passed = 1 THEN r.count ELSE 0 END), 0) AS passed,
-                COALESCE(SUM(CASE WHEN r.passed = 0 THEN r.count ELSE 0 END), 0) AS failed
-         FROM dmarc_records r
-         JOIN dmarc_reports p ON p.id = r.report_id
-         WHERE p.user_id = ? AND p.mailbox_id = ? AND p.domain = ?
-         GROUP BY r.source_ip ORDER BY messages DESC",
-    )
-    .bind(user_id)
-    .bind(mailbox_id)
-    .bind(domain)
-    .fetch_all(pool)
-    .await?;
-    Ok(Some(DomainDetail {
-        domain: domain.to_string(),
-        reports,
-        messages,
-        passed,
-        failed,
-        report_list,
-        sources,
-    }))
+impl From<dmarc_db::DmarcDomainDetail> for DomainDetail {
+    fn from(d: dmarc_db::DmarcDomainDetail) -> Self {
+        DomainDetail {
+            domain: d.domain,
+            reports: d.reports,
+            messages: d.messages,
+            passed: d.passed,
+            failed: d.failed,
+            report_list: d.report_list.into_iter().map(ReportRow::from).collect(),
+            sources: d.sources.into_iter().map(SourceRow::from).collect(),
+        }
+    }
 }
 
 pub(crate) async fn domain_detail(
@@ -440,7 +385,9 @@ pub(crate) async fn domain_detail(
         return Err(ApiError(StatusCode::BAD_REQUEST, "invalid_domain"));
     }
     check_read_limit(&s, &u).await?;
-    let detail = domain_for(&s.pool, &u.user_id, &mailbox_id, &domain.to_lowercase()).await?;
+    let detail = dmarc_db::load_domain(&s.pool, &u.user_id, &mailbox_id, &domain.to_lowercase())
+        .await?
+        .map(DomainDetail::from);
     match detail {
         Some(d) => Ok(Json(json!({ "domain": d })).into_response()),
         None => Err(ApiError(StatusCode::NOT_FOUND, "not_found")),
@@ -450,134 +397,10 @@ pub(crate) async fn domain_detail(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use iris_mail::dmarc::DmarcRecord;
 
-    fn fixture_report() -> DmarcReport {
-        DmarcReport {
-            org_name: "google.com".to_string(),
-            report_id: "123456789".to_string(),
-            domain: "example.com".to_string(),
-            date_begin: 1761705600,
-            date_end: 1761792000,
-            records: vec![
-                DmarcRecord {
-                    source_ip: "192.0.2.10".to_string(),
-                    count: 42,
-                    disposition: "none".to_string(),
-                    dkim_result: "pass".to_string(),
-                    spf_result: "pass".to_string(),
-                },
-                DmarcRecord {
-                    source_ip: "203.0.113.7".to_string(),
-                    count: 3,
-                    disposition: "quarantine".to_string(),
-                    dkim_result: "fail".to_string(),
-                    spf_result: "fail".to_string(),
-                },
-            ],
-        }
-    }
-
-    async fn test_pool() -> SqlitePool {
-        let nanos = std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .unwrap()
-            .as_nanos();
-        let path = std::env::temp_dir().join(format!("iris-dmarc-test-{nanos}.db"));
-        let url = format!("sqlite://{}?mode=rwc", path.display());
-        iris_database::init_pool(&url).await.unwrap()
-    }
-
-    /// Reports reference their owner, so the test user must exist first.
-    async fn seed_user(pool: &SqlitePool, user_id: &str) {
-        sqlx::query(
-            "INSERT INTO app_users (id, email, display_name, role, status, created_at, updated_at)
-             VALUES (?, ?, ?, 'user', 'active', ?, ?)",
-        )
-        .bind(user_id)
-        .bind(format!("{user_id}@example.com"))
-        .bind(user_id)
-        .bind(iris_auth::now())
-        .bind(iris_auth::now())
-        .execute(pool)
-        .await
-        .unwrap();
-    }
-
-    #[tokio::test]
-    async fn store_is_idempotent_and_summary_aggregates() {
-        let pool = test_pool().await;
-        seed_user(&pool, "u1").await;
-        let report = fixture_report();
-        assert!(store_report(&pool, "u1", "mb1", "msg1", &report)
-            .await
-            .unwrap());
-        // Same message again: already imported.
-        assert!(!store_report(&pool, "u1", "mb1", "msg1", &report)
-            .await
-            .unwrap());
-        // Same report id / domain / window via another message: also one row.
-        assert!(!store_report(&pool, "u1", "mb1", "msg2", &report)
-            .await
-            .unwrap());
-        let s = summary_for(&pool, "u1", "mb1").await.unwrap();
-        assert_eq!(s.reports, 1);
-        assert_eq!(s.domains, 1);
-        assert_eq!(s.messages, 45);
-        assert_eq!(s.passed, 42);
-        assert_eq!(s.failed, 3);
-        assert_eq!(s.per_domain.len(), 1);
-        assert_eq!(s.per_domain[0].domain, "example.com");
-        // Worst offender first: the failing source, 3 failed of 3.
-        assert_eq!(s.offenders.len(), 2);
-        assert_eq!(s.offenders[0].source_ip, "203.0.113.7");
-        assert_eq!(s.offenders[0].failed, 3);
-        assert_eq!(s.offenders[1].source_ip, "192.0.2.10");
-        assert_eq!(s.offenders[1].failed, 0);
-    }
-
-    #[tokio::test]
-    async fn summary_and_detail_are_isolated_per_user_and_mailbox() {
-        let pool = test_pool().await;
-        seed_user(&pool, "u1").await;
-        seed_user(&pool, "u2").await;
-        let report = fixture_report();
-        assert!(store_report(&pool, "u1", "mb1", "msg1", &report)
-            .await
-            .unwrap());
-        // Same report content for another user and another mailbox: separate rows.
-        assert!(store_report(&pool, "u2", "mb1", "msg1", &report)
-            .await
-            .unwrap());
-        assert!(store_report(&pool, "u1", "mb2", "msg1", &report)
-            .await
-            .unwrap());
-        assert_eq!(summary_for(&pool, "u1", "mb1").await.unwrap().reports, 1);
-        assert_eq!(summary_for(&pool, "u2", "mb1").await.unwrap().reports, 1);
-        assert_eq!(summary_for(&pool, "u1", "mb2").await.unwrap().reports, 1);
-        assert_eq!(summary_for(&pool, "u1", "mb9").await.unwrap().reports, 0);
-        let d = domain_for(&pool, "u1", "mb1", "example.com")
-            .await
-            .unwrap()
-            .unwrap();
-        assert_eq!(d.reports, 1);
-        assert_eq!(d.messages, 45);
-        assert_eq!(d.sources.len(), 2);
-        assert_eq!(d.sources[0].source_ip, "192.0.2.10");
-        assert_eq!(d.sources[0].messages, 42);
-        assert_eq!(d.report_list.len(), 1);
-        assert_eq!(d.report_list[0].report_id, "123456789");
-        // No such domain for this user: not found, not an empty page.
-        assert!(domain_for(&pool, "u1", "mb1", "other.com")
-            .await
-            .unwrap()
-            .is_none());
-        assert!(domain_for(&pool, "u2", "mb1", "other.com")
-            .await
-            .unwrap()
-            .is_none());
-    }
-
+    // The store/summary/detail tests moved with the SQL to
+    // `crates/database/src/dmarc.rs`; only the pure validation
+    // stays here.
     #[test]
     fn domain_validation_rejects_garbage() {
         assert!(valid_domain("example.com"));

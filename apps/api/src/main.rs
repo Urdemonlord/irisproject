@@ -851,7 +851,7 @@ async fn login(
         .await?;
 
     let token = auth::new_token();
-    let user_id = match persist_login(
+    let user_id = match crate::apply::persist_login(
         &s,
         &email,
         &account_id,
@@ -927,41 +927,6 @@ async fn login(
             .map_err(|_| ApiError(StatusCode::INTERNAL_SERVER_ERROR, "internal_error"))?,
     );
     Ok(resp)
-}
-
-async fn persist_login(
-    s: &AppState,
-    email: &str,
-    account_id: &str,
-    token: &str,
-    session_expiry: &chrono::DateTime<chrono::Utc>,
-    app_secret: &str,
-    cred_id: &str,
-) -> Result<String, ApiError> {
-    let now = auth::now();
-    let mut tx = s.pool.begin().await?;
-    sqlx::query("INSERT INTO app_users (id,email,display_name,created_at,updated_at) VALUES (?,?,?,?,?) ON CONFLICT(email) DO UPDATE SET updated_at=excluded.updated_at")
-        .bind(uuid::Uuid::new_v4().to_string()).bind(email).bind(email).bind(&now).bind(&now)
-        .execute(&mut *tx).await?;
-    let (user_id, status): (String, String) =
-        sqlx::query_as("SELECT id,status FROM app_users WHERE email=?")
-            .bind(email)
-            .fetch_one(&mut *tx)
-            .await?;
-    if status != "active" {
-        return Err(ApiError(StatusCode::FORBIDDEN, "account_disabled"));
-    }
-    sqlx::query("INSERT INTO permanent_mailboxes (id,user_id,email_address,mail_server_account_id,created_at,updated_at) VALUES (?,?,?,?,?,?) ON CONFLICT(email_address) DO UPDATE SET mail_server_account_id=excluded.mail_server_account_id, updated_at=excluded.updated_at WHERE user_id=excluded.user_id")
-        .bind(uuid::Uuid::new_v4().to_string()).bind(&user_id).bind(email).bind(account_id).bind(&now).bind(&now)
-        .execute(&mut *tx).await?;
-    let session_id = uuid::Uuid::new_v4().to_string();
-    sqlx::query("INSERT INTO auth_sessions (id,user_id,token_hash,expires_at,created_at,mail_credential_sealed,mail_credential_id) VALUES (?,?,?,?,?,?,?)")
-        .bind(&session_id).bind(&user_id).bind(auth::hash_token(token)).bind(session_expiry.to_rfc3339()).bind(&now)
-        .bind(auth::seal(&s.config.session_secret, token, app_secret)).bind(cred_id)
-        .execute(&mut *tx).await?;
-    tx.commit().await?;
-
-    Ok(user_id)
 }
 
 /// Revokes the session behind `token` and its mail app password (best effort).

@@ -13,11 +13,10 @@ use axum::{
     response::IntoResponse,
     Extension, Json,
 };
-use iris_auth as auth;
 use iris_config::limits::{
-    DEFAULT_CONTACTS_LIMIT, MAX_CONTACTS_LIMIT, MAX_CONTACTS_PER_USER, MAX_CONTACT_NAME_CHARS,
-    MAX_CONTACT_SEARCH_CHARS,
+    DEFAULT_CONTACTS_LIMIT, MAX_CONTACTS_LIMIT, MAX_CONTACT_NAME_CHARS, MAX_CONTACT_SEARCH_CHARS,
 };
+use iris_database::contacts as contacts_db;
 use serde::{Deserialize, Serialize};
 use serde_json::json;
 
@@ -25,11 +24,21 @@ fn bad(code: &'static str) -> ApiError {
     ApiError(StatusCode::BAD_REQUEST, code)
 }
 
-#[derive(Debug, Clone, Serialize, sqlx::FromRow)]
+#[derive(Debug, Clone, Serialize)]
 pub(crate) struct Contact {
     pub(crate) id: String,
     pub(crate) name: String,
     pub(crate) email: String,
+}
+
+impl From<contacts_db::ContactRow> for Contact {
+    fn from(row: contacts_db::ContactRow) -> Self {
+        Contact {
+            id: row.id,
+            name: row.name,
+            email: row.email,
+        }
+    }
 }
 
 /// Trims and checks a contact name: 1-100 characters, no control
@@ -92,32 +101,16 @@ pub(crate) async fn list(
             .map(str::trim)
             .filter(|q| !q.is_empty())
             .map(|q| q.chars().take(MAX_CONTACT_SEARCH_CHARS).collect::<String>());
-    let contacts: Vec<Contact> = match q {
-        Some(q) => {
-            let pat = like_pattern(&q);
-            sqlx::query_as::<_, Contact>(
-                "SELECT id, name, email FROM contacts WHERE user_id=? \
-                 AND (name LIKE ? ESCAPE '\\' OR email LIKE ? ESCAPE '\\') \
-                 ORDER BY name COLLATE NOCASE, email LIMIT ?",
-            )
-            .bind(&u.user_id)
-            .bind(&pat)
-            .bind(&pat)
-            .bind(limit)
-            .fetch_all(&s.pool)
-            .await?
-        }
-        None => {
-            sqlx::query_as::<_, Contact>(
-                "SELECT id, name, email FROM contacts WHERE user_id=? \
-                 ORDER BY name COLLATE NOCASE, email LIMIT ?",
-            )
-            .bind(&u.user_id)
-            .bind(limit)
-            .fetch_all(&s.pool)
-            .await?
-        }
-    };
+    let contacts: Vec<Contact> = contacts_db::list_contacts(
+        &s.pool,
+        &u.user_id,
+        q.as_ref().map(|q| like_pattern(q)).as_deref(),
+        i64::from(limit),
+    )
+    .await?
+    .into_iter()
+    .map(Contact::from)
+    .collect();
     Ok(Json(json!({ "contacts": contacts })).into_response())
 }
 
@@ -134,47 +127,8 @@ pub(crate) async fn create(
 ) -> ApiResult {
     let name = clean_name(&b.name)?;
     let email = clean_email(&b.email)?;
-    let id = uuid::Uuid::new_v4().to_string();
-    let now = auth::now();
-    // One statement, so the cap holds under concurrent creates. An
-    // existing email is a 409, not a silent no-op: re-adding a contact
-    // with a different name would otherwise look like it worked while
-    // keeping the old name.
-    let r = sqlx::query(
-        "INSERT INTO contacts (id, user_id, name, email, created_at, updated_at) \
-         SELECT ?, ?, ?, ?, ?, ? WHERE (SELECT COUNT(*) FROM contacts WHERE user_id = ?) < ? \
-         AND NOT EXISTS (SELECT 1 FROM contacts WHERE user_id = ? AND email = ?)",
-    )
-    .bind(&id)
-    .bind(&u.user_id)
-    .bind(&name)
-    .bind(&email)
-    .bind(&now)
-    .bind(&now)
-    .bind(&u.user_id)
-    .bind(MAX_CONTACTS_PER_USER)
-    .bind(&u.user_id)
-    .bind(&email)
-    .execute(&s.pool)
-    .await?;
-    if r.rows_affected() == 0 {
-        // Distinguish the two reasons the insert did not happen.
-        let dup: i64 =
-            sqlx::query_scalar("SELECT COUNT(*) FROM contacts WHERE user_id=? AND email=?")
-                .bind(&u.user_id)
-                .bind(&email)
-                .fetch_one(&s.pool)
-                .await?;
-        if dup > 0 {
-            return Err(ApiError(StatusCode::CONFLICT, "contact_exists"));
-        }
-        return Err(ApiError(StatusCode::CONFLICT, "too_many_contacts"));
-    }
-    Ok((
-        StatusCode::CREATED,
-        Json(json!({ "contact": Contact { id, name, email } })),
-    )
-        .into_response())
+    let contact = crate::apply::create_contact(&s, &u, &name, &email).await?;
+    Ok((StatusCode::CREATED, Json(json!({ "contact": contact }))).into_response())
 }
 
 #[derive(Deserialize)]
@@ -194,47 +148,8 @@ pub(crate) async fn update(
     if name.is_none() && email.is_none() {
         return Err(bad("invalid_request"));
     }
-    // 404 when the id is not this user's contact; 409 when the new email
-    // already belongs to another of their contacts.
-    let exists: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM contacts WHERE id=? AND user_id=?")
-        .bind(&id)
-        .bind(&u.user_id)
-        .fetch_one(&s.pool)
-        .await?;
-    if exists == 0 {
-        return Err(ApiError(StatusCode::NOT_FOUND, "not_found"));
-    }
-    if let Some(email) = &email {
-        let dup: i64 = sqlx::query_scalar(
-            "SELECT COUNT(*) FROM contacts WHERE user_id=? AND email=? AND id<>?",
-        )
-        .bind(&u.user_id)
-        .bind(email)
-        .bind(&id)
-        .fetch_one(&s.pool)
-        .await?;
-        if dup > 0 {
-            return Err(ApiError(StatusCode::CONFLICT, "contact_exists"));
-        }
-    }
-    sqlx::query(
-        "UPDATE contacts SET name=COALESCE(?, name), email=COALESCE(?, email), updated_at=? \
-         WHERE id=? AND user_id=?",
-    )
-    .bind(name)
-    .bind(email)
-    .bind(auth::now())
-    .bind(&id)
-    .bind(&u.user_id)
-    .execute(&s.pool)
-    .await?;
-    let contact: Contact = sqlx::query_as::<_, Contact>(
-        "SELECT id, name, email FROM contacts WHERE id=? AND user_id=?",
-    )
-    .bind(&id)
-    .bind(&u.user_id)
-    .fetch_one(&s.pool)
-    .await?;
+    let contact =
+        crate::apply::update_contact(&s, &u, &id, name.as_deref(), email.as_deref()).await?;
     Ok(Json(json!({ "contact": contact })).into_response())
 }
 
@@ -243,14 +158,7 @@ pub(crate) async fn delete(
     Extension(u): Extension<CurrentUser>,
     Path(id): Path<String>,
 ) -> ApiResult {
-    let r = sqlx::query("DELETE FROM contacts WHERE id=? AND user_id=?")
-        .bind(&id)
-        .bind(&u.user_id)
-        .execute(&s.pool)
-        .await?;
-    if r.rows_affected() == 0 {
-        return Err(ApiError(StatusCode::NOT_FOUND, "not_found"));
-    }
+    crate::apply::delete_contact(&s, &u, &id).await?;
     Ok(StatusCode::NO_CONTENT.into_response())
 }
 

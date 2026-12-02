@@ -43,25 +43,10 @@ use iris_config::limits::{
     MAX_FILTERS, MAX_LABELS, MAX_READS_PER_WINDOW, MAX_RECIPIENTS, READ_WINDOW_MINUTES,
     SENDS_PER_HOUR, TEMP_INBOX_MESSAGE_LIMIT,
 };
+use iris_database::admin as admin_db;
 use serde::Deserialize;
 use serde_json::json;
 use std::collections::HashMap;
-
-/// One row of the recent transactional-requests list: id, app, template,
-/// status, provider message id, rejection reason, created time.
-type RecentRequestRow = (
-    String,
-    String,
-    String,
-    String,
-    Option<String>,
-    Option<String>,
-    Option<String>,
-    String,
-);
-/// One row of the integration-keys list: id, app, status, daily limit,
-/// last used, expiry.
-type IntegrationKeyRow = (String, String, String, i64, Option<String>, Option<String>);
 
 /// Admin gate: the session user's email must be on the
 /// `IRIS_ADMIN_EMAILS` allow-list. Non-admins get 403 `forbidden`;
@@ -76,7 +61,10 @@ pub(crate) fn require_admin(config: &iris_config::Config, email: &str) -> Result
 
 /// One page of the dashboard. Every count is a live query; the users
 /// list is capped at 100 (newest first) and `truncated` says whether
-/// more users exist beyond the cap.
+/// more users exist beyond the cap. The reads live in the repository
+/// (`iris_database::admin`); this handler only assembles the
+/// response, plus the in-memory reads (registry snapshot, config,
+/// relay state) that are not SQL.
 pub(crate) async fn summary(State(s): S, Extension(u): Extension<CurrentUser>) -> ApiResult {
     require_admin(&s.config, &u.email)?;
     let now = auth::now();
@@ -84,54 +72,39 @@ pub(crate) async fn summary(State(s): S, Extension(u): Extension<CurrentUser>) -
     let week_ago = (chrono::Utc::now() - chrono::Duration::days(7)).to_rfc3339();
 
     // --- Users -------------------------------------------------------
-    let (total_users, active_users, disabled_users): (i64, i64, i64) = sqlx::query_as(
-        "SELECT COUNT(*), COUNT(CASE WHEN status='active' THEN 1 END), COUNT(CASE WHEN status='disabled' THEN 1 END) FROM app_users",
-    )
-    .fetch_one(&s.pool)
-    .await?;
-    let user_rows: Vec<(String, String, String, String, String, String)> = sqlx::query_as(
-        "SELECT id,email,display_name,role,status,created_at FROM app_users ORDER BY created_at DESC LIMIT 100",
-    )
-    .fetch_all(&s.pool)
-    .await?;
+    let (total_users, active_users, disabled_users) = admin_db::count_users(&s.pool).await?;
+    let user_rows = admin_db::list_users(&s.pool).await?;
     let truncated = total_users > user_rows.len() as i64;
-    let mailbox_rows: Vec<(String, String, i64, String)> = sqlx::query_as(
-        "SELECT user_id,email_address,quota_bytes,status FROM permanent_mailboxes ORDER BY created_at",
-    )
-    .fetch_all(&s.pool)
-    .await?;
-    let session_rows: Vec<(String, i64, Option<String>)> = sqlx::query_as(
-        "SELECT user_id, COUNT(*), MAX(last_seen_at) FROM auth_sessions WHERE revoked_at IS NULL AND expires_at>? GROUP BY user_id",
-    )
-    .bind(&now)
-    .fetch_all(&s.pool)
-    .await?;
+    let mailbox_rows = admin_db::list_mailboxes(&s.pool).await?;
+    let session_rows = admin_db::list_active_sessions(&s.pool, &now).await?;
     let mailboxes_by_user: HashMap<String, Vec<(String, i64, String)>> = {
         let mut m: HashMap<String, Vec<(String, i64, String)>> = HashMap::new();
-        for (user_id, email, quota_bytes, status) in mailbox_rows {
-            m.entry(user_id)
-                .or_default()
-                .push((email, quota_bytes, status));
+        for row in mailbox_rows {
+            m.entry(row.user_id).or_default().push((
+                row.email_address,
+                row.quota_bytes,
+                row.status,
+            ));
         }
         m
     };
     let sessions_by_user: HashMap<String, (i64, Option<String>)> = session_rows
         .into_iter()
-        .map(|(user_id, count, last_seen)| (user_id, (count, last_seen)))
+        .map(|row| (row.user_id, (row.count, row.last_seen)))
         .collect();
     let users: Vec<_> = user_rows
         .into_iter()
-        .map(|(id, email, display_name, role, status, created_at)| {
-            let mailboxes = mailboxes_by_user.get(&id).cloned().unwrap_or_default();
+        .map(|row| {
+            let mailboxes = mailboxes_by_user.get(&row.id).cloned().unwrap_or_default();
             let (active_sessions, last_seen_at) =
-                sessions_by_user.get(&id).cloned().unwrap_or((0, None));
+                sessions_by_user.get(&row.id).cloned().unwrap_or((0, None));
             json!({
-                "id": id,
-                "email": email,
-                "display_name": display_name,
-                "role": role,
-                "status": status,
-                "created_at": created_at,
+                "id": row.id,
+                "email": row.email,
+                "display_name": row.display_name,
+                "role": row.role,
+                "status": row.status,
+                "created_at": row.created_at,
                 "mailboxes": mailboxes.iter().map(|(email, quota_bytes, status)| json!({
                     "email_address": email,
                     "quota_bytes": quota_bytes,
@@ -147,33 +120,17 @@ pub(crate) async fn summary(State(s): S, Extension(u): Extension<CurrentUser>) -
     // Status counts for the last 24h and 7 days, per-app breakdown,
     // and the 20 most recent requests. Recipients are stored only as
     // hashes, so no recipient data exists to leak here.
-    let delivery_counts = async |since: &str| -> Result<HashMap<String, i64>, sqlx::Error> {
-        let rows: Vec<(String, i64)> = sqlx::query_as(
-            "SELECT status, COUNT(*) FROM integration_email_requests WHERE created_at>=? GROUP BY status",
-        )
-        .bind(since)
-        .fetch_all(&s.pool)
-        .await?;
-        Ok(rows.into_iter().collect())
-    };
-    let last_24h = delivery_counts(&day_ago).await?;
-    let last_7d = delivery_counts(&week_ago).await?;
-    let per_app_rows: Vec<(String, String, i64)> = sqlx::query_as(
-        "SELECT k.app_id, r.status, COUNT(*) FROM integration_email_requests r JOIN integration_keys k ON k.key_id=r.key_id WHERE r.created_at>=? GROUP BY k.app_id, r.status ORDER BY k.app_id, r.status",
-    )
-    .bind(&week_ago)
-    .fetch_all(&s.pool)
-    .await?;
+    let last_24h = admin_db::delivery_counts(&s.pool, &day_ago).await?;
+    let last_7d = admin_db::delivery_counts(&s.pool, &week_ago).await?;
+    let per_app_rows = admin_db::per_app_delivery(&s.pool, &week_ago).await?;
     let mut per_app: HashMap<String, HashMap<String, i64>> = HashMap::new();
-    for (app_id, status, count) in per_app_rows {
-        per_app.entry(app_id).or_default().insert(status, count);
+    for row in per_app_rows {
+        per_app
+            .entry(row.app_id)
+            .or_default()
+            .insert(row.status, row.count);
     }
-    let recent_rows: Vec<RecentRequestRow> =
-        sqlx::query_as(
-            "SELECT r.id, k.app_id, r.template_id, r.status, r.provider, r.provider_message_id, r.error_message, r.created_at FROM integration_email_requests r JOIN integration_keys k ON k.key_id=r.key_id ORDER BY r.created_at DESC LIMIT 20",
-        )
-        .fetch_all(&s.pool)
-        .await?;
+    let recent_rows = admin_db::recent_requests(&s.pool).await?;
     let recent: Vec<_> = recent_rows
         .into_iter()
         .map(
@@ -217,11 +174,7 @@ pub(crate) async fn summary(State(s): S, Extension(u): Extension<CurrentUser>) -
             })
         })
         .collect();
-    let key_rows: Vec<IntegrationKeyRow> = sqlx::query_as(
-        "SELECT key_id, app_id, status, daily_send_limit, last_used_at, expires_at FROM integration_keys ORDER BY created_at DESC LIMIT 100",
-    )
-    .fetch_all(&s.pool)
-    .await?;
+    let key_rows = admin_db::list_integration_keys(&s.pool).await?;
     let keys: Vec<_> = key_rows
         .into_iter()
         .map(
@@ -242,48 +195,31 @@ pub(crate) async fn summary(State(s): S, Extension(u): Extension<CurrentUser>) -
     // `rate_limit_events` records sends under a hashed subject, so
     // per-user attribution is impossible by design; the dashboard
     // shows the global total for the last 24h only.
-    let user_sends_last_24h: i64 = sqlx::query_scalar(
-        "SELECT COUNT(*) FROM rate_limit_events WHERE action='send' AND outcome='allowed' AND occurred_at>=?",
-    )
-    .bind(&day_ago)
-    .fetch_one(&s.pool)
-    .await?;
+    let user_sends_last_24h = admin_db::user_sends_since(&s.pool, &day_ago).await?;
 
     // --- Temp inboxes --------------------------------------------------
-    let temp_rows: Vec<(String, i64, i64, i64)> = sqlx::query_as(
-        "SELECT status, COUNT(*), COALESCE(SUM(message_count),0), COALESCE(SUM(bytes_used),0) FROM temporary_inboxes GROUP BY status",
-    )
-    .fetch_all(&s.pool)
-    .await?;
-    let temp_created_last_24h: i64 =
-        sqlx::query_scalar("SELECT COUNT(*) FROM temporary_inboxes WHERE created_at>=?")
-            .bind(&day_ago)
-            .fetch_one(&s.pool)
-            .await?;
+    let temp_rows = admin_db::temp_by_status(&s.pool).await?;
+    let temp_created_last_24h = admin_db::temp_created_since(&s.pool, &day_ago).await?;
     // Active temp inboxes the admin can delete early, newest first.
-    let temp_active_rows: Vec<(String, String, String, String, i64)> = sqlx::query_as(
-        "SELECT id, address, created_at, expires_at, message_count FROM temporary_inboxes WHERE status='active' ORDER BY created_at DESC LIMIT 100",
-    )
-    .fetch_all(&s.pool)
-    .await?;
+    let temp_active_rows = admin_db::list_active_temp_inboxes(&s.pool).await?;
     let temp_active: Vec<_> = temp_active_rows
         .into_iter()
-        .map(|(id, address, created_at, expires_at, message_count)| {
+        .map(|row| {
             json!({
-                "id": id,
-                "address": address,
-                "created_at": created_at,
-                "expires_at": expires_at,
-                "message_count": message_count,
+                "id": row.id,
+                "address": row.address,
+                "created_at": row.created_at,
+                "expires_at": row.expires_at,
+                "message_count": row.message_count,
             })
         })
         .collect();
     let temp_by_status: HashMap<String, serde_json::Value> = temp_rows
         .into_iter()
-        .map(|(status, count, messages, bytes)| {
+        .map(|row| {
             (
-                status,
-                json!({ "count": count, "messages": messages, "bytes": bytes }),
+                row.status,
+                json!({ "count": row.count, "messages": row.messages, "bytes": row.bytes }),
             )
         })
         .collect();
@@ -358,7 +294,11 @@ pub(crate) async fn disable_user(
     if u.user_id == id {
         return Err(ApiError(StatusCode::CONFLICT, "cannot_disable_self"));
     }
-    set_user_status(&s.pool, &u, &id, "active", "disabled").await
+    let updated = crate::apply::set_user_status(&s, &u, &id, "active", "disabled").await?;
+    Ok(
+        Json(json!({ "id": updated.id, "email": updated.email, "status": updated.status }))
+            .into_response(),
+    )
 }
 
 /// Re-enable a disabled user. Login works again from this write on.
@@ -368,64 +308,11 @@ pub(crate) async fn enable_user(
     Path(id): Path<String>,
 ) -> ApiResult {
     require_admin(&s.config, &u.email)?;
-    set_user_status(&s.pool, &u, &id, "disabled", "active").await
-}
-
-/// Shared disable/enable write: flip `status` from `from` to `to`.
-/// Unknown id answers 404; a user in any other status answers 409.
-/// The write is conditional on the old status, so a second click (or
-/// a second admin) hears 409 instead of silently succeeding.
-async fn set_user_status(
-    pool: &sqlx::SqlitePool,
-    actor: &CurrentUser,
-    id: &str,
-    from: &str,
-    to: &str,
-) -> ApiResult {
-    let code = if to == "disabled" {
-        "user_not_active"
-    } else {
-        "user_not_disabled"
-    };
-    let row: Option<(String, String)> =
-        sqlx::query_as("SELECT email, status FROM app_users WHERE id=?")
-            .bind(id)
-            .fetch_optional(pool)
-            .await?;
-    let Some((email, status)) = row else {
-        return Err(ApiError(StatusCode::NOT_FOUND, "not_found"));
-    };
-    if status != from {
-        return Err(ApiError(StatusCode::CONFLICT, code));
-    }
-    let now = auth::now();
-    let updated =
-        sqlx::query("UPDATE app_users SET status=?, updated_at=? WHERE id=? AND status=?")
-            .bind(to)
-            .bind(&now)
-            .bind(id)
-            .bind(from)
-            .execute(pool)
-            .await?;
-    if updated.rows_affected() == 0 {
-        return Err(ApiError(StatusCode::CONFLICT, code));
-    }
-    crate::audit::record(
-        pool,
-        Some(&actor.user_id),
-        &actor.email,
-        if to == "disabled" {
-            crate::audit::USER_DISABLE
-        } else {
-            crate::audit::USER_ENABLE
-        },
-        Some("user"),
-        Some(id),
-        json!({"email": email}),
-        Some(&actor.ip),
+    let updated = crate::apply::set_user_status(&s, &u, &id, "disabled", "active").await?;
+    Ok(
+        Json(json!({ "id": updated.id, "email": updated.email, "status": updated.status }))
+            .into_response(),
     )
-    .await;
-    Ok(Json(json!({ "id": id, "email": email, "status": to })).into_response())
 }
 
 /// Revoke all of a user's live sessions, signing them out everywhere.
@@ -440,33 +327,8 @@ pub(crate) async fn revoke_user_sessions(
     Path(id): Path<String>,
 ) -> ApiResult {
     require_admin(&s.config, &u.email)?;
-    let exists: Option<String> = sqlx::query_scalar("SELECT id FROM app_users WHERE id=?")
-        .bind(&id)
-        .fetch_optional(&s.pool)
-        .await?;
-    if exists.is_none() {
-        return Err(ApiError(StatusCode::NOT_FOUND, "not_found"));
-    }
-    let revoked = sqlx::query(
-        "UPDATE auth_sessions SET revoked_at=? WHERE user_id=? AND revoked_at IS NULL AND expires_at>?",
-    )
-    .bind(auth::now())
-    .bind(&id)
-    .bind(auth::now())
-    .execute(&s.pool)
-    .await?;
-    crate::audit::record(
-        &s.pool,
-        Some(&u.user_id),
-        &u.email,
-        crate::audit::SESSIONS_REVOKE,
-        Some("user"),
-        Some(&id),
-        json!({"revoked": revoked.rows_affected()}),
-        Some(&u.ip),
-    )
-    .await;
-    Ok(Json(json!({ "id": id, "revoked": revoked.rows_affected() })).into_response())
+    let revoked = crate::apply::revoke_user_sessions(&s, &u, &id).await?;
+    Ok(Json(json!({ "id": id, "revoked": revoked })).into_response())
 }
 
 /// Revoke an integration key. The transactional endpoint authenticates
@@ -696,39 +558,9 @@ pub(crate) async fn delete_temp_inbox(
     Path(id): Path<String>,
 ) -> ApiResult {
     require_admin(&s.config, &u.email)?;
-    let row: Option<(String, String)> =
-        sqlx::query_as("SELECT address, status FROM temporary_inboxes WHERE id=?")
-            .bind(&id)
-            .fetch_optional(&s.pool)
-            .await?;
-    let Some((address, status)) = row else {
-        return Err(ApiError(StatusCode::NOT_FOUND, "not_found"));
-    };
-    if status != "active" {
-        return Err(ApiError(StatusCode::CONFLICT, "temp_inbox_not_active"));
-    }
-    let Some(deleted_at) = iris_database::temp::mark_deletion_pending(
-        &s.pool,
-        &id,
-        &crate::temp::ts(chrono::Utc::now()),
-    )
-    .await?
-    else {
-        return Err(ApiError(StatusCode::CONFLICT, "temp_inbox_not_active"));
-    };
-    crate::audit::record(
-        &s.pool,
-        Some(&u.user_id),
-        &u.email,
-        crate::audit::TEMP_DELETE,
-        Some("temp_inbox"),
-        Some(&id),
-        json!({"address": address}),
-        Some(&u.ip),
-    )
-    .await;
+    let deleted = crate::apply::delete_temp_inbox_as_admin(&s, &u, &id).await?;
     Ok(Json(json!({
-        "id": id, "address": address, "status": "deleted", "deleted_at": deleted_at,
+        "id": deleted.id, "address": deleted.address, "status": "deleted", "deleted_at": deleted.deleted_at,
     }))
     .into_response())
 }
