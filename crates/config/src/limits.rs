@@ -122,6 +122,13 @@ pub const MAX_TEMP_INBOX_LIFETIME_HOURS: i64 = 24;
 pub const MAX_FAILED_LOGINS: i64 = 10;
 /// Max failed logins per client IP per 15 minutes (tolerant of shared NAT).
 pub const MAX_FAILED_LOGINS_PER_IP: i64 = 50;
+/// Max failed logins per client IP per 1 minute (Pakem A8, finding 014:
+/// 5 attempts/min/IP). The 15-minute bucket above still bounds sustained
+/// abuse (5/min x 15 min = 75 > 50); this one bounds the burst: without
+/// it an attacker could try 50 passwords inside a single minute.
+/// Only failures count, as before: a successful login proves possession
+/// of the credential and must never lock out a shared-NAT user.
+pub const MAX_FAILED_LOGINS_PER_IP_PER_MINUTE: i64 = 5;
 /// Max failed Turnstile verifications per client IP per 15 minutes.
 /// Separate from the login buckets: a failed verification never
 /// reaches JMAP, so it never increments them, and without its own cap
@@ -266,6 +273,7 @@ mod tests {
         assert_eq!(TEMP_INBOX_MESSAGE_LIMIT, 50);
         assert_eq!(MAX_FAILED_LOGINS, 10);
         assert_eq!(MAX_FAILED_LOGINS_PER_IP, 50);
+        assert_eq!(MAX_FAILED_LOGINS_PER_IP_PER_MINUTE, 5);
         assert_eq!(MAX_TURNSTILE_ATTEMPTS_PER_IP, 20);
         assert_eq!(MAIL_WATCH_POLL_SECS, 15);
         assert_eq!(MAIL_WATCH_KEEPALIVE_SECS, 30);
