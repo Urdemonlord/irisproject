@@ -1,5 +1,6 @@
 use crate::integration_apps::{scope_allowed, IntegrationApp};
 use iris_auth as auth;
+use iris_database::integration as integration_db;
 use sqlx::SqlitePool;
 
 /// Key ids are the 32 lowercase hex characters minted at creation.
@@ -46,38 +47,43 @@ pub(crate) async fn issue(
     let now = auth::now();
     let expiry = (chrono::Utc::now() + chrono::Duration::days(i64::from(expires_days)))
         .to_rfc3339_opts(chrono::SecondsFormat::Secs, true);
-    sqlx::query(
-        "INSERT INTO integration_keys (key_id,app_id,token_hash,scopes_json,created_at,expires_at,daily_send_limit) VALUES (?,?,?,?,?,?,?)",
+    // The mint is one repository transaction with an EXISTS guard,
+    // so a delete that commits between the snapshot check above and
+    // this insert refuses the mint instead of leaving an orphan
+    // key: see `insert_key_if_app_exists`.
+    let inserted = integration_db::insert_key_if_app_exists(
+        pool,
+        &integration_db::NewKey {
+            key_id: generated.key_id.clone(),
+            app_id: app_id.to_string(),
+            token_hash: generated.token_hash.clone(),
+            scopes_json: serde_json::to_string(&scopes).map_err(|_| "internal_error")?,
+            created_at: now,
+            expires_at: expiry,
+            daily_limit: i64::from(daily_limit),
+        },
     )
-    .bind(&generated.key_id)
-    .bind(app_id)
-    .bind(&generated.token_hash)
-    .bind(serde_json::to_string(&scopes).map_err(|_| "internal_error")?)
-    .bind(now)
-    .bind(&expiry)
-    .bind(i64::from(daily_limit))
-    .execute(pool)
     .await
     .map_err(|_| "internal_error")?;
+    if !inserted {
+        return Err("unsupported_app");
+    }
     Ok(generated)
 }
 
 /// Revoke an active key. The transactional endpoint authenticates with
 /// `WHERE key_id=? AND status='active'`, so a revoked key fails auth
 /// from this write on. Shared by the CLI and the admin dashboard.
+/// One conditional UPDATE through the repository, so two concurrent
+/// revokes cannot both succeed.
 pub(crate) async fn revoke(pool: &SqlitePool, key_id: &str) -> Result<(), &'static str> {
     if !valid_key_id(key_id) {
         return Err("invalid_key_id");
     }
-    let result = sqlx::query(
-        "UPDATE integration_keys SET status='revoked',revoked_at=? WHERE key_id=? AND status='active'",
-    )
-    .bind(auth::now())
-    .bind(key_id)
-    .execute(pool)
-    .await
-    .map_err(|_| "internal_error")?;
-    if result.rows_affected() == 1 {
+    let revoked = integration_db::revoke_key(pool, key_id, &auth::now())
+        .await
+        .map_err(|_| "internal_error")?;
+    if revoked {
         Ok(())
     } else {
         Err("key_not_active")
@@ -120,6 +126,12 @@ mod tests {
     async fn creates_and_revokes_an_app_scoped_key_without_storing_plaintext() {
         let pool = iris_database::init_pool("sqlite::memory:").await.unwrap();
         let apps = crate::integration_apps::default_registry();
+        // The mint's EXISTS guard needs the app row in the database,
+        // not just in the in-memory registry: seed the example
+        // registry the way startup does.
+        crate::integration_apps::seed_registry(&pool, None)
+            .await
+            .unwrap();
         let generated = issue(
             &pool,
             &apps,

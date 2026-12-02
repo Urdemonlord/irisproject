@@ -26,6 +26,7 @@
 //! To onboard a new app, register it on the Admin page, no code
 //! change and no server restart needed.
 
+use iris_database::integration as integration_db;
 use serde::Deserialize;
 use sqlx::SqlitePool;
 use std::collections::HashSet;
@@ -198,62 +199,46 @@ fn parse_registry(raw: &str) -> Result<Vec<IntegrationApp>, String> {
     Ok(apps)
 }
 
-/// All registered apps, ordered by id, from the database.
+/// All registered apps, ordered by id, from the database. Pure
+/// assembly over the repository rows: the SQL lives in
+/// `iris_database::integration`, the shape conversion lives here
+/// (this crate owns the `Deserialize` type, the database crate has
+/// no serde dependency).
 pub(crate) async fn load_apps(pool: &SqlitePool) -> Result<Vec<IntegrationApp>, sqlx::Error> {
-    load_stored_apps(pool)
-        .await
-        .map(|rows| rows.into_iter().map(|(app, _)| app).collect())
+    let stored = integration_db::load_apps(pool).await?;
+    Ok(stored
+        .into_iter()
+        .map(|app| stored_app_into_api(app).0)
+        .collect())
 }
 
-/// One row of the apps-plus-templates join: app id, host, created
-/// time, then one template's fields (all NULL when the app has no
-/// templates yet, which cannot happen through the API but the LEFT
-/// JOIN still allows).
-type AppRow = (
-    String,
-    String,
-    String,
-    Option<String>,
-    Option<String>,
-    Option<String>,
-    Option<String>,
-);
-
-/// A registered app with the time it was registered, for the admin list.
+/// One stored app row with the time it was registered, for the
+/// admin list.
 pub(crate) async fn load_stored_apps(
     pool: &SqlitePool,
 ) -> Result<Vec<(IntegrationApp, String)>, sqlx::Error> {
-    let rows: Vec<AppRow> = sqlx::query_as(
-        "SELECT a.id, a.host, a.created_at, t.template_id, t.subject, t.intro, t.closing \
-         FROM integration_apps a LEFT JOIN integration_app_templates t ON t.app_id = a.id \
-         ORDER BY a.id, t.template_id",
+    let stored = integration_db::load_apps(pool).await?;
+    Ok(stored.into_iter().map(stored_app_into_api).collect())
+}
+
+fn stored_app_into_api(app: integration_db::StoredApp) -> (IntegrationApp, String) {
+    (
+        IntegrationApp {
+            id: app.id,
+            host: app.host,
+            templates: app
+                .templates
+                .into_iter()
+                .map(|template| Template {
+                    id: template.id,
+                    subject: template.subject,
+                    intro: template.intro,
+                    closing: template.closing,
+                })
+                .collect(),
+        },
+        app.created_at,
     )
-    .fetch_all(pool)
-    .await?;
-    let mut apps: Vec<(IntegrationApp, String)> = Vec::new();
-    for (id, host, created_at, template_id, subject, intro, closing) in rows {
-        if apps.last().is_none_or(|(app, _)| app.id != id) {
-            apps.push((
-                IntegrationApp {
-                    id,
-                    host,
-                    templates: Vec::new(),
-                },
-                created_at,
-            ));
-        }
-        if let (Some(template_id), Some(subject), Some(intro), Some(closing)) =
-            (template_id, subject, intro, closing)
-        {
-            apps.last_mut().unwrap().0.templates.push(Template {
-                id: template_id,
-                subject,
-                intro,
-                closing,
-            });
-        }
-    }
-    Ok(apps)
 }
 
 /// Seed the tables from `IRIS_INTEGRATION_APPS` (or the example
@@ -283,28 +268,30 @@ pub(crate) async fn seed_registry(
         _ => default_registry(),
     };
     let now = iris_auth::now();
-    let mut tx = pool.begin().await?;
-    for app in &apps {
-        sqlx::query("INSERT INTO integration_apps (id, host, created_at) VALUES (?,?,?)")
-            .bind(&app.id)
-            .bind(&app.host)
-            .bind(&now)
-            .execute(&mut *tx)
-            .await?;
-        for template in &app.templates {
-            sqlx::query(
-                "INSERT INTO integration_app_templates (app_id, template_id, subject, intro, closing) VALUES (?,?,?,?,?)",
-            )
-            .bind(&app.id)
-            .bind(&template.id)
-            .bind(&template.subject)
-            .bind(&template.intro)
-            .bind(&template.closing)
-            .execute(&mut *tx)
-            .await?;
-        }
-    }
-    tx.commit().await?;
+    let new_apps: Vec<integration_db::NewApp> = apps
+        .iter()
+        .map(|app| integration_db::NewApp {
+            id: app.id.clone(),
+            host: app.host.clone(),
+            templates: app
+                .templates
+                .iter()
+                .map(|template| integration_db::NewTemplate {
+                    id: template.id.clone(),
+                    subject: template.subject.clone(),
+                    intro: template.intro.clone(),
+                    closing: template.closing.clone(),
+                })
+                .collect(),
+        })
+        .collect();
+    // Idempotent by design: two processes starting against the
+    // same empty registry both insert-or-ignore instead of
+    // colliding on the app PK, so the seed no longer needs the
+    // single-instance lock and stays before it (the `integration-key`
+    // CLI returns before the lock is taken and relies on the seed
+    // having run; see main.rs).
+    integration_db::seed_apps(pool, &new_apps, &now).await?;
     Ok(apps)
 }
 
