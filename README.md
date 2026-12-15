@@ -203,7 +203,7 @@ Every variable in [`.env.example`](.env.example) is read by the code
 | `IRIS_BREVO_API_URL` | (empty) | Local fake relay override; accepted only outside `production` and only on localhost |
 | `IRIS_PASSWORD_RESET_SERVICE_TOKEN`, `IRIS_PASSWORD_RESET_EMAIL_FROM`, `IRIS_PASSWORD_RESET_EMAIL_TO`, `IRIS_PASSWORD_RESET_PUBLIC_ORIGIN` | (empty) | Optional password-reset webhook for a trusted companion app; all must be set (plus a relay key, `RESEND_API_KEY` or `BREVO_API_KEY`) for the endpoint to answer. Deprecated `IRIS_TIMELESS_*` / `TIMELESS_PUBLIC_ORIGIN` names still work as fallback — see "Password-reset webhook" below |
 | `MAIL_CONTENT_ORIGIN` | (empty) | Separate origin serving HTML mail bodies (bare `https://host`, no path); empty = same-origin srcdoc frame |
-| `IRIS_ADMIN_EMAILS` | (empty) | Bootstrap only: comma-separated emails. While no active owner exists, the first listed email to sign in, or to use an already-live pre-upgrade session, becomes the company owner once; no relogin is needed after upgrading. Other listed emails keep their database role (member unless already admin) until the owner promotes them in Admin, People. After bootstrap the list is inert. Changing it later grants and removes nothing |
+| `IRIS_ADMIN_EMAILS` | (empty) | Bootstrap only: comma-separated emails. While no active owner exists, the first listed email to sign in, or to use an already-live pre-upgrade session, becomes the company owner once; no relogin is needed after upgrading. Other listed emails keep their database role (member unless already admin) until the owner promotes them in Admin, People. Existing `admin` rows keep Admin access even when this list is empty. After changing the list before bootstrap, restart the API so it reloads the list. After bootstrap the list is inert. Changing it later grants and removes nothing |
 
 ### Login CAPTCHA (Cloudflare Turnstile)
 
@@ -403,10 +403,25 @@ created an orphan keeps failing every restart, including automatic
 service restarts. Restarting alone never clears it. Do not delete the
 guard row or table by hand to bypass the check.
 
-If that check fails, stop IRIS and keep the failed database copy.
+If that check fails, stop every process that opens the database
+first: the API and the cleanup job (`iris-cleanup.timer` and any
+running `iris-cleanup.service`), or the repair copy can miss
+committed WAL state and a writer can change the database under
+you. Keep the failed database. Make the repair copy with a
+SQLite-consistent backup, not a plain file copy of a live WAL
+database:
+
+```sh
+sqlite3 iris.db ".backup repair.db"
+```
+
 Restore the pre-upgrade backup, or repair the orphan rows named by
-`PRAGMA foreign_key_check` in a copy first. Verify the copy shows no
-violations beyond the stored baseline, then replace the database and
-restart. The guard clears itself only after that passing check. Do not
-delete rows blindly: an orphan session is usually safe to remove, but
-mailbox, alias, and audit rows need inspection first.
+`PRAGMA foreign_key_check` in the repair copy. Verify the copy
+shows no violations beyond the stored baseline. Then, with IRIS
+still stopped, replace the database file and delete any stale
+`iris.db-wal` and `iris.db-shm` beside it, so no WAL from the
+failed copy is replayed into the replacement. Restart IRIS and
+the cleanup timer. The guard clears itself only after that
+passing check. Do not delete rows blindly: an orphan session is
+usually safe to remove, but mailbox, alias, and audit rows need
+inspection first.

@@ -222,8 +222,11 @@ works as webmail + local mail, not as a public mail server. See
   Other listed emails keep their database role until the owner
   promotes them in Admin, People. The owner can manage People roles,
   disable or enable users, revoke sessions and integration keys, and
-  delete temp inboxes. Editing `IRIS_ADMIN_EMAILS` after bootstrap
-  changes nothing.
+  delete temp inboxes. If no owner exists yet and you edit
+  `IRIS_ADMIN_EMAILS` in `/etc/iris/iris.env`, restart `iris-api`
+  (`sudo systemctl restart iris-api`) so the running API reloads
+  the list before a listed user signs in. Editing
+  `IRIS_ADMIN_EMAILS` after bootstrap changes nothing.
 - More mailboxes: create them in the Stalwart admin UI, or over JMAP.
   IRIS logs in with any Stalwart account on your domain.
 - Temp inbox: anyone can open `https://mail.<domain>/#/temp` and get an
@@ -237,16 +240,38 @@ binaries and the web app and restarts the services. `/etc/iris`,
 `/var/lib/iris` and `/var/lib/stalwart` are kept, so accounts, mail and
 settings survive.
 
-If startup reports a new foreign-key violation after a migration, stop
-IRIS and keep the failed database copy. The failure is stored in the
-`iris_migration_fk_guard` table, so every restart keeps failing until
-the damage is repaired; restarting alone does not clear it, and the
-guard row must not be deleted by hand. Restore the pre-upgrade backup,
-or repair the orphan rows named by `PRAGMA foreign_key_check` in a copy
-first, verify the copy shows no violations beyond the stored baseline,
-then replace the database and restart. The guard clears itself only
-after a passing startup check. Orphan rows that already existed before
-the upgrade are part of the baseline and do not block restarts.
+If startup reports a new foreign-key violation after a migration,
+stop every process that opens the database, then keep the failed
+database:
+
+```sh
+sudo systemctl stop iris-api.service iris-cleanup.timer iris-cleanup.service
+```
+
+The failure is stored in the `iris_migration_fk_guard` table, so
+every restart keeps failing until the damage is repaired;
+restarting alone does not clear it, and the guard row must not be
+deleted by hand. Make the repair copy with a SQLite-consistent
+backup, not a plain file copy of a live WAL database:
+
+```sh
+sudo -u iris sqlite3 /var/lib/iris/iris.db ".backup /var/lib/iris/repair.db"
+```
+
+Restore the pre-upgrade backup, or repair the orphan rows named by
+`PRAGMA foreign_key_check` in the repair copy. Verify the copy
+shows no violations beyond the stored baseline. Then, with IRIS
+still stopped, replace `/var/lib/iris/iris.db` and delete any stale
+`iris.db-wal` and `iris.db-shm` beside it, so no WAL from the
+failed copy is replayed into the replacement. Restart:
+
+```sh
+sudo systemctl start iris-api.service iris-cleanup.timer
+```
+
+The guard clears itself only after a passing startup check.
+Orphan rows that already existed before the upgrade are part of
+the baseline and do not block restarts.
 
 ```sh
 sudo dpkg -i iris-mail-stack_0.5.0_amd64.deb

@@ -101,38 +101,46 @@ pub async fn count_users(pool: &SqlitePool) -> Result<(i64, i64, i64), SqlxError
     .await
 }
 
-fn like_pattern(q: &str) -> String {
-    let mut out = String::from("%");
-    for c in q.chars() {
-        if matches!(c, '%' | '_' | '\\') {
-            out.push('\\');
-        }
-        out.push(c);
-    }
-    out.push('%');
-    out
-}
-
 /// One page of people, newest first, optionally filtered by a
 /// case-insensitive substring of email or display name. Returns the
-/// filtered total with the page, in two bounded queries.
+/// filtered total with the page.
+///
+/// One query, filtered in Rust: SQLite `lower()` folds ASCII only,
+/// so a stored `Élodie` would never match `élodie` in SQL, and
+/// separate count/page queries could disagree when a first sign-in
+/// lands between them. The directory is company-sized and this
+/// endpoint is admin-only, so scanning it per search is the honest
+/// trade for Unicode folding and a single snapshot.
 pub async fn search_users(
     pool: &SqlitePool,
     q: Option<&str>,
     limit: i64,
     offset: i64,
 ) -> Result<(i64, Vec<UserRow>), SqlxError> {
-    let pattern = q.map(like_pattern);
-    let total: i64 = sqlx::query_scalar(
-        "SELECT COUNT(*) FROM app_users WHERE (? IS NULL OR lower(email) LIKE lower(?) ESCAPE '\\' OR lower(display_name) LIKE lower(?) ESCAPE '\\')",
-    ).bind(&pattern).bind(&pattern).bind(&pattern).fetch_one(pool).await?;
-    let rows = sqlx::query_as(
+    let rows: Vec<UserRow> = sqlx::query_as(
         "SELECT id,email,display_name,role,status,created_at FROM app_users \
-         WHERE (? IS NULL OR lower(email) LIKE lower(?) ESCAPE '\\' OR lower(display_name) LIKE lower(?) ESCAPE '\\') \
-         ORDER BY created_at DESC, id DESC LIMIT ? OFFSET ?",
-    ).bind(&pattern).bind(&pattern).bind(&pattern).bind(limit).bind(offset)
-     .fetch_all(pool).await?;
-    Ok((total, rows))
+         ORDER BY created_at DESC, id DESC",
+    )
+    .fetch_all(pool)
+    .await?;
+    let needle = q.map(|q| q.to_lowercase());
+    let matched: Vec<UserRow> = rows
+        .into_iter()
+        .filter(|u| match &needle {
+            None => true,
+            Some(n) => {
+                u.email.to_lowercase().contains(n.as_str())
+                    || u.display_name.to_lowercase().contains(n.as_str())
+            }
+        })
+        .collect();
+    let total = matched.len() as i64;
+    let page = matched
+        .into_iter()
+        .skip(offset.max(0) as usize)
+        .take(limit.max(0) as usize)
+        .collect();
+    Ok((total, page))
 }
 
 /// Mailboxes for exactly one People page (one query, no N+1).
@@ -276,8 +284,8 @@ pub async fn load_user_status(
 /// owner is refused in the same statement: the guard is part of
 /// the UPDATE, so two admins racing to disable the last two
 /// owners cannot both win and leave the company ownerless.
-pub async fn set_user_status_cond(
-    pool: &SqlitePool,
+pub async fn set_user_status_cond_tx(
+    tx: &mut SqliteTx<'_>,
     id: &str,
     from: &str,
     to: &str,
@@ -294,7 +302,7 @@ pub async fn set_user_status_cond(
     .bind(id)
     .bind(from)
     .bind(to)
-    .execute(pool)
+    .execute(&mut **tx)
     .await?;
     Ok(updated.rows_affected() > 0)
 }
@@ -312,7 +320,7 @@ pub async fn load_user_status_tx(
 
 /// Change a user's company role, but only from the expected old
 /// role. Demoting the last active owner is refused in the same
-/// statement (see `set_user_status_cond` for why the guard lives
+/// statement (see `set_user_status_cond_tx` for why the guard lives
 /// in the UPDATE). Returns `false` when the row is gone, already
 /// in another role, or protected as the last active owner; the
 /// orchestrator reloads to tell those apart. Runs in the caller's
@@ -414,41 +422,57 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn people_search_folds_unicode_case() {
+        let pool = init_pool("sqlite::memory:").await.unwrap();
+        sqlx::query(
+            "INSERT INTO app_users (id,email,display_name,status,created_at,updated_at) \
+             VALUES ('elodie','elodie@example.test','Élodie','active', \
+                     '2026-01-01T00:00:00Z','2026-01-01T00:00:00Z')",
+        )
+        .execute(&pool)
+        .await
+        .unwrap();
+        seed_user(&pool, "alice", "active").await;
+        for q in ["ÉLODIE", "élodie", "Élo"] {
+            let (total, rows) = search_users(&pool, Some(q), 25, 0).await.unwrap();
+            assert_eq!(total, 1, "query {q}");
+            assert_eq!(rows[0].id, "elodie", "query {q}");
+        }
+        // LIKE wildcards in the term stay literal.
+        let (total, _) = search_users(&pool, Some("%"), 25, 0).await.unwrap();
+        assert_eq!(total, 0);
+    }
+
+    async fn set_status(pool: &SqlitePool, id: &str, from: &str, to: &str, now: &str) -> bool {
+        let mut tx = pool.begin_with("BEGIN IMMEDIATE").await.unwrap();
+        let done = set_user_status_cond_tx(&mut tx, id, from, to, now)
+            .await
+            .unwrap();
+        tx.commit().await.unwrap();
+        done
+    }
+
+    #[tokio::test]
     async fn set_status_is_conditional() {
         let pool = init_pool("sqlite::memory:").await.unwrap();
         seed_user(&pool, "alice", "active").await;
         // Happy path: active -> disabled.
-        assert!(
-            set_user_status_cond(&pool, "alice", "active", "disabled", "2026-01-02T00:00:00Z")
-                .await
-                .unwrap()
-        );
+        assert!(set_status(&pool, "alice", "active", "disabled", "2026-01-02T00:00:00Z").await);
         // Second flip from the old status: refused, no silent success.
-        assert!(!set_user_status_cond(
-            &pool,
-            "alice",
-            "active",
-            "disabled",
-            "2026-01-02T00:00:00Z"
-        )
-        .await
-        .unwrap());
+        assert!(!set_status(&pool, "alice", "active", "disabled", "2026-01-02T00:00:00Z").await);
         // Back to active, from the status it is actually in.
-        assert!(
-            set_user_status_cond(&pool, "alice", "disabled", "active", "2026-01-03T00:00:00Z")
-                .await
-                .unwrap()
-        );
+        assert!(set_status(&pool, "alice", "disabled", "active", "2026-01-03T00:00:00Z").await);
         // Unknown user: false, not an error.
-        assert!(!set_user_status_cond(
-            &pool,
-            "nobody",
-            "active",
-            "disabled",
-            "2026-01-02T00:00:00Z"
-        )
-        .await
-        .unwrap());
+        assert!(
+            !set_status(
+                &pool,
+                "nobody",
+                "active",
+                "disabled",
+                "2026-01-02T00:00:00Z"
+            )
+            .await
+        );
         assert_eq!(
             load_user_status(&pool, "alice").await.unwrap(),
             Some((

@@ -2677,20 +2677,25 @@ pub(crate) async fn set_user_status(
     } else {
         "user_not_disabled"
     };
-    let Some((email, status, _role)) = admin_db::load_user_status(&s.pool, id).await? else {
+    // Load, conditional write, and refusal classification share one
+    // BEGIN IMMEDIATE transaction. Classifying from a reload after
+    // the write could report last_owner for what was really a
+    // status conflict, when the target was disabled by a racing
+    // request and re-enabled before the reload.
+    let mut tx = s.pool.begin_with("BEGIN IMMEDIATE").await?;
+    let Some((email, status, _role)) = admin_db::load_user_status_tx(&mut tx, id).await? else {
         return Err(ApiError(StatusCode::NOT_FOUND, "not_found"));
     };
     if status != from {
         return Err(ApiError(StatusCode::CONFLICT, code));
     }
     let now = auth::now();
-    if !admin_db::set_user_status_cond(&s.pool, id, from, to, &now).await? {
-        // The conditional write refused. Reload to tell a racing
-        // status change (409 user_not_*) from the last-active-owner
-        // guard (409 last_owner): the guard only fires while the
-        // target is still an active owner.
+    if !admin_db::set_user_status_cond_tx(&mut tx, id, from, to, &now).await? {
+        // The conditional write refused inside the same transaction,
+        // so this reload sees the state the write saw: still an
+        // active owner means the last-owner guard fired.
         if to == "disabled" {
-            if let Some((_, status, role)) = admin_db::load_user_status(&s.pool, id).await? {
+            if let Some((_, status, role)) = admin_db::load_user_status_tx(&mut tx, id).await? {
                 if status == "active" && role == "owner" {
                     return Err(ApiError(StatusCode::CONFLICT, "last_owner"));
                 }
@@ -2698,6 +2703,7 @@ pub(crate) async fn set_user_status(
         }
         return Err(ApiError(StatusCode::CONFLICT, code));
     }
+    tx.commit().await?;
     audit::record(
         &s.pool,
         Some(&actor.user_id),

@@ -187,7 +187,14 @@ systemctl enable --now iris-stalwart.service iris-api.service iris-caddy.service
   systemctl enable iris-stalwart.service iris-api.service iris-caddy.service
 systemctl enable --now iris-cleanup.timer iris-cert-sync.timer >/dev/null 2>&1 || \
   systemctl enable iris-cleanup.timer iris-cert-sync.timer
-systemctl start iris-stalwart.service iris-api.service iris-caddy.service 2>/dev/null || true
+# Restart, not start: on upgrade the old processes are still
+# running the old binaries (prerm does not stop them), and
+# `systemctl start` is a no-op for an active unit. Without this
+# the new web bundle would be served by the old API, which cannot
+# run pending migrations. On a fresh install restart simply
+# starts the units. The health loop below verifies the API came
+# back; a failed restart fails the package configure step.
+systemctl restart iris-stalwart.service iris-api.service iris-caddy.service
 
 # --- wait for the API and print the summary ------------------------------
 i=0

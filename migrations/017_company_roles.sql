@@ -8,8 +8,10 @@
 -- every child row (sessions, mailboxes, contacts, ...). Legacy
 -- 'user' rows become 'member'; 'admin' rows stay 'admin'. No owner
 -- is created here: the first owner is bootstrapped at login from
--- IRIS_ADMIN_EMAILS (see README), so an install with no admin env
--- keeps exactly the access it had.
+-- IRIS_ADMIN_EMAILS (see README). Existing 'admin' rows stay
+-- 'admin' and that role becomes effective at once, including on
+-- an install whose IRIS_ADMIN_EMAILS list is empty: the old env
+-- gate denied everyone there, the new role gate does not.
 CREATE TABLE app_users_new (
     id TEXT PRIMARY KEY,
     email TEXT NOT NULL UNIQUE,

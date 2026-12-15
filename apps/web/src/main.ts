@@ -1,6 +1,7 @@
 import { SITE, footerLinks, initSite, setPage } from './site'
 import { INTEGRATION_DOCS_HTML } from './docs-integrations'
 import { createPeopleSearchControls, peopleSearchError } from './people-search'
+import { applySession, type SessionInfo } from './account-session'
 
 type Summary = { id: string; from: string; to: string[]; subject: string; preview: string; received_at: string; is_read: boolean; is_draft?: boolean; has_attachment?: boolean; is_starred?: boolean; labels?: string[]; thread_id?: string | null }
 type Attachment = { part_id: string; blob_id: string; name: string; content_type: string; size: number; disposition?: string | null }
@@ -1375,6 +1376,17 @@ async function ensureAccount() {
     account = { email: session.email, mb: mailboxes[0]?.id ?? '', role: session.role ?? (session.is_admin ? 'admin' : 'member'), is_admin: session.is_admin === true, boxes: mailboxes }
   }
   return account
+}
+
+/** Re-reads the session role from the server into the cached
+ * account, preserving the selected mailbox. Opening Admin calls
+ * this so a promotion or demotion by another owner takes effect
+ * without a relogin; the cached role alone would hide the owner
+ * controls from a newly promoted admin. */
+async function refreshSessionRole() {
+  if (!account) return
+  const session = await api<SessionInfo>('/api/v1/session')
+  account = applySession(account, session)
 }
 
 /** Re-reads the linked mailboxes from the server (after link/unlink/unlock). If the active mailbox is gone, falls back to the first one. */
@@ -3241,7 +3253,21 @@ type AuditPage = { events: AuditEvent[]; next_before: string | null }
  * so a non-admin only ever sees the "not an admin" notice below,
  * never the data. */
 async function renderAdmin() {
-  const { email } = await ensureAccount()
+  let email = account?.email ?? ''
+  try {
+    email = (await ensureAccount()).email
+    await refreshSessionRole()
+    email = account?.email ?? email
+  } catch (err) {
+    if ((err as HttpError).status === 401) { account = null; return renderLogin() }
+    if (!account) {
+      toast('Could not load your account. Try again.')
+      return
+    }
+    // A failed role refresh keeps the cached role for this render;
+    // the server still gates every admin write.
+    toast('Could not refresh your role. Showing the last known role.')
+  }
   setPage({ title: 'Admin', description: 'IRIS admin dashboard: users, quotas and delivery status.', path: '/', noindex: true })
   const back = h('a', { href: '#/', className: 'btn btn-ghost btn-sm' }, icon('back'), h('span', { className: 'btn-label' }, 'Back to mail'))
   const topbar = h('header', { className: 'topbar organize-top' }, brand(location.hostname), back,
@@ -3327,9 +3353,11 @@ async function renderAdmin() {
               await api(`/api/v1/company/people/${encodeURIComponent(u.id)}/role`, { method: 'PATCH', body: JSON.stringify({ role: next }) })
               u.role = next
               toast(`${u.email} is now ${next}`)
-              account = null
-              void renderAdmin()
-            } catch (err) { sel.value = u.role; toast(adminError(err)) } finally { sel.disabled = false }
+            } catch (err) { sel.value = u.role; toast(adminError(err)); return } finally { sel.disabled = false }
+            // The role change already succeeded; a failed refresh
+            // must not read as a failed change. renderAdmin handles
+            // its own errors, this catch is the last resort.
+            try { await renderAdmin() } catch { toast('Role changed, but the page could not refresh. Reload to see the latest state.') }
           }
           return sel
         })()

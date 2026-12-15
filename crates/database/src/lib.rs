@@ -40,16 +40,191 @@ pub async fn init_pool(database_url: &str) -> Result<SqlitePool> {
     Ok(pool)
 }
 
-type FkViolation = (String, Option<i64>, String, i64);
+/// One `foreign_key_check` row plus a stable identity for the
+/// violating child row: its primary-key values and the foreign-key
+/// values that dangle. The rowid alone is not stable across a table
+/// rebuild (migration 016 copies `mail_aliases` without preserving
+/// rowids), so an unchanged pre-existing orphan could look new
+/// after the copy. Identity is `None` when it cannot be resolved
+/// (no rowid, missing row); matching then falls back to the raw
+/// tuple, which is also how baselines stored by older builds
+/// (plain tuples, no identity) are read back.
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
+struct FkViolation {
+    table: String,
+    rowid: Option<i64>,
+    parent: String,
+    fk_id: i64,
+    identity: Option<String>,
+}
+
+impl FkViolation {
+    /// Same pre-existing damage, allowing the rowid to have moved
+    /// during a rebuild. A different child row, or the same child
+    /// row now dangling on a different referenced value, does not
+    /// match: both are new damage.
+    fn to_json(&self) -> serde_json::Value {
+        serde_json::json!({
+            "table": self.table,
+            "rowid": self.rowid,
+            "parent": self.parent,
+            "fk_id": self.fk_id,
+            "identity": self.identity,
+        })
+    }
+
+    fn same_damage(&self, other: &FkViolation) -> bool {
+        if self.table != other.table || self.parent != other.parent || self.fk_id != other.fk_id {
+            return false;
+        }
+        match (&self.identity, &other.identity) {
+            (Some(a), Some(b)) => a == b,
+            _ => self.rowid == other.rowid,
+        }
+    }
+}
+
+/// Parse a stored baseline. Current builds store objects; the first
+/// guard build stored plain `[table, rowid, parent, fk_id]` tuples.
+/// A tuple baseline keeps matching by tuple, exactly as it did when
+/// it was written.
+fn parse_fk_baseline(json: &str) -> Result<Vec<FkViolation>, serde_json::Error> {
+    let values: Vec<serde_json::Value> = serde_json::from_str(json)?;
+    values
+        .into_iter()
+        .map(|v| {
+            if v.is_array() {
+                let (table, rowid, parent, fk_id): (String, Option<i64>, String, i64) =
+                    serde_json::from_value(v)?;
+                Ok(FkViolation {
+                    table,
+                    rowid,
+                    parent,
+                    fk_id,
+                    identity: None,
+                })
+            } else {
+                let get = |key: &str| {
+                    v.get(key).cloned().ok_or_else(|| {
+                        serde_json::from_value::<String>(serde_json::Value::Null).unwrap_err()
+                    })
+                };
+                Ok(FkViolation {
+                    table: serde_json::from_value(get("table")?)?,
+                    rowid: serde_json::from_value(get("rowid")?)?,
+                    parent: serde_json::from_value(get("parent")?)?,
+                    fk_id: serde_json::from_value(get("fk_id")?)?,
+                    identity: serde_json::from_value(get("identity")?)?,
+                })
+            }
+        })
+        .collect()
+}
+
+fn quote_ident(name: &str) -> String {
+    format!("\"{}\"", name.replace('"', "\"\""))
+}
+
+/// Resolve the stable identity of one violating row, or `None` when
+/// it cannot be read. Values are captured as (column, typeof, text)
+/// so integers and text cannot collide.
+async fn fk_violation_identity(
+    conn: &mut sqlx::sqlite::SqliteConnection,
+    table: &str,
+    rowid: Option<i64>,
+    fk_id: i64,
+) -> Result<Option<String>> {
+    let Some(rowid) = rowid else {
+        return Ok(None);
+    };
+    use sqlx::Row;
+    let mut fk_cols: Vec<(i64, String)> =
+        sqlx::query(&format!("PRAGMA foreign_key_list({})", quote_ident(table)))
+            .fetch_all(&mut *conn)
+            .await?
+            .into_iter()
+            .filter(|r| r.try_get::<i64, _>("id").unwrap_or(-1) == fk_id)
+            .filter_map(|r| {
+                Some((
+                    r.try_get::<i64, _>("seq").ok()?,
+                    r.try_get::<String, _>("from").ok()?,
+                ))
+            })
+            .collect();
+    if fk_cols.is_empty() {
+        return Ok(None);
+    }
+    fk_cols.sort_by_key(|r| r.0);
+    let mut pk_cols: Vec<(i64, String)> =
+        sqlx::query(&format!("PRAGMA table_info({})", quote_ident(table)))
+            .fetch_all(&mut *conn)
+            .await?
+            .into_iter()
+            .filter_map(|r| {
+                let pk = r.try_get::<i64, _>("pk").ok()?;
+                (pk > 0).then(|| Some((pk, r.try_get::<String, _>("name").ok()?)))?
+            })
+            .collect();
+    pk_cols.sort();
+    let mut cols: Vec<String> = pk_cols.into_iter().map(|(_, name)| name).collect();
+    for (_, from) in &fk_cols {
+        if !cols.contains(from) {
+            cols.push(from.clone());
+        }
+    }
+    let select = cols
+        .iter()
+        .map(|c| format!("CAST({0} AS TEXT), typeof({0})", quote_ident(c)))
+        .collect::<Vec<_>>()
+        .join(", ");
+    let row = sqlx::query(&format!(
+        "SELECT {select} FROM {} WHERE rowid = ?",
+        quote_ident(table)
+    ))
+    .bind(rowid)
+    .fetch_optional(&mut *conn)
+    .await?
+    .map(|row| {
+        (0..cols.len() * 2)
+            .map(|i| row.try_get::<Option<String>, _>(i).ok().flatten())
+            .collect::<Vec<Option<String>>>()
+    });
+    let Some(values) = row else {
+        return Ok(None);
+    };
+    let identity: Vec<(&String, Option<&String>, Option<&String>)> = cols
+        .iter()
+        .enumerate()
+        .map(|(i, col)| {
+            (
+                col,
+                values.get(i * 2 + 1).and_then(|v| v.as_ref()),
+                values.get(i * 2).and_then(|v| v.as_ref()),
+            )
+        })
+        .collect();
+    Ok(Some(serde_json::to_string(&identity)?))
+}
 
 async fn foreign_key_violations(
     conn: &mut sqlx::sqlite::SqliteConnection,
 ) -> Result<Vec<FkViolation>> {
-    let mut rows: Vec<FkViolation> = sqlx::query_as("PRAGMA foreign_key_check")
-        .fetch_all(conn)
+    let rows: Vec<(String, Option<i64>, String, i64)> = sqlx::query_as("PRAGMA foreign_key_check")
+        .fetch_all(&mut *conn)
         .await?;
-    rows.sort();
-    Ok(rows)
+    let mut violations = Vec::with_capacity(rows.len());
+    for (table, rowid, parent, fk_id) in rows {
+        let identity = fk_violation_identity(conn, &table, rowid, fk_id).await?;
+        violations.push(FkViolation {
+            table,
+            rowid,
+            parent,
+            fk_id,
+            identity,
+        });
+    }
+    violations.sort();
+    Ok(violations)
 }
 
 /// True when the migrator still has a version the database has not
@@ -121,7 +296,7 @@ async fn fk_guard_baseline(
         if let Some(json) = stored {
             // A corrupt baseline fails startup and keeps the guard;
             // it is never silently reset.
-            let baseline: Vec<FkViolation> = serde_json::from_str(&json).map_err(|e| {
+            let baseline: Vec<FkViolation> = parse_fk_baseline(&json).map_err(|e| {
                 anyhow::anyhow!(
                     "iris_migration_fk_guard baseline is unreadable ({e}); \
                      restore the pre-upgrade backup, see README, \
@@ -135,7 +310,12 @@ async fn fk_guard_baseline(
         }
         let baseline = foreign_key_violations(&mut *conn).await?;
         sqlx::query("INSERT INTO iris_migration_fk_guard (id, baseline_json) VALUES (1, ?)")
-            .bind(serde_json::to_string(&baseline)?)
+            .bind(serde_json::to_string(
+                &baseline
+                    .iter()
+                    .map(FkViolation::to_json)
+                    .collect::<Vec<_>>(),
+            )?)
             .execute(&mut *conn)
             .await?;
         Ok(Some(baseline))
@@ -192,7 +372,7 @@ async fn run_migrations_with(pool: &SqlitePool, migrator: &sqlx::migrate::Migrat
             let mut remaining = baseline;
             let mut introduced = Vec::new();
             for violation in foreign_key_violations(&mut conn).await? {
-                if let Some(pos) = remaining.iter().position(|v| v == &violation) {
+                if let Some(pos) = remaining.iter().position(|v| v.same_damage(&violation)) {
                     remaining.remove(pos);
                 } else {
                     introduced.push(violation);
@@ -206,7 +386,7 @@ async fn run_migrations_with(pool: &SqlitePool, migrator: &sqlx::migrate::Migrat
                      Do not delete the iris_migration_fk_guard row by hand; \
                      see README, Upgrading and foreign-key repair",
                     introduced.len(),
-                    introduced[0].0
+                    introduced[0].table
                 );
             }
             // Clean against the baseline: only now may the guard go.
@@ -787,5 +967,131 @@ mod tests {
         assert_eq!(guard_rows, 0, "clean upgrade leaves no guard state");
         pool.close().await;
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    // A table rebuild (migration 016 shape) copies rows without
+    // preserving rowids. An orphan that existed before the rebuild
+    // is still the same orphan afterwards, even when a rowid gap
+    // makes its rowid change during the copy.
+    #[tokio::test]
+    async fn preexisting_orphan_survives_rebuild_rowid_change() {
+        let nanos = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let dir = std::env::temp_dir().join(format!("iris-fk-rebuild-test-{nanos}"));
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(
+            dir.join("001_parent_child.sql"),
+            "CREATE TABLE parent (id TEXT PRIMARY KEY); \
+             INSERT INTO parent (id) VALUES ('p1'); \
+             CREATE TABLE child (id TEXT PRIMARY KEY, parent_id TEXT NOT NULL REFERENCES parent(id));",
+        )
+        .unwrap();
+        let db_path = dir.join("fk.db");
+        let url = format!("sqlite://{}?mode=rwc", db_path.display());
+        let pool = SqlitePool::connect_with(
+            SqliteConnectOptions::from_str(&url)
+                .unwrap()
+                .create_if_missing(true)
+                .foreign_keys(true),
+        )
+        .await
+        .unwrap();
+        let migrator = sqlx::migrate::Migrator::new(dir.clone()).await.unwrap();
+        run_migrations_with(&pool, &migrator).await.unwrap();
+        let mut conn = pool.acquire().await.unwrap();
+        sqlx::query("INSERT INTO child (id,parent_id) VALUES ('c0','p1')")
+            .execute(&mut *conn)
+            .await
+            .unwrap();
+        sqlx::query("PRAGMA foreign_keys=OFF")
+            .execute(&mut *conn)
+            .await
+            .unwrap();
+        sqlx::query("INSERT INTO child (id,parent_id) VALUES ('c1','missing')")
+            .execute(&mut *conn)
+            .await
+            .unwrap();
+        sqlx::query("DELETE FROM child WHERE id='c0'")
+            .execute(&mut *conn)
+            .await
+            .unwrap();
+        let rowid_before: i64 = sqlx::query_scalar("SELECT rowid FROM child WHERE id='c1'")
+            .fetch_one(&mut *conn)
+            .await
+            .unwrap();
+        sqlx::query("PRAGMA foreign_keys=ON")
+            .execute(&mut *conn)
+            .await
+            .unwrap();
+        drop(conn);
+        assert_eq!(rowid_before, 2, "test needs a rowid gap before the rebuild");
+        std::fs::write(
+            dir.join("002_rebuild_child.sql"),
+            "CREATE TABLE child_new (id TEXT PRIMARY KEY, parent_id TEXT NOT NULL REFERENCES parent(id)); \
+             INSERT INTO child_new (id,parent_id) SELECT id,parent_id FROM child; \
+             DROP TABLE child; \
+             ALTER TABLE child_new RENAME TO child;",
+        )
+        .unwrap();
+        let migrator = sqlx::migrate::Migrator::new(dir.clone()).await.unwrap();
+        run_migrations_with(&pool, &migrator)
+            .await
+            .expect("unchanged pre-existing orphan must not fail after a rebuild");
+        let rowid_after: i64 = sqlx::query_scalar("SELECT rowid FROM child WHERE id='c1'")
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+        assert_eq!(rowid_after, 1, "rebuild must actually change the rowid");
+        pool.close().await;
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn fk_damage_matching_uses_identity_not_rowid() {
+        let base = FkViolation {
+            table: "child".into(),
+            rowid: Some(2),
+            parent: "parent".into(),
+            fk_id: 0,
+            identity: Some("c1|missing".into()),
+        };
+        let moved = FkViolation {
+            rowid: Some(1),
+            ..base.clone()
+        };
+        assert!(
+            base.same_damage(&moved),
+            "rowid move alone is the same damage"
+        );
+        let repointed = FkViolation {
+            identity: Some("c1|other-missing".into()),
+            ..moved.clone()
+        };
+        assert!(
+            !base.same_damage(&repointed),
+            "new dangling value is new damage"
+        );
+        let other_child = FkViolation {
+            identity: Some("c2|missing".into()),
+            ..moved
+        };
+        assert!(
+            !base.same_damage(&other_child),
+            "different child is new damage"
+        );
+        // Baselines written by the first guard build are plain tuples.
+        let legacy = parse_fk_baseline(r#"[["child",2,"parent",0]]"#).unwrap();
+        assert_eq!(legacy.len(), 1);
+        assert_eq!(legacy[0].identity, None);
+        assert!(
+            legacy[0].same_damage(&base),
+            "legacy tuple matches its rowid"
+        );
+        assert!(!legacy[0].same_damage(&FkViolation {
+            rowid: Some(1),
+            ..base
+        }));
     }
 }
