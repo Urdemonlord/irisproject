@@ -21,10 +21,17 @@ describe('applySession', () => {
   })
 
   it('falls back to is_admin when the server sends no role', () => {
-    const account = { email: 'a@example.test', mb: 'b1', role: 'owner', is_admin: true }
-    expect(applySession(account, { email: 'a@example.test', is_admin: false }).role).toBe(
-      'member',
-    )
-    expect(applySession(account, { email: 'a@example.test', is_admin: true }).role).toBe('admin')
+    const account = {
+      email: 'a@example.test',
+      mb: 'b1',
+      role: 'owner',
+      is_admin: true,
+    }
+    expect(
+      applySession(account, { email: 'a@example.test', is_admin: false }).role,
+    ).toBe('member')
+    expect(
+      applySession(account, { email: 'a@example.test', is_admin: true }).role,
+    ).toBe('admin')
   })
 })
