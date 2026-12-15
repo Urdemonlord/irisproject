@@ -27,6 +27,28 @@
 //! * The caller needs `sysAccountGet`/`sysAccountUpdate` for aliases
 //!   and `sysDomainGet`/`sysDomainUpdate` for catch-all, and must hold
 //!   every permission of the account it changes.
+//!
+//! Company user provisioning (Slice 2) uses the same `x:Account/set`
+//! object, per the Stalwart Account reference
+//! (stalw.art/docs/ref/object/account, checked 15 Dec 2026):
+//! * Create is `{"@type": "User", "name": <local part>,
+//!   "domainId": <id>, "description": <display name>,
+//!   "credentials": {"0": {"@type": "Password", "secret": ...}},
+//!   "quotas": {"maxDiskQuota": <bytes>}}` under `create`, and the
+//!   new id comes back as `created.<key>.id`. `emailAddress` is
+//!   server-set and must not be sent.
+//! * Destroy is `destroy: [<id>]` (`sysAccountDestroy`).
+//! * Password change replaces the whole `credentials` list with one
+//!   `Password` entry. The reference exposes no per-credential patch
+//!   and secrets are write-only, so existing app passwords and
+//!   passkeys cannot be read back and re-sent: a reset removes them.
+//!   That is deliberate for a reset (every old credential dies), and
+//!   harmless for invite accept (only the random initial password
+//!   exists). Live behavior is UNVERIFIED; tests use a fake server.
+//! * Disk quota is `quotas.maxDiskQuota` in bytes; an absent key
+//!   means no explicit cap. There is no account enable/disable field
+//!   on the User variant in the reference, so IRIS disable stays an
+//!   IRIS-side lockout (see the company module).
 
 use crate::{MailError, USING_STALWART};
 use serde::{Deserialize, Serialize};
@@ -302,6 +324,115 @@ impl AdminClient {
             .find(|d| d.name.eq_ignore_ascii_case(name)))
     }
 
+    /// Creates a user account and returns its server id. The caller
+    /// supplies the initial password (random, never shown or stored
+    /// by IRIS for invites). A refusal saying the address is taken
+    /// is `MailError::Conflict`; any other refusal is `Protocol`.
+    pub async fn create_user_account(
+        &self,
+        name: &str,
+        domain_id: &str,
+        description: &str,
+        quota_bytes: i64,
+        password: &str,
+    ) -> Result<String, MailError> {
+        let r = self
+            .call(json!([["x:Account/set", {"create": {"new": {
+                "@type": "User",
+                "name": name,
+                "domainId": domain_id,
+                "description": description,
+                "credentials": {"0": {"@type": "Password", "secret": password}},
+                "quotas": {"maxDiskQuota": quota_bytes},
+            }}}, "c"]]))
+            .await?;
+        if let Some(id) = r[0]["created"]["new"]["id"].as_str() {
+            return Ok(id.to_string());
+        }
+        let not_created = &r[0]["notCreated"];
+        if alias_refusal_is_taken(not_created) {
+            return Err(MailError::Conflict(format!(
+                "account not created: {not_created}"
+            )));
+        }
+        Err(MailError::Protocol(format!(
+            "account not created: {not_created}"
+        )))
+    }
+
+    /// Destroys an account. Compensation path for a failed mirror
+    /// write after create; also the only server-side removal the
+    /// management API offers.
+    pub async fn destroy_account(&self, account_id: &str) -> Result<(), MailError> {
+        let r = self
+            .call(json!([["x:Account/set", {"destroy": [account_id]}, "d"]]))
+            .await?;
+        let destroyed = r[0]["destroyed"]
+            .as_array()
+            .is_some_and(|ids| ids.iter().any(|id| id.as_str() == Some(account_id)));
+        if destroyed {
+            return Ok(());
+        }
+        Err(MailError::Protocol(format!(
+            "account not destroyed: {}",
+            r[0]["notDestroyed"]
+        )))
+    }
+
+    /// Replaces the account's credentials with one password. See the
+    /// module docs: this also removes app passwords and passkeys,
+    /// which is the point of a reset.
+    pub async fn set_account_password(
+        &self,
+        account_id: &str,
+        password: &str,
+    ) -> Result<(), MailError> {
+        self.update_account(
+            account_id,
+            json!({"credentials": {"0": {"@type": "Password", "secret": password}}}),
+        )
+        .await
+    }
+
+    /// Sets the disk quota (`quotas.maxDiskQuota`, bytes).
+    pub async fn set_account_quota(
+        &self,
+        account_id: &str,
+        quota_bytes: i64,
+    ) -> Result<(), MailError> {
+        self.update_account(account_id, json!({"quotas": {"maxDiskQuota": quota_bytes}}))
+            .await
+    }
+
+    /// Reads the disk quota back. `None` when the account carries no
+    /// explicit `maxDiskQuota` cap. `NotFound` when the account does
+    /// not exist.
+    pub async fn get_account_quota(&self, account_id: &str) -> Result<Option<i64>, MailError> {
+        let r = self
+            .call(json!([["x:Account/get", {"ids": [account_id], "properties": ["quotas"]}, "g"]]))
+            .await?;
+        let account = r[0]["list"].get(0).ok_or(MailError::NotFound)?;
+        Ok(account["quotas"]["maxDiskQuota"].as_i64())
+    }
+
+    /// One `x:Account/set` update with refusal mapping shared by the
+    /// password and quota writes.
+    async fn update_account(&self, account_id: &str, patch: Value) -> Result<(), MailError> {
+        let r = self
+            .call(json!([["x:Account/set", {"update": {account_id: patch}}, "u"]]))
+            .await?;
+        if r[0]["notUpdated"]
+            .as_object()
+            .is_some_and(|o| !o.is_empty())
+        {
+            return Err(MailError::Protocol(format!(
+                "account not updated: {}",
+                r[0]["notUpdated"]
+            )));
+        }
+        Ok(())
+    }
+
     /// Sets a domain's catch-all target (`None` disables it, so unknown
     /// recipients are rejected again).
     pub async fn set_catch_all(
@@ -461,6 +592,136 @@ mod tests {
         assert!(matches!(
             client.set_account_aliases("acct", &[alias]).await,
             Err(MailError::Protocol(_))
+        ));
+    }
+
+    fn account_set_response(result: Value) -> String {
+        serde_json::to_string(&json!({"methodResponses": [[
+            "x:Account/set", result, "c"
+        ]]}))
+        .unwrap()
+    }
+
+    #[tokio::test]
+    async fn create_user_returns_id_and_taken_is_conflict() {
+        let created = fake_admin_server(
+            200,
+            account_set_response(json!({"created": {"new": {"id": "acct-1"}}, "notCreated": {}})),
+        )
+        .await;
+        let client = AdminClient::new(created, "admin".into(), "secret".into());
+        assert_eq!(
+            client
+                .create_user_account("alice", "d1", "Alice", 1024, "random-pass")
+                .await
+                .unwrap(),
+            "acct-1"
+        );
+        let taken = fake_admin_server(
+            200,
+            account_set_response(json!({"created": {}, "notCreated": {
+                "new": {"type": "invalidProperties", "description": "address already exists"}
+            }})),
+        )
+        .await;
+        let client = AdminClient::new(taken, "admin".into(), "secret".into());
+        assert!(matches!(
+            client
+                .create_user_account("alice", "d1", "Alice", 1024, "random-pass")
+                .await,
+            Err(MailError::Conflict(_))
+        ));
+        let refused = fake_admin_server(
+            200,
+            account_set_response(json!({"created": {}, "notCreated": {
+                "new": {"type": "forbidden", "description": "not permitted"}
+            }})),
+        )
+        .await;
+        let client = AdminClient::new(refused, "admin".into(), "secret".into());
+        assert!(matches!(
+            client
+                .create_user_account("alice", "d1", "Alice", 1024, "random-pass")
+                .await,
+            Err(MailError::Protocol(_))
+        ));
+    }
+
+    #[tokio::test]
+    async fn destroy_and_update_refusals_are_protocol() {
+        let destroyed = fake_admin_server(
+            200,
+            account_set_response(json!({"destroyed": ["acct-1"], "notDestroyed": {}})),
+        )
+        .await;
+        let client = AdminClient::new(destroyed, "admin".into(), "secret".into());
+        client.destroy_account("acct-1").await.unwrap();
+
+        let kept = fake_admin_server(
+            200,
+            account_set_response(json!({"destroyed": [], "notDestroyed": {
+                "acct-1": {"type": "forbidden"}
+            }})),
+        )
+        .await;
+        let client = AdminClient::new(kept, "admin".into(), "secret".into());
+        assert!(matches!(
+            client.destroy_account("acct-1").await,
+            Err(MailError::Protocol(_))
+        ));
+
+        let updated = fake_admin_server(
+            200,
+            account_set_response(json!({"updated": {"acct-1": {}}, "notUpdated": {}})),
+        )
+        .await;
+        let client = AdminClient::new(updated, "admin".into(), "secret".into());
+        client
+            .set_account_password("acct-1", "new-pass")
+            .await
+            .unwrap();
+        client.set_account_quota("acct-1", 2048).await.unwrap();
+
+        let refused = fake_admin_server(
+            200,
+            account_set_response(json!({"updated": {}, "notUpdated": {
+                "acct-1": {"type": "invalidPatch", "description": "bad key"}
+            }})),
+        )
+        .await;
+        let client = AdminClient::new(refused, "admin".into(), "secret".into());
+        assert!(matches!(
+            client.set_account_quota("acct-1", 2048).await,
+            Err(MailError::Protocol(_))
+        ));
+    }
+
+    #[tokio::test]
+    async fn get_quota_reads_max_disk_quota() {
+        let body = serde_json::to_string(&json!({"methodResponses": [[
+            "x:Account/get",
+            {"list": [{"id": "acct-1", "quotas": {"maxDiskQuota": 4096}}], "notFound": []},
+            "g"
+        ]]}))
+        .unwrap();
+        let base = fake_admin_server(200, body).await;
+        let client = AdminClient::new(base, "admin".into(), "secret".into());
+        assert_eq!(
+            client.get_account_quota("acct-1").await.unwrap(),
+            Some(4096)
+        );
+
+        let body = serde_json::to_string(&json!({"methodResponses": [[
+            "x:Account/get",
+            {"list": [], "notFound": ["acct-x"]},
+            "g"
+        ]]}))
+        .unwrap();
+        let base = fake_admin_server(200, body).await;
+        let client = AdminClient::new(base, "admin".into(), "secret".into());
+        assert!(matches!(
+            client.get_account_quota("acct-x").await,
+            Err(MailError::NotFound)
         ));
     }
 

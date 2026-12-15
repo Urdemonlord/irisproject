@@ -1958,11 +1958,13 @@ mod tests {
         .expect_err("last owner demotion must fail");
         assert_eq!(err.0, StatusCode::CONFLICT);
         assert_eq!(err.1, "last_owner");
+        // An admin cannot disable the owner at all (Slice 2 rule:
+        // admins act on members only), last owner or not.
         let err = disable_user(State(s.clone()), Extension(admin()), Path("u-owner".into()))
             .await
-            .expect_err("last owner disable must fail");
-        assert_eq!(err.0, StatusCode::CONFLICT);
-        assert_eq!(err.1, "last_owner");
+            .expect_err("admin disabling the owner must fail");
+        assert_eq!(err.0, StatusCode::FORBIDDEN);
+        assert_eq!(err.1, "forbidden");
 
         // With a second active owner, demoting the first is allowed;
         // the remaining owner is then protected again.
@@ -1988,7 +1990,7 @@ mod tests {
         .expect("demotion with another active owner");
         let err = disable_user(
             State(s.clone()),
-            Extension(admin()),
+            Extension(owner()),
             Path("u-owner2".into()),
         )
         .await

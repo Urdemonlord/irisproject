@@ -227,8 +227,11 @@ works as webmail + local mail, not as a public mail server. See
   (`sudo systemctl restart iris-api`) so the running API reloads
   the list before a listed user signs in. Editing
   `IRIS_ADMIN_EMAILS` after bootstrap changes nothing.
-- More mailboxes: create them in the Stalwart admin UI, or over JMAP.
-  IRIS logs in with any Stalwart account on your domain.
+- More mailboxes: create company users in Admin, People, then copy
+  the one-time invite link to the person; they set their own
+  password. This needs the Stalwart admin credential the installer
+  configured. Accounts made in the Stalwart admin UI or over JMAP
+  also work: IRIS logs in with any Stalwart account on your domain.
 - Temp inbox: anyone can open `https://mail.<domain>/#/temp` and get an
   address on `inbox.<domain>` for one hour, extendable to 24 hours.
 - Health: `iris-health` checks every piece and exits non-zero on failure.

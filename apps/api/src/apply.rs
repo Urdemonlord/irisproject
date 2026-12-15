@@ -2683,9 +2683,15 @@ pub(crate) async fn set_user_status(
     // status conflict, when the target was disabled by a racing
     // request and re-enabled before the reload.
     let mut tx = s.pool.begin_with("BEGIN IMMEDIATE").await?;
-    let Some((email, status, _role)) = admin_db::load_user_status_tx(&mut tx, id).await? else {
+    let Some((email, status, role)) = admin_db::load_user_status_tx(&mut tx, id).await? else {
         return Err(ApiError(StatusCode::NOT_FOUND, "not_found"));
     };
+    // Same rule as the company endpoints: an admin flips members
+    // only, never a peer admin or the owner. Without this, the
+    // legacy admin route would bypass the company guard.
+    if actor.role == "admin" && role != "member" {
+        return Err(ApiError(StatusCode::FORBIDDEN, "forbidden"));
+    }
     if status != from {
         return Err(ApiError(StatusCode::CONFLICT, code));
     }

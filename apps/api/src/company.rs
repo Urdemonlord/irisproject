@@ -1,0 +1,1522 @@
+//! Company user provisioning (Slice 2): create people, invite and
+//! password-reset links, quota, disable/enable.
+//!
+//! Stalwart is truth for the account, credential, and quota; SQLite
+//! mirrors the person for authorization and holds invite/reset token
+//! hashes. The initial Stalwart password is random, never shown and
+//! never stored: the account is unusable until the invitee sets
+//! their own password through the one-time link. Raw tokens exist
+//! only in the create/reissue response and the link fragment the
+//! admin copies; the database and audit trail hold hashes and
+//! metadata only.
+//!
+//! Role rules: members get 403 everywhere here. An admin may only
+//! create members and only act on members (invite, reset, quota,
+//! disable, enable), so an admin can never mint or take over a peer
+//! admin or the owner. The owner may create and act on any role.
+//! Only the owner changes roles (Slice 1). The last active owner
+//! cannot be disabled, and nobody can disable themselves.
+//!
+//! Disable is an IRIS lockout: status flips, sessions are revoked in
+//! the same transaction, and login refuses non-active users. The
+//! Stalwart Account reference has no enable/disable field on the
+//! User variant, so the mail account itself is not suspended:
+//! direct IMAP/JMAP login with the real password still works while
+//! disabled. That gap is named in the README until Stalwart offers
+//! a safe suspend.
+
+use crate::admin::require_admin;
+use crate::email_address::valid_email_address;
+use crate::{audit, client_ip, ApiError, ApiResult, AppState, CurrentUser, S};
+use axum::{
+    extract::{ConnectInfo, Path, State},
+    http::{HeaderMap, StatusCode},
+    response::IntoResponse,
+    Extension, Json,
+};
+use iris_auth as auth;
+use iris_database::admin as admin_db;
+use iris_database::company as company_db;
+use iris_mail::admin::AdminClient;
+use iris_mail::MailError;
+use serde::Deserialize;
+use serde_json::json;
+use std::net::SocketAddr;
+
+const INVITE_TTL_HOURS: i64 = 72;
+const RESET_TTL_HOURS: i64 = 1;
+const DEFAULT_QUOTA_BYTES: i64 = 1073741824;
+const MAX_QUOTA_BYTES: i64 = 10 * 1024 * 1024 * 1024 * 1024;
+/// Failed accept attempts per IP per minute, mirroring the login
+/// burst cap (5/min/IP).
+const MAX_ACCEPT_FAILURES_PER_MINUTE: i64 = 5;
+
+fn admin_client(s: &AppState) -> Result<AdminClient, ApiError> {
+    if !s.config.stalwart_admin_configured() {
+        return Err(ApiError(
+            StatusCode::SERVICE_UNAVAILABLE,
+            "company_unavailable",
+        ));
+    }
+    Ok(AdminClient::new(
+        s.config.stalwart_management_url.clone(),
+        s.config.stalwart_admin_user.clone(),
+        s.config.stalwart_admin_password.clone(),
+    ))
+}
+
+/// Fresh actor role/status from the database. The session snapshot
+/// is already fresh per request; this closes the demotion race
+/// between session load and a mutation that spans a Stalwart call.
+async fn actor_now(s: &AppState, u: &CurrentUser) -> Result<String, ApiError> {
+    let row = admin_db::load_user_status(&s.pool, &u.user_id).await?;
+    match row {
+        Some((_, status, role)) if status == "active" && (role == "owner" || role == "admin") => {
+            Ok(role)
+        }
+        _ => Err(ApiError(StatusCode::FORBIDDEN, "forbidden")),
+    }
+}
+
+/// Admins act on members only; the owner acts on anyone.
+fn may_act_on(actor_role: &str, target_role: &str) -> bool {
+    actor_role == "owner" || target_role == "member"
+}
+
+async fn load_target(
+    s: &AppState,
+    actor_role: &str,
+    user_id: &str,
+) -> Result<company_db::CompanyPerson, ApiError> {
+    let person = company_db::load_person(&s.pool, user_id)
+        .await?
+        .ok_or(ApiError(StatusCode::NOT_FOUND, "not_found"))?;
+    if !may_act_on(actor_role, &person.role) {
+        return Err(ApiError(StatusCode::FORBIDDEN, "forbidden"));
+    }
+    Ok(person)
+}
+
+/// Recheck the actor inside a write transaction, so a demotion or
+/// disable landing after the handler gate cannot ride a stale
+/// snapshot into the mutation.
+async fn actor_in_tx(
+    tx: &mut iris_database::session::SqliteTx<'_>,
+    u: &CurrentUser,
+    target_role: &str,
+) -> Result<(), ApiError> {
+    let actor = admin_db::load_user_status_tx(tx, &u.user_id).await?;
+    match actor {
+        Some((_, ref status, ref role))
+            if status == "active"
+                && (role == "owner" || role == "admin")
+                && may_act_on(role, target_role) =>
+        {
+            Ok(())
+        }
+        _ => Err(ApiError(StatusCode::FORBIDDEN, "forbidden")),
+    }
+}
+
+fn valid_quota(quota_bytes: i64) -> bool {
+    (1..=MAX_QUOTA_BYTES).contains(&quota_bytes)
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct CreatePersonBody {
+    display_name: String,
+    email: String,
+    role: String,
+    #[serde(default)]
+    quota_bytes: Option<i64>,
+}
+
+/// `POST /api/v1/company/people`: create a pending company user and
+/// return the one-time invite token. Unknown domain 422, taken
+/// address 409, admin creating a non-member 403.
+pub(crate) async fn create_person(
+    State(s): S,
+    Extension(u): Extension<CurrentUser>,
+    Json(body): Json<CreatePersonBody>,
+) -> ApiResult {
+    require_admin(&u)?;
+    let actor_role = actor_now(&s, &u).await?;
+    let display_name = body.display_name.trim().to_string();
+    let email = body.email.trim().to_lowercase();
+    let quota_bytes = body.quota_bytes.unwrap_or(DEFAULT_QUOTA_BYTES);
+    if display_name.is_empty()
+        || display_name.chars().count() > 100
+        || !valid_email_address(&email)
+        || !valid_quota(quota_bytes)
+    {
+        return Err(ApiError(StatusCode::BAD_REQUEST, "invalid_request"));
+    }
+    if !matches!(body.role.as_str(), "owner" | "admin" | "member") {
+        return Err(ApiError(StatusCode::BAD_REQUEST, "invalid_role"));
+    }
+    if actor_role != "owner" && body.role != "member" {
+        return Err(ApiError(StatusCode::FORBIDDEN, "forbidden"));
+    }
+    let (local, domain) = email
+        .split_once('@')
+        .ok_or(ApiError(StatusCode::BAD_REQUEST, "invalid_request"))?;
+    if company_db::email_taken(&s.pool, &email).await? {
+        return Err(ApiError(StatusCode::CONFLICT, "address_taken"));
+    }
+    let client = admin_client(&s)?;
+    let domain_info = client
+        .resolve_domain(domain)
+        .await?
+        .ok_or(ApiError(StatusCode::UNPROCESSABLE_ENTITY, "unknown_domain"))?;
+
+    // Random initial password: never shown, never stored. The
+    // account cannot be used until the invitee sets their own.
+    let initial_password = auth::new_token();
+    let account_id = match client
+        .create_user_account(
+            local,
+            &domain_info.id,
+            &display_name,
+            quota_bytes,
+            &initial_password,
+        )
+        .await
+    {
+        Ok(id) => id,
+        Err(MailError::Conflict(_)) => {
+            return Err(ApiError(StatusCode::CONFLICT, "address_taken"));
+        }
+        Err(e) => return Err(e.into()),
+    };
+
+    let user_id = uuid::Uuid::new_v4().to_string();
+    let mailbox_id = uuid::Uuid::new_v4().to_string();
+    let token = auth::new_token();
+    let now = auth::now();
+    let expires_at = (chrono::Utc::now() + chrono::Duration::hours(INVITE_TTL_HOURS)).to_rfc3339();
+    let mirror = async {
+        let mut tx = s.pool.begin_with("BEGIN IMMEDIATE").await?;
+        // Recheck the actor inside the write lock: an admin demoted
+        // or disabled during the Stalwart call must not land a user.
+        let actor = admin_db::load_user_status_tx(&mut tx, &u.user_id).await?;
+        if !matches!(actor, Some((_, ref status, ref role))
+            if status == "active" && (role == "owner" || (role == "admin" && body.role == "member")))
+        {
+            return Err(ApiError(StatusCode::FORBIDDEN, "forbidden"));
+        }
+        company_db::insert_pending_user_tx(
+            &mut tx,
+            &user_id,
+            &email,
+            &display_name,
+            &body.role,
+            &mailbox_id,
+            &account_id,
+            quota_bytes,
+            &now,
+        )
+        .await?;
+        company_db::issue_token_tx(
+            &mut tx,
+            &uuid::Uuid::new_v4().to_string(),
+            &user_id,
+            &auth::hash_token(&token),
+            "invite",
+            &expires_at,
+            &u.user_id,
+            &now,
+        )
+        .await?;
+        audit::record_tx(
+            &mut tx,
+            Some(&u.user_id),
+            &u.email,
+            audit::COMPANY_USER_CREATE,
+            Some("user"),
+            Some(&user_id),
+            json!({"email": email, "role": body.role, "quota_bytes": quota_bytes}),
+            Some(&u.ip),
+        )
+        .await?;
+        tx.commit().await?;
+        Ok::<(), ApiError>(())
+    }
+    .await;
+    if let Err(err) = mirror {
+        // Compensate: remove the Stalwart account we just created.
+        // If that also fails, audit the orphan for the operator.
+        if client.destroy_account(&account_id).await.is_err() {
+            audit::record(
+                &s.pool,
+                Some(&u.user_id),
+                &u.email,
+                audit::COMPANY_ACCOUNT_ORPHAN,
+                Some("mail_account"),
+                Some(&account_id),
+                json!({"email": email, "reason": "mirror_failed_destroy_failed"}),
+                Some(&u.ip),
+            )
+            .await;
+        }
+        // A UNIQUE race on the mirror is a taken address, not a 500.
+        if err.0 == StatusCode::INTERNAL_SERVER_ERROR
+            && company_db::email_taken(&s.pool, &email)
+                .await
+                .unwrap_or(false)
+        {
+            return Err(ApiError(StatusCode::CONFLICT, "address_taken"));
+        }
+        return Err(err);
+    }
+    Ok((
+        StatusCode::CREATED,
+        Json(json!({
+            "id": user_id,
+            "email": email,
+            "display_name": display_name,
+            "role": body.role,
+            "status": "pending",
+            "quota_bytes": quota_bytes,
+            "invite_token": token,
+            "invite_expires_at": expires_at,
+        })),
+    )
+        .into_response())
+}
+
+/// Issue a fresh token for a person, superseding the live one, with
+/// audit in the same transaction. Returns (raw token, expiry).
+async fn issue_link(
+    s: &AppState,
+    u: &CurrentUser,
+    person: &company_db::CompanyPerson,
+    purpose: &str,
+    ttl_hours: i64,
+    action: &'static str,
+) -> Result<(String, String), ApiError> {
+    let token = auth::new_token();
+    let now = auth::now();
+    let expires_at = (chrono::Utc::now() + chrono::Duration::hours(ttl_hours)).to_rfc3339();
+    let mut tx = s.pool.begin_with("BEGIN IMMEDIATE").await?;
+    let actor = admin_db::load_user_status_tx(&mut tx, &u.user_id).await?;
+    let actor_role = match actor {
+        Some((_, ref status, ref role))
+            if status == "active" && (role == "owner" || role == "admin") =>
+        {
+            role.clone()
+        }
+        _ => return Err(ApiError(StatusCode::FORBIDDEN, "forbidden")),
+    };
+    if !may_act_on(&actor_role, &person.role) {
+        return Err(ApiError(StatusCode::FORBIDDEN, "forbidden"));
+    }
+    company_db::issue_token_tx(
+        &mut tx,
+        &uuid::Uuid::new_v4().to_string(),
+        &person.id,
+        &auth::hash_token(&token),
+        purpose,
+        &expires_at,
+        &u.user_id,
+        &now,
+    )
+    .await?;
+    audit::record_tx(
+        &mut tx,
+        Some(&u.user_id),
+        &u.email,
+        action,
+        Some("user"),
+        Some(&person.id),
+        json!({"email": person.email, "purpose": purpose}),
+        Some(&u.ip),
+    )
+    .await?;
+    tx.commit().await?;
+    Ok((token, expires_at))
+}
+
+/// `POST /api/v1/company/people/:user_id/invite`: reissue the invite
+/// link for a pending user. The old link dies at once.
+pub(crate) async fn reissue_invite(
+    State(s): S,
+    Extension(u): Extension<CurrentUser>,
+    Path(user_id): Path<String>,
+) -> ApiResult {
+    require_admin(&u)?;
+    let actor_role = actor_now(&s, &u).await?;
+    let person = load_target(&s, &actor_role, &user_id).await?;
+    if person.status != "pending" {
+        return Err(ApiError(StatusCode::CONFLICT, "user_not_pending"));
+    }
+    let (token, expires_at) = issue_link(
+        &s,
+        &u,
+        &person,
+        "invite",
+        INVITE_TTL_HOURS,
+        audit::COMPANY_INVITE_REISSUE,
+    )
+    .await?;
+    Ok(Json(json!({
+        "id": person.id,
+        "email": person.email,
+        "invite_token": token,
+        "invite_expires_at": expires_at,
+    }))
+    .into_response())
+}
+
+/// `POST /api/v1/company/people/:user_id/password-reset`: issue a
+/// one-hour reset link for an active user.
+pub(crate) async fn issue_password_reset(
+    State(s): S,
+    Extension(u): Extension<CurrentUser>,
+    Path(user_id): Path<String>,
+) -> ApiResult {
+    require_admin(&u)?;
+    let actor_role = actor_now(&s, &u).await?;
+    let person = load_target(&s, &actor_role, &user_id).await?;
+    if person.status != "active" {
+        return Err(ApiError(StatusCode::CONFLICT, "user_not_active"));
+    }
+    let (token, expires_at) = issue_link(
+        &s,
+        &u,
+        &person,
+        "password_reset",
+        RESET_TTL_HOURS,
+        audit::COMPANY_PASSWORD_RESET_ISSUE,
+    )
+    .await?;
+    Ok(Json(json!({
+        "id": person.id,
+        "email": person.email,
+        "reset_token": token,
+        "reset_expires_at": expires_at,
+    }))
+    .into_response())
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct SetQuotaBody {
+    quota_bytes: i64,
+}
+
+/// `PATCH /api/v1/company/people/:user_id/quota`: write the quota to
+/// Stalwart, read it back, mirror the read-back value.
+pub(crate) async fn set_quota(
+    State(s): S,
+    Extension(u): Extension<CurrentUser>,
+    Path(user_id): Path<String>,
+    Json(body): Json<SetQuotaBody>,
+) -> ApiResult {
+    require_admin(&u)?;
+    if !valid_quota(body.quota_bytes) {
+        return Err(ApiError(StatusCode::BAD_REQUEST, "invalid_quota"));
+    }
+    let actor_role = actor_now(&s, &u).await?;
+    let person = load_target(&s, &actor_role, &user_id).await?;
+    let (Some(mailbox_id), Some(account_id)) = (
+        person.mailbox_id.clone(),
+        person.mail_server_account_id.clone(),
+    ) else {
+        return Err(ApiError(StatusCode::CONFLICT, "no_mailbox"));
+    };
+    let client = admin_client(&s)?;
+    client
+        .set_account_quota(&account_id, body.quota_bytes)
+        .await?;
+    // Read back where the API allows: the mirror stores what the
+    // server reports, not what we asked for.
+    let effective = client
+        .get_account_quota(&account_id)
+        .await?
+        .unwrap_or(body.quota_bytes);
+    company_db::set_mailbox_quota(&s.pool, &mailbox_id, effective, &auth::now()).await?;
+    audit::record(
+        &s.pool,
+        Some(&u.user_id),
+        &u.email,
+        audit::COMPANY_QUOTA_CHANGE,
+        Some("user"),
+        Some(&person.id),
+        json!({"email": person.email, "quota_bytes": effective}),
+        Some(&u.ip),
+    )
+    .await;
+    Ok(Json(json!({
+        "id": person.id,
+        "email": person.email,
+        "quota_bytes": effective,
+    }))
+    .into_response())
+}
+
+/// `POST /api/v1/company/people/:user_id/disable`: flip to disabled
+/// and revoke sessions in one transaction. Last-owner and
+/// self-disable guards apply; admins cannot disable non-members.
+pub(crate) async fn disable_person(
+    State(s): S,
+    Extension(u): Extension<CurrentUser>,
+    Path(user_id): Path<String>,
+) -> ApiResult {
+    require_admin(&u)?;
+    if u.user_id == user_id {
+        return Err(ApiError(StatusCode::CONFLICT, "cannot_disable_self"));
+    }
+    let actor_role = actor_now(&s, &u).await?;
+    let person = load_target(&s, &actor_role, &user_id).await?;
+    if person.status != "active" {
+        return Err(ApiError(StatusCode::CONFLICT, "user_not_active"));
+    }
+    let now = auth::now();
+    let mut tx = s.pool.begin_with("BEGIN IMMEDIATE").await?;
+    actor_in_tx(&mut tx, &u, &person.role).await?;
+    if !admin_db::set_user_status_cond_tx(&mut tx, &user_id, "active", "disabled", &now).await? {
+        if let Some((_, status, role)) = admin_db::load_user_status_tx(&mut tx, &user_id).await? {
+            if status == "active" && role == "owner" {
+                return Err(ApiError(StatusCode::CONFLICT, "last_owner"));
+            }
+        }
+        return Err(ApiError(StatusCode::CONFLICT, "user_not_active"));
+    }
+    company_db::revoke_sessions_tx(&mut tx, &user_id, &now).await?;
+    audit::record_tx(
+        &mut tx,
+        Some(&u.user_id),
+        &u.email,
+        audit::USER_DISABLE,
+        Some("user"),
+        Some(&user_id),
+        json!({"email": person.email}),
+        Some(&u.ip),
+    )
+    .await?;
+    tx.commit().await?;
+    Ok(Json(json!({
+        "id": person.id,
+        "email": person.email,
+        "status": "disabled",
+    }))
+    .into_response())
+}
+
+/// `POST /api/v1/company/people/:user_id/enable`: flip a disabled
+/// user back to active. Login works again from this write on.
+pub(crate) async fn enable_person(
+    State(s): S,
+    Extension(u): Extension<CurrentUser>,
+    Path(user_id): Path<String>,
+) -> ApiResult {
+    require_admin(&u)?;
+    let actor_role = actor_now(&s, &u).await?;
+    let person = load_target(&s, &actor_role, &user_id).await?;
+    if person.status != "disabled" {
+        return Err(ApiError(StatusCode::CONFLICT, "user_not_disabled"));
+    }
+    let now = auth::now();
+    let mut tx = s.pool.begin_with("BEGIN IMMEDIATE").await?;
+    actor_in_tx(&mut tx, &u, &person.role).await?;
+    if !admin_db::set_user_status_cond_tx(&mut tx, &user_id, "disabled", "active", &now).await? {
+        return Err(ApiError(StatusCode::CONFLICT, "user_not_disabled"));
+    }
+    audit::record_tx(
+        &mut tx,
+        Some(&u.user_id),
+        &u.email,
+        audit::USER_ENABLE,
+        Some("user"),
+        Some(&user_id),
+        json!({"email": person.email}),
+        Some(&u.ip),
+    )
+    .await?;
+    tx.commit().await?;
+    Ok(Json(json!({
+        "id": person.id,
+        "email": person.email,
+        "status": "active",
+    }))
+    .into_response())
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct AcceptBody {
+    token: String,
+    password: String,
+}
+
+async fn accept_rate_limited(s: &AppState, ip: &str) -> Result<(), ApiError> {
+    let subject = auth::hash_token(&format!("invite-accept-ip:{ip}"));
+    let since = (chrono::Utc::now() - chrono::Duration::minutes(1)).to_rfc3339();
+    let failures: i64 = sqlx::query_scalar(
+        "SELECT COUNT(*) FROM rate_limit_events \
+         WHERE subject_hash = ? AND action = 'invite_accept' \
+           AND outcome = 'blocked' AND occurred_at > ?",
+    )
+    .bind(&subject)
+    .bind(&since)
+    .fetch_one(&s.pool)
+    .await?;
+    if failures >= MAX_ACCEPT_FAILURES_PER_MINUTE {
+        return Err(ApiError(StatusCode::TOO_MANY_REQUESTS, "too_many_attempts"));
+    }
+    Ok(())
+}
+
+async fn record_accept_failure(s: &AppState, ip: &str) {
+    let subject = auth::hash_token(&format!("invite-accept-ip:{ip}"));
+    let _ = sqlx::query(
+        "INSERT INTO rate_limit_events (id, subject_hash, action, occurred_at, outcome) \
+         VALUES (?, ?, 'invite_accept', ?, 'blocked')",
+    )
+    .bind(uuid::Uuid::new_v4().to_string())
+    .bind(&subject)
+    .bind(auth::now())
+    .execute(&s.pool)
+    .await;
+}
+
+/// Shared accept flow for invite and password reset. The token is
+/// claimed (consumed) before the Stalwart password write, so a
+/// racing second accept can never overwrite the winner's password.
+/// If the Stalwart write fails, the claim is released and the same
+/// link can be retried; a crash in between burns the token and the
+/// admin reissues. Wrong, expired, used, and wrong-purpose tokens
+/// all answer the same 400 `invalid_token`.
+async fn accept(
+    s: &AppState,
+    peer: SocketAddr,
+    headers: &HeaderMap,
+    purpose: &str,
+    body: AcceptBody,
+) -> ApiResult {
+    let ip = client_ip(peer, headers);
+    accept_rate_limited(s, &ip).await?;
+    if body.password.chars().count() < 10 || body.password.len() > 256 {
+        return Err(ApiError(StatusCode::BAD_REQUEST, "weak_password"));
+    }
+    if body.token.is_empty() || body.token.len() > 128 {
+        record_accept_failure(s, &ip).await;
+        return Err(ApiError(StatusCode::BAD_REQUEST, "invalid_token"));
+    }
+    let invite = company_db::load_invite_by_hash(&s.pool, &auth::hash_token(&body.token)).await?;
+    let now = auth::now();
+    let Some(invite) = invite.filter(|i| {
+        i.purpose == purpose
+            && i.used_at.is_none()
+            && i.expires_at > now
+            && ((purpose == "invite" && i.status == "pending")
+                || (purpose == "password_reset" && i.status == "active"))
+            && i.mail_server_account_id.is_some()
+    }) else {
+        record_accept_failure(s, &ip).await;
+        return Err(ApiError(StatusCode::BAD_REQUEST, "invalid_token"));
+    };
+    let account_id = invite.mail_server_account_id.clone().unwrap_or_default();
+    let client = admin_client(s)?;
+
+    // Claim the token first: exactly one accept can pass here.
+    let claim_at = auth::now();
+    {
+        let mut tx = s.pool.begin_with("BEGIN IMMEDIATE").await?;
+        if !company_db::consume_token_tx(&mut tx, &invite.id, &claim_at).await? {
+            record_accept_failure(s, &ip).await;
+            return Err(ApiError(StatusCode::BAD_REQUEST, "invalid_token"));
+        }
+        tx.commit().await?;
+    }
+    if let Err(e) = client
+        .set_account_password(&account_id, &body.password)
+        .await
+    {
+        // Release the claim so the same link can be retried once
+        // the mail server is back. Conditional on our claim stamp,
+        // so a superseding token is never resurrected.
+        let _ =
+            sqlx::query("UPDATE account_invites SET used_at = NULL WHERE id = ? AND used_at = ?")
+                .bind(&invite.id)
+                .bind(&claim_at)
+                .execute(&s.pool)
+                .await;
+        return Err(e.into());
+    }
+
+    let now = auth::now();
+    let mut tx = s.pool.begin_with("BEGIN IMMEDIATE").await?;
+    if purpose == "invite" {
+        company_db::activate_pending_tx(&mut tx, &invite.user_id, &now).await?;
+    } else {
+        company_db::revoke_sessions_tx(&mut tx, &invite.user_id, &now).await?;
+    }
+    audit::record_tx(
+        &mut tx,
+        Some(&invite.user_id),
+        &invite.email,
+        if purpose == "invite" {
+            audit::COMPANY_INVITE_ACCEPT
+        } else {
+            audit::COMPANY_PASSWORD_RESET_ACCEPT
+        },
+        Some("user"),
+        Some(&invite.user_id),
+        json!({"email": invite.email}),
+        Some(&ip),
+    )
+    .await?;
+    tx.commit().await?;
+    Ok(Json(json!({ "accepted": true, "email": invite.email })).into_response())
+}
+
+/// `POST /api/v1/auth/invite/accept`: set the first password.
+/// Public; the token is the credential.
+pub(crate) async fn accept_invite(
+    State(s): S,
+    ConnectInfo(peer): ConnectInfo<SocketAddr>,
+    headers: HeaderMap,
+    Json(body): Json<AcceptBody>,
+) -> ApiResult {
+    accept(&s, peer, &headers, "invite", body).await
+}
+
+/// `POST /api/v1/auth/password-reset/accept`: set a new password and
+/// revoke every old session.
+pub(crate) async fn accept_password_reset(
+    State(s): S,
+    ConnectInfo(peer): ConnectInfo<SocketAddr>,
+    headers: HeaderMap,
+    Json(body): Json<AcceptBody>,
+) -> ApiResult {
+    accept(&s, peer, &headers, "password_reset", body).await
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::Creds;
+    use axum::body::to_bytes;
+    use std::collections::HashMap;
+    use std::sync::{
+        atomic::{AtomicBool, Ordering},
+        Arc, Mutex,
+    };
+    use tokio::{
+        io::{AsyncReadExt, AsyncWriteExt},
+        net::TcpListener,
+        time::{timeout, Duration},
+    };
+
+    #[derive(Default)]
+    struct FakeState {
+        accounts: HashMap<String, serde_json::Value>,
+        names: HashMap<String, String>,
+    }
+
+    struct FakeMgmt {
+        base_url: String,
+        state: Arc<Mutex<FakeState>>,
+        destroy_fails: Arc<AtomicBool>,
+        update_fails: Arc<AtomicBool>,
+        _task: tokio::task::JoinHandle<()>,
+    }
+
+    async fn fake_mgmt() -> FakeMgmt {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let base_url = format!("http://{}", listener.local_addr().unwrap());
+        let state = Arc::new(Mutex::new(FakeState::default()));
+        let destroy_fails = Arc::new(AtomicBool::new(false));
+        let update_fails = Arc::new(AtomicBool::new(false));
+        let (task_state, task_destroy, task_update) =
+            (state.clone(), destroy_fails.clone(), update_fails.clone());
+        let task = tokio::spawn(async move {
+            loop {
+                let Ok(Ok((mut stream, _))) =
+                    timeout(Duration::from_secs(5), listener.accept()).await
+                else {
+                    return;
+                };
+                let mut bytes = Vec::new();
+                let mut chunk = [0u8; 4096];
+                let mut expected: Option<usize> = None;
+                let mut header_end: Option<usize> = None;
+                loop {
+                    let Ok(n) = stream.read(&mut chunk).await else {
+                        return;
+                    };
+                    if n == 0 {
+                        return;
+                    }
+                    bytes.extend_from_slice(&chunk[..n]);
+                    if header_end.is_none() {
+                        if let Some(end) = bytes.windows(4).position(|w| w == b"\r\n\r\n") {
+                            header_end = Some(end);
+                            let headers = String::from_utf8_lossy(&bytes[..end]);
+                            let length = headers
+                                .lines()
+                                .find_map(|line| {
+                                    let (name, value) = line.split_once(':')?;
+                                    name.eq_ignore_ascii_case("content-length")
+                                        .then(|| value.trim().parse::<usize>().ok())
+                                        .flatten()
+                                })
+                                .unwrap_or(0);
+                            expected = Some(end + 4 + length);
+                        }
+                    }
+                    if let Some(end) = expected {
+                        if bytes.len() >= end {
+                            break;
+                        }
+                    }
+                }
+                let end = header_end.unwrap();
+                let body: serde_json::Value =
+                    serde_json::from_slice(&bytes[end + 4..]).unwrap_or(json!(null));
+                let method = body["methodCalls"][0][0].as_str().unwrap_or_default();
+                let args = &body["methodCalls"][0][1];
+                let result = match method {
+                    "x:Domain/get" => json!({"list": [
+                        {"id": "d-x", "name": "x.id", "catchAllAddress": null}
+                    ], "notFound": []}),
+                    "x:Account/get" => {
+                        let id = args["ids"][0].as_str().unwrap_or_default();
+                        let st = task_state.lock().unwrap();
+                        match st.accounts.get(id) {
+                            Some(acct) => json!({"list": [{
+                                "id": id,
+                                "quotas": acct["quotas"].clone(),
+                            }], "notFound": []}),
+                            None => json!({"list": [], "notFound": [id]}),
+                        }
+                    }
+                    "x:Account/set" => {
+                        let mut st = task_state.lock().unwrap();
+                        if let Some(create) = args["create"]["new"].as_object() {
+                            let name = create["name"].as_str().unwrap_or_default().to_string();
+                            match st.names.entry(name.clone()) {
+                                std::collections::hash_map::Entry::Occupied(_) => {
+                                    json!({"created": {}, "notCreated": {"new": {
+                                        "type": "invalidProperties",
+                                        "description": "address already exists"}}})
+                                }
+                                std::collections::hash_map::Entry::Vacant(slot) => {
+                                    let id = format!("acct-{name}");
+                                    slot.insert(id.clone());
+                                    st.accounts.insert(
+                                        id.clone(),
+                                        serde_json::Value::Object(create.clone()),
+                                    );
+                                    json!({"created": {"new": {"id": id}}, "notCreated": {}})
+                                }
+                            }
+                        } else if let Some(destroy) = args["destroy"].as_array() {
+                            if task_destroy.load(Ordering::SeqCst) {
+                                json!({"destroyed": [], "notDestroyed": {
+                                    destroy[0].as_str().unwrap_or_default(): {"type": "forbidden"}}})
+                            } else {
+                                let mut destroyed = Vec::new();
+                                for id in destroy {
+                                    if let Some(id) = id.as_str() {
+                                        st.accounts.remove(id);
+                                        st.names.retain(|_, v| v != id);
+                                        destroyed.push(json!(id));
+                                    }
+                                }
+                                json!({"destroyed": destroyed, "notDestroyed": {}})
+                            }
+                        } else if let Some(update) = args["update"].as_object() {
+                            if task_update.load(Ordering::SeqCst) {
+                                json!({"updated": {}, "notUpdated": {
+                                    update.keys().next().cloned().unwrap_or_default():
+                                        {"type": "forbidden"}}})
+                            } else {
+                                for (id, patch) in update {
+                                    if let Some(acct) = st.accounts.get_mut(id) {
+                                        for (k, v) in patch.as_object().unwrap() {
+                                            acct[k] = v.clone();
+                                        }
+                                    }
+                                }
+                                json!({"updated": {}, "notUpdated": {}})
+                            }
+                        } else {
+                            json!({})
+                        }
+                    }
+                    _ => json!({}),
+                };
+                let payload = serde_json::to_vec(&json!({
+                    "methodResponses": [[method, result, "c"]]
+                }))
+                .unwrap();
+                let response = format!(
+                    "HTTP/1.1 200 OK\r\ncontent-type: application/json\r\ncontent-length: {}\r\nconnection: close\r\n\r\n",
+                    payload.len()
+                );
+                let _ = stream.write_all(response.as_bytes()).await;
+                let _ = stream.write_all(&payload).await;
+                let _ = stream.flush().await;
+            }
+        });
+        FakeMgmt {
+            base_url,
+            state,
+            destroy_fails,
+            update_fails,
+            _task: task,
+        }
+    }
+
+    fn admin_pass() -> String {
+        ["admin-", "pass"].concat()
+    }
+
+    async fn test_state(fake: &FakeMgmt) -> Arc<AppState> {
+        let pool = iris_database::init_pool("sqlite::memory:").await.unwrap();
+        for (id, email, role, status) in [
+            ("u-owner", "owner@x.id", "owner", "active"),
+            ("u-admin", "admin@x.id", "admin", "active"),
+            ("u-member", "member@x.id", "member", "active"),
+        ] {
+            sqlx::query(
+                "INSERT INTO app_users (id,email,display_name,role,status,created_at,updated_at) \
+                 VALUES (?,?,?,?,?,'2026-01-01T00:00:00Z','2026-01-01T00:00:00Z')",
+            )
+            .bind(id)
+            .bind(email)
+            .bind(id)
+            .bind(role)
+            .bind(status)
+            .execute(&pool)
+            .await
+            .unwrap();
+            sqlx::query(
+                "INSERT INTO permanent_mailboxes (id,user_id,email_address,mail_server_account_id,status,quota_bytes,created_at,updated_at) \
+                 VALUES (?,?,?,?, 'active', 1073741824, '2026-01-01T00:00:00Z','2026-01-01T00:00:00Z')",
+            )
+            .bind(format!("m-{id}"))
+            .bind(id)
+            .bind(email)
+            .bind(format!("acct-{id}"))
+            .execute(&pool)
+            .await
+            .unwrap();
+        }
+        Arc::new(AppState {
+            pool,
+            organize_lock: tokio::sync::Mutex::new(()),
+            jmap: iris_mail::JmapClient::new("http://127.0.0.1:9".into()),
+            http: reqwest::Client::new(),
+            relay: None,
+            registry: tokio::sync::RwLock::new(crate::integration_apps::default_registry()),
+            html_bodies: crate::html_body::HtmlBodyStore::new(),
+            mail_watch: crate::notify::MailWatch::from_limits(),
+            config: iris_config::Config {
+                env: "test".into(),
+                host: "127.0.0.1".into(),
+                port: 8000,
+                database_url: "sqlite::memory:".into(),
+                session_secret: "test-secret".into(),
+                turnstile_secret_key: String::new(),
+                turnstile_hostnames: Vec::new(),
+                turnstile_siteverify_url: String::new(),
+                stalwart_api_url: "http://127.0.0.1:9".into(),
+                stalwart_management_url: fake.base_url.clone(),
+                stalwart_admin_user: "admin".into(),
+                stalwart_admin_password: admin_pass(),
+                heartbeat_mailbox_user: String::new(),
+                heartbeat_mailbox_password: String::new(),
+                temp_inbox_domain: "example.test".into(),
+                temp_inbox_default_expiry_hours: 1,
+                temp_inbox_mail_user: String::new(),
+                temp_inbox_mail_password: String::new(),
+                send_local_domains: vec![],
+                send_external: false,
+                resend_api_key: String::new(),
+                brevo_api_key: String::new(),
+                integration_email_from: "no-reply@example.com".into(),
+                integration_email_enabled: false,
+                password_reset_service_token: String::new(),
+                password_reset_email_from: String::new(),
+                password_reset_email_to: String::new(),
+                password_reset_public_origin: String::new(),
+                resend_api_url: String::new(),
+                brevo_api_url: String::new(),
+                mail_content_origin: String::new(),
+                admin_emails: vec![],
+            },
+        })
+    }
+
+    fn actor(id: &str, email: &str, role: &str) -> CurrentUser {
+        CurrentUser {
+            user_id: id.into(),
+            email: email.into(),
+            role: role.into(),
+            creds: Creds {
+                user: email.into(),
+                pass: "app".into(),
+            },
+            session_id: "sess".into(),
+            session_token: "tok".into(),
+            ip: "127.0.0.1".into(),
+            mailbox_creds: vec![],
+        }
+    }
+
+    fn owner() -> CurrentUser {
+        actor("u-owner", "owner@x.id", "owner")
+    }
+    fn admin() -> CurrentUser {
+        actor("u-admin", "admin@x.id", "admin")
+    }
+    fn member() -> CurrentUser {
+        actor("u-member", "member@x.id", "member")
+    }
+
+    async fn body_json(resp: axum::response::Response) -> serde_json::Value {
+        let bytes = to_bytes(resp.into_body(), usize::MAX).await.unwrap();
+        serde_json::from_slice(&bytes).unwrap()
+    }
+
+    fn create_body(email: &str, role: &str) -> CreatePersonBody {
+        CreatePersonBody {
+            display_name: "New Person".into(),
+            email: email.into(),
+            role: role.into(),
+            quota_bytes: Some(2 * 1024 * 1024 * 1024),
+        }
+    }
+
+    fn peer() -> ConnectInfo<SocketAddr> {
+        ConnectInfo(SocketAddr::from(([127, 0, 0, 1], 12345)))
+    }
+
+    async fn create_alice(s: &Arc<AppState>) -> serde_json::Value {
+        let resp = create_person(
+            State(s.clone()),
+            Extension(owner()),
+            Json(create_body("alice@x.id", "member")),
+        )
+        .await
+        .unwrap();
+        assert_eq!(resp.status(), StatusCode::CREATED);
+        body_json(resp).await
+    }
+
+    #[tokio::test]
+    async fn create_invite_accept_single_use_and_audit_has_no_secrets() {
+        let fake = fake_mgmt().await;
+        let s = test_state(&fake).await;
+        let created = create_alice(&s).await;
+        assert_eq!(created["status"], "pending");
+        let token = created["invite_token"].as_str().unwrap().to_string();
+        let user_id = created["id"].as_str().unwrap().to_string();
+
+        // Pending mirror, hash-only token storage.
+        let (status, hash): (String, String) = sqlx::query_as(
+            "SELECT u.status, i.token_hash FROM app_users u \
+             JOIN account_invites i ON i.user_id = u.id WHERE u.id = ?",
+        )
+        .bind(&user_id)
+        .fetch_one(&s.pool)
+        .await
+        .unwrap();
+        assert_eq!(status, "pending");
+        assert_eq!(hash, auth::hash_token(&token));
+        assert_ne!(hash, token);
+
+        // Wrong token rejected generically.
+        let err = accept_invite(
+            State(s.clone()),
+            peer(),
+            HeaderMap::new(),
+            Json(AcceptBody {
+                token: "wrong-token".into(),
+                password: "correct horse battery".into(),
+            }),
+        )
+        .await
+        .unwrap_err();
+        assert_eq!((err.0, err.1), (StatusCode::BAD_REQUEST, "invalid_token"));
+
+        // Accept sets the Stalwart password and activates.
+        let resp = accept_invite(
+            State(s.clone()),
+            peer(),
+            HeaderMap::new(),
+            Json(AcceptBody {
+                token: token.clone(),
+                password: "correct horse battery".into(),
+            }),
+        )
+        .await
+        .unwrap();
+        assert_eq!(resp.status(), StatusCode::OK);
+        let person = company_db::load_person(&s.pool, &user_id)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(person.status, "active");
+        {
+            let st = fake.state.lock().unwrap();
+            let acct = &st.accounts["acct-alice"];
+            assert_eq!(
+                acct["credentials"]["0"]["secret"], "correct horse battery",
+                "accept must replace the random initial password"
+            );
+            assert_eq!(acct["quotas"]["maxDiskQuota"], 2 * 1024 * 1024 * 1024i64);
+        }
+
+        // Single use: the same link is dead now.
+        let err = accept_invite(
+            State(s.clone()),
+            peer(),
+            HeaderMap::new(),
+            Json(AcceptBody {
+                token: token.clone(),
+                password: "another password here".into(),
+            }),
+        )
+        .await
+        .unwrap_err();
+        assert_eq!(err.1, "invalid_token");
+
+        // Audit holds neither token nor password.
+        let details: Vec<String> = sqlx::query_scalar("SELECT detail FROM audit_events")
+            .fetch_all(&s.pool)
+            .await
+            .unwrap();
+        assert!(!details.is_empty());
+        for d in &details {
+            assert!(!d.contains(&token), "audit leaked token: {d}");
+            assert!(!d.contains("correct horse"), "audit leaked password: {d}");
+        }
+    }
+
+    #[tokio::test]
+    async fn create_rejects_unknown_domain_taken_and_role_escalation() {
+        let fake = fake_mgmt().await;
+        let s = test_state(&fake).await;
+
+        let err = create_person(
+            State(s.clone()),
+            Extension(owner()),
+            Json(create_body("alice@nope.id", "member")),
+        )
+        .await
+        .unwrap_err();
+        assert_eq!(
+            (err.0, err.1),
+            (StatusCode::UNPROCESSABLE_ENTITY, "unknown_domain")
+        );
+
+        // Mirror-taken address.
+        let err = create_person(
+            State(s.clone()),
+            Extension(owner()),
+            Json(create_body("member@x.id", "member")),
+        )
+        .await
+        .unwrap_err();
+        assert_eq!((err.0, err.1), (StatusCode::CONFLICT, "address_taken"));
+
+        // Stalwart-taken address with no mirror.
+        {
+            let mut st = fake.state.lock().unwrap();
+            st.names.insert("ghost".into(), "acct-ghost".into());
+            st.accounts.insert("acct-ghost".into(), json!({}));
+        }
+        let err = create_person(
+            State(s.clone()),
+            Extension(owner()),
+            Json(create_body("ghost@x.id", "member")),
+        )
+        .await
+        .unwrap_err();
+        assert_eq!((err.0, err.1), (StatusCode::CONFLICT, "address_taken"));
+
+        // Admin cannot create admin/owner; member cannot create at all.
+        for role in ["admin", "owner"] {
+            let err = create_person(
+                State(s.clone()),
+                Extension(admin()),
+                Json(create_body("peer@x.id", role)),
+            )
+            .await
+            .unwrap_err();
+            assert_eq!(err.0, StatusCode::FORBIDDEN, "admin creating {role}");
+        }
+        let err = create_person(
+            State(s.clone()),
+            Extension(member()),
+            Json(create_body("peer@x.id", "member")),
+        )
+        .await
+        .unwrap_err();
+        assert_eq!(err.0, StatusCode::FORBIDDEN);
+
+        // Admin creating a member works.
+        let resp = create_person(
+            State(s.clone()),
+            Extension(admin()),
+            Json(create_body("peer@x.id", "member")),
+        )
+        .await
+        .unwrap();
+        assert_eq!(resp.status(), StatusCode::CREATED);
+    }
+
+    #[tokio::test]
+    async fn admin_cannot_act_on_owner_or_peer_admin() {
+        let fake = fake_mgmt().await;
+        let s = test_state(&fake).await;
+        for target in ["u-owner", "u-admin"] {
+            let err =
+                issue_password_reset(State(s.clone()), Extension(admin()), Path(target.into()))
+                    .await
+                    .unwrap_err();
+            assert_eq!(err.0, StatusCode::FORBIDDEN, "reset {target}");
+            let err = disable_person(State(s.clone()), Extension(admin()), Path(target.into()))
+                .await
+                .unwrap_err();
+            // Disabling yourself is the self guard; disabling the
+            // owner is the role guard. Both refuse.
+            let want = if target == "u-admin" {
+                StatusCode::CONFLICT
+            } else {
+                StatusCode::FORBIDDEN
+            };
+            assert_eq!(err.0, want, "disable {target}");
+            let err = set_quota(
+                State(s.clone()),
+                Extension(admin()),
+                Path(target.into()),
+                Json(SetQuotaBody { quota_bytes: 1024 }),
+            )
+            .await
+            .unwrap_err();
+            assert_eq!(err.0, StatusCode::FORBIDDEN, "quota {target}");
+        }
+        // Member cannot act on anyone.
+        let err = disable_person(
+            State(s.clone()),
+            Extension(member()),
+            Path("u-member".into()),
+        )
+        .await
+        .unwrap_err();
+        assert_eq!(err.0, StatusCode::FORBIDDEN);
+    }
+
+    #[tokio::test]
+    async fn reissue_supersedes_and_expired_token_rejected() {
+        let fake = fake_mgmt().await;
+        let s = test_state(&fake).await;
+        let created = create_alice(&s).await;
+        let user_id = created["id"].as_str().unwrap().to_string();
+        let old_token = created["invite_token"].as_str().unwrap().to_string();
+
+        let resp = reissue_invite(State(s.clone()), Extension(owner()), Path(user_id.clone()))
+            .await
+            .unwrap();
+        let reissued = body_json(resp).await;
+        let new_token = reissued["invite_token"].as_str().unwrap().to_string();
+        assert_ne!(old_token, new_token);
+
+        let err = accept_invite(
+            State(s.clone()),
+            peer(),
+            HeaderMap::new(),
+            Json(AcceptBody {
+                token: old_token,
+                password: "correct horse battery".into(),
+            }),
+        )
+        .await
+        .unwrap_err();
+        assert_eq!(err.1, "invalid_token", "superseded link must be dead");
+
+        // Expire the live token: accept rejects it too.
+        sqlx::query(
+            "UPDATE account_invites SET expires_at = '2020-01-01T00:00:00Z' WHERE used_at IS NULL",
+        )
+        .execute(&s.pool)
+        .await
+        .unwrap();
+        let err = accept_invite(
+            State(s.clone()),
+            peer(),
+            HeaderMap::new(),
+            Json(AcceptBody {
+                token: new_token,
+                password: "correct horse battery".into(),
+            }),
+        )
+        .await
+        .unwrap_err();
+        assert_eq!(err.1, "invalid_token", "expired link must be dead");
+    }
+
+    #[tokio::test]
+    async fn reset_accept_revokes_sessions_and_quota_reads_back() {
+        let fake = fake_mgmt().await;
+        let s = test_state(&fake).await;
+        sqlx::query(
+            "INSERT INTO auth_sessions (id,user_id,token_hash,expires_at,created_at) \
+             VALUES ('sess-member','u-member','h','2030-01-01T00:00:00Z','2026-01-01T00:00:00Z')",
+        )
+        .execute(&s.pool)
+        .await
+        .unwrap();
+        // Fake account for the seeded member mailbox.
+        {
+            let mut st = fake.state.lock().unwrap();
+            st.accounts.insert(
+                "acct-u-member".into(),
+                json!({"quotas": {"maxDiskQuota": 1073741824}}),
+            );
+        }
+
+        let resp = issue_password_reset(
+            State(s.clone()),
+            Extension(admin()),
+            Path("u-member".into()),
+        )
+        .await
+        .unwrap();
+        let issued = body_json(resp).await;
+        let token = issued["reset_token"].as_str().unwrap().to_string();
+
+        let resp = accept_password_reset(
+            State(s.clone()),
+            peer(),
+            HeaderMap::new(),
+            Json(AcceptBody {
+                token,
+                password: "brand new password".into(),
+            }),
+        )
+        .await
+        .unwrap();
+        assert_eq!(resp.status(), StatusCode::OK);
+        let revoked: Option<String> =
+            sqlx::query_scalar("SELECT revoked_at FROM auth_sessions WHERE id = 'sess-member'")
+                .fetch_one(&s.pool)
+                .await
+                .unwrap();
+        assert!(revoked.is_some(), "reset must revoke old sessions");
+
+        let resp = set_quota(
+            State(s.clone()),
+            Extension(admin()),
+            Path("u-member".into()),
+            Json(SetQuotaBody {
+                quota_bytes: 5 * 1024 * 1024 * 1024,
+            }),
+        )
+        .await
+        .unwrap();
+        let quota = body_json(resp).await;
+        assert_eq!(quota["quota_bytes"], 5 * 1024 * 1024 * 1024i64);
+        let person = company_db::load_person(&s.pool, "u-member")
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(person.quota_bytes, Some(5 * 1024 * 1024 * 1024));
+    }
+
+    #[tokio::test]
+    async fn disable_revokes_sessions_enable_restores_last_owner_guard() {
+        let fake = fake_mgmt().await;
+        let s = test_state(&fake).await;
+        sqlx::query(
+            "INSERT INTO auth_sessions (id,user_id,token_hash,expires_at,created_at) \
+             VALUES ('sess-member','u-member','h','2030-01-01T00:00:00Z','2026-01-01T00:00:00Z')",
+        )
+        .execute(&s.pool)
+        .await
+        .unwrap();
+
+        // Owner cannot disable themselves; the only owner cannot be
+        // disabled by anyone (admin is already forbidden above).
+        let err = disable_person(State(s.clone()), Extension(owner()), Path("u-owner".into()))
+            .await
+            .unwrap_err();
+        assert_eq!(err.1, "cannot_disable_self");
+
+        let resp = disable_person(
+            State(s.clone()),
+            Extension(admin()),
+            Path("u-member".into()),
+        )
+        .await
+        .unwrap();
+        assert_eq!(body_json(resp).await["status"], "disabled");
+        let revoked: Option<String> =
+            sqlx::query_scalar("SELECT revoked_at FROM auth_sessions WHERE id = 'sess-member'")
+                .fetch_one(&s.pool)
+                .await
+                .unwrap();
+        assert!(revoked.is_some(), "disable must revoke sessions");
+
+        let resp = enable_person(
+            State(s.clone()),
+            Extension(admin()),
+            Path("u-member".into()),
+        )
+        .await
+        .unwrap();
+        assert_eq!(body_json(resp).await["status"], "active");
+    }
+
+    #[tokio::test]
+    async fn mirror_failure_compensates_and_orphan_is_audited() {
+        let fake = fake_mgmt().await;
+        let s = test_state(&fake).await;
+        // Force the mirror insert to fail for one address.
+        sqlx::query(
+            "CREATE TRIGGER fail_mirror BEFORE INSERT ON app_users \
+             WHEN NEW.email = 'boom@x.id' \
+             BEGIN SELECT RAISE(ABORT, 'forced mirror failure'); END",
+        )
+        .execute(&s.pool)
+        .await
+        .unwrap();
+
+        let err = create_person(
+            State(s.clone()),
+            Extension(owner()),
+            Json(create_body("boom@x.id", "member")),
+        )
+        .await
+        .unwrap_err();
+        assert_eq!(err.0, StatusCode::INTERNAL_SERVER_ERROR);
+        assert!(
+            !fake
+                .state
+                .lock()
+                .unwrap()
+                .accounts
+                .contains_key("acct-boom"),
+            "compensation must destroy the Stalwart account"
+        );
+
+        // Now compensation itself fails: the orphan is audited.
+        fake.destroy_fails.store(true, Ordering::SeqCst);
+        let err = create_person(
+            State(s.clone()),
+            Extension(owner()),
+            Json(create_body("boom@x.id", "member")),
+        )
+        .await
+        .unwrap_err();
+        assert_eq!(err.0, StatusCode::INTERNAL_SERVER_ERROR);
+        assert!(
+            fake.state
+                .lock()
+                .unwrap()
+                .accounts
+                .contains_key("acct-boom"),
+            "failed compensation leaves the orphan account"
+        );
+        let orphans: i64 = sqlx::query_scalar(
+            "SELECT COUNT(*) FROM audit_events WHERE action = 'company.account_orphan'",
+        )
+        .fetch_one(&s.pool)
+        .await
+        .unwrap();
+        assert_eq!(orphans, 1);
+    }
+
+    #[tokio::test]
+    async fn accept_failures_rate_limited_and_weak_password_rejected() {
+        let fake = fake_mgmt().await;
+        let s = test_state(&fake).await;
+        let created = create_alice(&s).await;
+        let token = created["invite_token"].as_str().unwrap().to_string();
+
+        let err = accept_invite(
+            State(s.clone()),
+            peer(),
+            HeaderMap::new(),
+            Json(AcceptBody {
+                token: token.clone(),
+                password: "short".into(),
+            }),
+        )
+        .await
+        .unwrap_err();
+        assert_eq!(err.1, "weak_password");
+
+        for _ in 0..MAX_ACCEPT_FAILURES_PER_MINUTE {
+            let err = accept_invite(
+                State(s.clone()),
+                peer(),
+                HeaderMap::new(),
+                Json(AcceptBody {
+                    token: "wrong".into(),
+                    password: "correct horse battery".into(),
+                }),
+            )
+            .await
+            .unwrap_err();
+            assert_eq!(err.1, "invalid_token");
+        }
+        let err = accept_invite(
+            State(s.clone()),
+            peer(),
+            HeaderMap::new(),
+            Json(AcceptBody {
+                token,
+                password: "correct horse battery".into(),
+            }),
+        )
+        .await
+        .unwrap_err();
+        assert_eq!(
+            (err.0, err.1),
+            (StatusCode::TOO_MANY_REQUESTS, "too_many_attempts")
+        );
+    }
+
+    #[tokio::test]
+    async fn stalwart_failure_on_accept_releases_token_for_retry() {
+        let fake = fake_mgmt().await;
+        let s = test_state(&fake).await;
+        let created = create_alice(&s).await;
+        let token = created["invite_token"].as_str().unwrap().to_string();
+
+        fake.update_fails.store(true, Ordering::SeqCst);
+        let err = accept_invite(
+            State(s.clone()),
+            peer(),
+            HeaderMap::new(),
+            Json(AcceptBody {
+                token: token.clone(),
+                password: "correct horse battery".into(),
+            }),
+        )
+        .await
+        .unwrap_err();
+        assert_eq!(err.0, StatusCode::BAD_GATEWAY);
+
+        fake.update_fails.store(false, Ordering::SeqCst);
+        let resp = accept_invite(
+            State(s.clone()),
+            peer(),
+            HeaderMap::new(),
+            Json(AcceptBody {
+                token,
+                password: "correct horse battery".into(),
+            }),
+        )
+        .await
+        .unwrap();
+        assert_eq!(resp.status(), StatusCode::OK, "released token must retry");
+    }
+}

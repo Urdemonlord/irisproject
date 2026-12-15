@@ -22,6 +22,14 @@ A self-hosted email platform combining permanent mailboxes and temporary inboxes
   see People, quotas, delivery status, and an audit trail of logins,
   sends, role changes, and admin actions; only the owner can change
   roles, and the last active owner cannot be demoted or disabled.
+  Owner and admin create company users from Admin, People: the new
+  mailbox starts pending with a random password nobody sees, and the
+  person sets their own password through a one-time invite link
+  (72 hours; reset links live 1 hour). Admins create and manage
+  members only. Quota, disable, and enable live on the same page.
+  Disable is an IRIS lockout with session revocation; Stalwart has
+  no account suspend field, so direct IMAP/JMAP login still works
+  while a user is disabled.
 - **Temporary inboxes** — anonymous, receive-only addresses that live 1 hour,
   no sign-up. Web UI: `/#/temp`.
 - **Transactional email API** — scoped API keys let your own apps send
@@ -172,6 +180,39 @@ DELETE /api/v1/mailboxes/:mb/filters/:id
 
 Limits: 50 labels, 50 custom folders and 50 filters per mailbox.
 
+## Company people
+
+Owner and admin manage company users in Admin, People (`#/admin`).
+Creating a person makes the Stalwart account with a random password
+nobody sees, mirrors it as `pending`, and returns a one-time invite
+token for the admin to copy as a link (`/#/invite?token=...`, 72
+hours). The invitee sets their own password; only then can they sign
+in. Reset links (`/#/reset-password?token=...`) live 1 hour, and
+accepting one revokes every old session and removes app passwords.
+Only token hashes are stored. Admins create and manage members only;
+the owner manages everyone and is the only role changer.
+
+```text
+GET   /api/v1/company/people?q=&limit=&offset=   -> directory page (owner/admin)
+POST  /api/v1/company/people                     {display_name, email, role, quota_bytes?}
+                                                 -> 201 {..., invite_token, invite_expires_at}
+                                                    409 address_taken, 422 unknown_domain
+POST  /api/v1/company/people/:id/invite          -> reissue invite (pending only)
+POST  /api/v1/company/people/:id/password-reset  -> reset link (active only)
+PATCH /api/v1/company/people/:id/quota           {quota_bytes} -> read-back quota
+PATCH /api/v1/company/people/:id/role            {role} (owner only)
+POST  /api/v1/company/people/:id/disable         -> IRIS lockout + session revoke
+POST  /api/v1/company/people/:id/enable
+POST  /api/v1/auth/invite/accept                 {token, password} (public)
+POST  /api/v1/auth/password-reset/accept         {token, password} (public)
+```
+
+Accept endpoints answer one generic 400 `invalid_token` for wrong,
+expired, used, and wrong-purpose tokens, and cap failures at
+5/minute/IP like login. Provisioning needs the Stalwart admin
+credential below; without it these endpoints answer 503
+`company_unavailable`.
+
 ## Configuration
 
 Every variable in [`.env.example`](.env.example) is read by the code
@@ -188,7 +229,7 @@ Every variable in [`.env.example`](.env.example) is read by the code
 | `TURNSTILE_HOSTNAMES` | (empty) | Comma-separated frontend hostnames a Turnstile token must have been minted on (e.g. `mail.example.com`); while the secret is set, an empty list rejects every login. Loopback hostnames (`localhost`, `127.0.0.1`, `::1`) are rejected at startup in production (allowed outside production, for localhost testing) |
 | `STALWART_API_URL` | `http://localhost:8092` | JMAP API, loopback only |
 | `STALWART_MANAGEMENT_URL` | `http://127.0.0.1:8080` | Stalwart management (JMAP) API, loopback only — the alias and catch-all endpoints talk here, never to `STALWART_API_URL` |
-| `STALWART_ADMIN_USER`, `STALWART_ADMIN_PASSWORD` | (empty) | Stalwart admin credential for the management API (alias and catch-all changes). The account must hold `sysAccountGet`, `sysAccountUpdate`, `sysDomainGet` and `sysDomainUpdate`, and every permission of the accounts it changes (a System Administrator role account). While either is empty, the alias and catch-all endpoints answer 503 `aliases_unavailable` |
+| `STALWART_ADMIN_USER`, `STALWART_ADMIN_PASSWORD` | (empty) | Stalwart admin credential for the management API (alias and catch-all changes, company user provisioning). The account must hold `sysAccountGet`, `sysAccountCreate`, `sysAccountUpdate`, `sysAccountDestroy`, `sysDomainGet` and `sysDomainUpdate`, and every permission of the accounts it changes (a System Administrator role account). While either is empty, alias and catch-all answer 503 `aliases_unavailable` and company provisioning answers 503 `company_unavailable` |
 | `TEMP_INBOX_DOMAIN` | `inbox.example.com` | Domain for temporary addresses; needs a catch-all mailbox |
 | `TEMP_INBOX_DEFAULT_EXPIRY_HOURS` | `1` | Temp inbox lifetime |
 | `TEMP_INBOX_MAIL_USER`, `TEMP_INBOX_MAIL_PASSWORD` | (empty) | Catch-all mailbox credentials |
