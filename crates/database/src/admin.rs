@@ -299,35 +299,6 @@ pub async fn set_user_status_cond(
     Ok(updated.rows_affected() > 0)
 }
 
-/// Change a user's company role, but only from the expected old
-/// role. Demoting the last active owner is refused in the same
-/// statement (see `set_user_status_cond` for why the guard lives
-/// in the UPDATE). Returns `false` when the row is gone, already
-/// in another role, or protected as the last active owner; the
-/// orchestrator reloads to tell those apart.
-pub async fn set_user_role_cond(
-    pool: &SqlitePool,
-    id: &str,
-    from: &str,
-    to: &str,
-    now: &str,
-) -> Result<bool, SqlxError> {
-    let updated = sqlx::query(
-        "UPDATE app_users SET role=?, updated_at=? WHERE id=? AND role=? \
-         AND NOT (role='owner' AND status='active' AND ?<>'owner' \
-                  AND (SELECT COUNT(*) FROM app_users \
-                       WHERE role='owner' AND status='active') <= 1)",
-    )
-    .bind(to)
-    .bind(now)
-    .bind(id)
-    .bind(from)
-    .bind(to)
-    .execute(pool)
-    .await?;
-    Ok(updated.rows_affected() > 0)
-}
-
 /// Transaction version of `load_user_status`.
 pub async fn load_user_status_tx(
     tx: &mut SqliteTx<'_>,
@@ -339,8 +310,14 @@ pub async fn load_user_status_tx(
         .await
 }
 
-/// Transaction version of `set_user_role_cond`, so the audit row
-/// commits or rolls back with the role change.
+/// Change a user's company role, but only from the expected old
+/// role. Demoting the last active owner is refused in the same
+/// statement (see `set_user_status_cond` for why the guard lives
+/// in the UPDATE). Returns `false` when the row is gone, already
+/// in another role, or protected as the last active owner; the
+/// orchestrator reloads to tell those apart. Runs in the caller's
+/// transaction, so the audit row commits or rolls back with the
+/// role change.
 pub async fn set_user_role_cond_tx(
     tx: &mut SqliteTx<'_>,
     id: &str,
