@@ -215,10 +215,15 @@ works as webmail + local mail, not as a public mail server. See
 ## After install
 
 - Webmail: `https://mail.<domain>`, log in as the admin email.
-- Admin dashboard: sign in, then open Admin in the sidebar. It can
+- Admin dashboard: sign in as the admin email, then open Admin in
+  the sidebar. While no active owner exists, the first listed email
+  to sign in, or to use an already-live pre-upgrade session, becomes
+  the company owner once; upgrading does not require a relogin.
+  Other listed emails keep their database role until the owner
+  promotes them in Admin, People. The owner can manage People roles,
   disable or enable users, revoke sessions and integration keys, and
-  delete temp inboxes. Set who is an admin in `/etc/iris/iris.env`
-  (`IRIS_ADMIN_EMAILS`, comma-separated), then restart `iris-api`.
+  delete temp inboxes. Editing `IRIS_ADMIN_EMAILS` after bootstrap
+  changes nothing.
 - More mailboxes: create them in the Stalwart admin UI, or over JMAP.
   IRIS logs in with any Stalwart account on your domain.
 - Temp inbox: anyone can open `https://mail.<domain>/#/temp` and get an
@@ -227,9 +232,21 @@ works as webmail + local mail, not as a public mail server. See
 
 ## Upgrade
 
-Install the new `.deb`. It replaces the binaries and the web app and
-restarts the services. `/etc/iris`, `/var/lib/iris` and
-`/var/lib/stalwart` are kept, so accounts, mail and settings survive.
+Back up `/var/lib/iris` first. Install the new `.deb`. It replaces the
+binaries and the web app and restarts the services. `/etc/iris`,
+`/var/lib/iris` and `/var/lib/stalwart` are kept, so accounts, mail and
+settings survive.
+
+If startup reports a new foreign-key violation after a migration, stop
+IRIS and keep the failed database copy. The failure is stored in the
+`iris_migration_fk_guard` table, so every restart keeps failing until
+the damage is repaired; restarting alone does not clear it, and the
+guard row must not be deleted by hand. Restore the pre-upgrade backup,
+or repair the orphan rows named by `PRAGMA foreign_key_check` in a copy
+first, verify the copy shows no violations beyond the stored baseline,
+then replace the database and restart. The guard clears itself only
+after a passing startup check. Orphan rows that already existed before
+the upgrade are part of the baseline and do not block restarts.
 
 ```sh
 sudo dpkg -i iris-mail-stack_0.5.0_amd64.deb

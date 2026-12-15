@@ -18,7 +18,7 @@
 //!
 //! The admin credential is optional: while `STALWART_ADMIN_USER` /
 //! `STALWART_ADMIN_PASSWORD` are unset, every endpoint here answers
-//! 503 `aliases_unavailable` (fail closed, like `IRIS_ADMIN_EMAILS`).
+//! 503 `aliases_unavailable` (fail closed).
 //! Alias writes are serialized with `organize_lock`: the alias list is
 //! read, modified and written back whole, so two concurrent IRIS
 //! requests must not interleave a read-modify-write. That lock cannot
@@ -181,7 +181,7 @@ fn catch_all_json(domain: &str, target: Option<&str>) -> serde_json::Value {
 /// active mailboxes otherwise. Sorted by name.
 pub(crate) async fn list_domains(State(s): S, Extension(u): Extension<CurrentUser>) -> ApiResult {
     let admin = admin_client(&s)?;
-    let mut names: Vec<String> = if iris_config::is_admin_email(&s.config.admin_emails, &u.email) {
+    let mut names: Vec<String> = if u.is_admin() {
         admin
             .list_domains()
             .await?
@@ -221,7 +221,7 @@ pub(crate) async fn list_catch_alls(
     Extension(u): Extension<CurrentUser>,
 ) -> ApiResult {
     let admin = admin_client(&s)?;
-    let is_admin = iris_config::is_admin_email(&s.config.admin_emails, &u.email);
+    let is_admin = u.is_admin();
     let mut managed: Vec<String> = if is_admin {
         Vec::new()
     } else {
@@ -883,6 +883,7 @@ mod tests {
         CurrentUser {
             user_id: "u1".into(),
             email: "me@x.id".into(),
+            role: "member".into(),
             creds: Creds {
                 user: "me@x.id".into(),
                 pass: "app-primary".into(),
@@ -904,6 +905,7 @@ mod tests {
         CurrentUser {
             user_id: "u2".into(),
             email: "other@x.id".into(),
+            role: "member".into(),
             creds: Creds {
                 user: "other@x.id".into(),
                 pass: "app-other".into(),
@@ -1223,6 +1225,7 @@ mod tests {
         let mut admin = user();
         admin.email = "admin@x.id".into();
         admin.user_id = "u-admin".into();
+        admin.role = "admin".into();
         let res = list_domains(State(s.clone()), Extension(admin))
             .await
             .unwrap();
@@ -1427,6 +1430,7 @@ mod tests {
         let mut admin = user();
         admin.email = "admin@x.id".into();
         admin.user_id = "u-admin".into();
+        admin.role = "admin".into();
         let s_admin = app_state(
             s.pool.clone(),
             fake.base_url.clone(),
@@ -1566,6 +1570,7 @@ mod tests {
         let mut admin = user();
         admin.email = "admin@x.id".into();
         admin.user_id = "u-admin".into();
+        admin.role = "admin".into();
         let err = get_catch_all(State(s_admin), Extension(admin), Path("nope.id".into()))
             .await
             .unwrap_err();
@@ -1590,6 +1595,7 @@ mod tests {
         let mut admin = user();
         admin.email = "admin@x.id".into();
         admin.user_id = "u-admin".into();
+        admin.role = "admin".into();
         let res = list_catch_alls(State(s.clone()), Extension(admin))
             .await
             .unwrap();

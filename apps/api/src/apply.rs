@@ -442,7 +442,7 @@ pub(crate) async fn delete_alias(
     let Some(row) = row else {
         return Err(ApiError(StatusCode::NOT_FOUND, "not_found"));
     };
-    if row.user_id != u.user_id && !is_admin_email(&s.config.admin_emails, &u.email) {
+    if row.user_id != u.user_id && !u.is_admin() {
         return Err(ApiError(StatusCode::NOT_FOUND, "not_found"));
     }
     // The aggregate the row belongs to: the delete decision is that
@@ -555,13 +555,13 @@ pub(crate) async fn delete_alias(
 }
 
 /// True when the caller may manage `domain`'s catch-all: they own a
-/// mailbox on that domain, or they are on the admin allow-list.
+/// mailbox on that domain, or their company role is owner/admin.
 pub(crate) async fn can_manage_domain(
     s: &AppState,
     u: &CurrentUser,
     domain: &str,
 ) -> Result<bool, ApiError> {
-    if is_admin_email(&s.config.admin_emails, &u.email) {
+    if u.is_admin() {
         return Ok(true);
     }
     let emails = mailbox::active_mailbox_emails(&s.pool, &u.user_id).await?;
@@ -1825,6 +1825,7 @@ async fn deliver_pending_send(s: &AppState, row: &sending_db::PendingSend) -> Re
     let user = CurrentUser {
         user_id: row.user_id.clone(),
         email: row.email.clone(),
+        role: "member".into(),
         creds: Creds {
             user: row.email.clone(),
             pass,
@@ -2676,7 +2677,7 @@ pub(crate) async fn set_user_status(
     } else {
         "user_not_disabled"
     };
-    let Some((email, status)) = admin_db::load_user_status(&s.pool, id).await? else {
+    let Some((email, status, _role)) = admin_db::load_user_status(&s.pool, id).await? else {
         return Err(ApiError(StatusCode::NOT_FOUND, "not_found"));
     };
     if status != from {
@@ -2684,6 +2685,17 @@ pub(crate) async fn set_user_status(
     }
     let now = auth::now();
     if !admin_db::set_user_status_cond(&s.pool, id, from, to, &now).await? {
+        // The conditional write refused. Reload to tell a racing
+        // status change (409 user_not_*) from the last-active-owner
+        // guard (409 last_owner): the guard only fires while the
+        // target is still an active owner.
+        if to == "disabled" {
+            if let Some((_, status, role)) = admin_db::load_user_status(&s.pool, id).await? {
+                if status == "active" && role == "owner" {
+                    return Err(ApiError(StatusCode::CONFLICT, "last_owner"));
+                }
+            }
+        }
         return Err(ApiError(StatusCode::CONFLICT, code));
     }
     audit::record(
@@ -2705,6 +2717,74 @@ pub(crate) async fn set_user_status(
         id: id.to_string(),
         email,
         status: to.to_string(),
+    })
+}
+
+/// What a successful company role change leaves behind.
+pub(crate) struct UpdatedCompanyRole {
+    pub id: String,
+    pub email: String,
+    pub role: String,
+}
+
+/// Change one person's company role, through the apply path. The
+/// handler has already proven the actor is the owner and the role
+/// string is valid, but that proof reads the session snapshot: the
+/// actor is reloaded inside the transaction, so an owner demoted or
+/// disabled after `require_session` is refused with 403 instead of
+/// acting on a stale snapshot. Unknown id answers 404; demoting the
+/// last active owner answers 409 `last_owner`. Setting the role the
+/// person already holds succeeds without an audit row, so a
+/// double submit is harmless. Role write and audit row commit in
+/// one `BEGIN IMMEDIATE` transaction: an audit failure rolls the
+/// role back instead of committing an unaudited change.
+pub(crate) async fn set_company_role(
+    s: &AppState,
+    actor: &CurrentUser,
+    id: &str,
+    to: &str,
+) -> Result<UpdatedCompanyRole, ApiError> {
+    let mut tx = s.pool.begin_with("BEGIN IMMEDIATE").await?;
+    let actor_now = admin_db::load_user_status_tx(&mut tx, &actor.user_id).await?;
+    if !matches!(actor_now, Some((_, ref status, ref role)) if status == "active" && role == "owner")
+    {
+        return Err(ApiError(StatusCode::FORBIDDEN, "forbidden"));
+    }
+    let Some((email, _status, from)) = admin_db::load_user_status_tx(&mut tx, id).await? else {
+        return Err(ApiError(StatusCode::NOT_FOUND, "not_found"));
+    };
+    if from == to {
+        return Ok(UpdatedCompanyRole {
+            id: id.to_string(),
+            email,
+            role: to.to_string(),
+        });
+    }
+    let now = auth::now();
+    if !admin_db::set_user_role_cond_tx(&mut tx, id, &from, to, &now).await? {
+        if let Some((_, now_status, now_role)) = admin_db::load_user_status_tx(&mut tx, id).await? {
+            if now_status == "active" && now_role == "owner" && from == "owner" {
+                return Err(ApiError(StatusCode::CONFLICT, "last_owner"));
+            }
+        }
+        return Err(ApiError(StatusCode::CONFLICT, "role_changed"));
+    }
+    audit::record_tx(
+        &mut tx,
+        Some(&actor.user_id),
+        &actor.email,
+        audit::COMPANY_ROLE_CHANGE,
+        Some("user"),
+        Some(id),
+        json!({"email": email, "from": from, "to": to}),
+        Some(&actor.ip),
+    )
+    .await?;
+    tx.commit().await?;
+    Ok(UpdatedCompanyRole {
+        id: id.to_string(),
+        email,
+        role: to.to_string(),
     })
 }
 
@@ -2782,14 +2862,122 @@ pub(crate) async fn delete_temp_inbox_as_admin(
     })
 }
 
-/// Persist a successful login: upsert the user row, read their id
-/// and status, upsert their primary mailbox, insert the session,
-/// all in one transaction. A disabled account is a failed login,
-/// not an infra error: the check runs inside the transaction
-/// before the mailbox upsert, and the error returns without a
-/// commit, so the dropped transaction rolls everything back (the
-/// caller then destroys the just-minted app password, since the
-/// session row never landed).
+/// Marker key in `app_settings` sealing the one-time owner
+/// bootstrap. Once present, `IRIS_ADMIN_EMAILS` never changes a
+/// role again.
+const OWNER_BOOTSTRAP_MARKER: &str = "company_owner_bootstrap";
+
+/// Run the one-time owner bootstrap inside an open write
+/// transaction and return the user's role afterwards.
+///
+/// Only an *active* owner counts. A disabled or pending owner row
+/// neither seals the marker nor blocks an env email from becoming
+/// the first active owner. While the marker is unsealed:
+/// - if an active owner already exists, seal without changing roles;
+/// - else if this email is in `IRIS_ADMIN_EMAILS`, promote it to
+///   owner, seal, and audit in the same transaction;
+/// - else change nothing and leave the marker unsealed.
+///
+/// After sealing, the env list is inert, so a demoted owner stays
+/// demoted. Callers hold `BEGIN IMMEDIATE`, so racing first
+/// logins/sessions serialize and exactly one bootstrap can win.
+async fn bootstrap_owner_in_tx(
+    s: &AppState,
+    tx: &mut iris_database::session::SqliteTx<'_>,
+    user_id: &str,
+    email: &str,
+    current_role: &str,
+    ip: Option<&str>,
+    now: &str,
+) -> Result<String, ApiError> {
+    let (sealed, active_owner_exists) =
+        session_db::owner_bootstrap_state(tx, OWNER_BOOTSTRAP_MARKER).await?;
+    if sealed {
+        return Ok(current_role.to_string());
+    }
+    if active_owner_exists {
+        session_db::seal_owner_bootstrap(
+            tx,
+            OWNER_BOOTSTRAP_MARKER,
+            &json!({"sealed": true}).to_string(),
+            now,
+            user_id,
+        )
+        .await?;
+        return Ok(current_role.to_string());
+    }
+    if !is_admin_email(&s.config.admin_emails, email) {
+        return Ok(current_role.to_string());
+    }
+    session_db::promote_to_owner(tx, user_id, now).await?;
+    session_db::seal_owner_bootstrap(
+        tx,
+        OWNER_BOOTSTRAP_MARKER,
+        &json!({"sealed": true, "owner_email": email}).to_string(),
+        now,
+        user_id,
+    )
+    .await?;
+    audit::record_tx(
+        tx,
+        Some(user_id),
+        email,
+        audit::COMPANY_OWNER_BOOTSTRAP,
+        Some("user"),
+        Some(user_id),
+        json!({"email": email, "from": current_role, "to": "owner", "source": "IRIS_ADMIN_EMAILS"}),
+        ip,
+    )
+    .await?;
+    Ok("owner".to_string())
+}
+
+/// Bootstrap check for a session that was already live when the
+/// company-roles upgrade landed, so an env admin does not lose
+/// access until their next login. A cheap pool pre-check avoids a
+/// write lock on every request once the marker is sealed; the
+/// decision is always rechecked under `BEGIN IMMEDIATE` with the
+/// user's current status and role reloaded, so this cannot
+/// escalate after sealing or while an active owner exists.
+pub(crate) async fn bootstrap_owner_for_session(
+    s: &AppState,
+    user_id: &str,
+    email: &str,
+    current_role: &str,
+    ip: &str,
+) -> Result<String, ApiError> {
+    if !is_admin_email(&s.config.admin_emails, email) {
+        return Ok(current_role.to_string());
+    }
+    let (sealed, _) =
+        session_db::owner_bootstrap_state_pool(&s.pool, OWNER_BOOTSTRAP_MARKER).await?;
+    if sealed {
+        return Ok(current_role.to_string());
+    }
+    let now = auth::now();
+    let mut tx = s.pool.begin_with("BEGIN IMMEDIATE").await?;
+    let Some((loaded_email, status, role)) =
+        admin_db::load_user_status_tx(&mut tx, user_id).await?
+    else {
+        return Ok(current_role.to_string());
+    };
+    if loaded_email != email || status != "active" {
+        return Ok(current_role.to_string());
+    }
+    let role = bootstrap_owner_in_tx(s, &mut tx, user_id, email, &role, Some(ip), &now).await?;
+    tx.commit().await?;
+    Ok(role)
+}
+
+/// Persist a successful login: upsert the user row, read their id,
+/// status, and role, run the one-time owner bootstrap, upsert
+/// their primary mailbox, insert the session, all in one
+/// `BEGIN IMMEDIATE` transaction. A disabled account is a failed
+/// login, not an infra error: the check runs inside the
+/// transaction before the mailbox upsert, and the error returns
+/// without a commit, so the dropped transaction rolls everything
+/// back (the caller then destroys the just-minted app password,
+/// since the session row never landed).
 pub(crate) async fn persist_login(
     s: &AppState,
     email: &str,
@@ -2800,12 +2988,13 @@ pub(crate) async fn persist_login(
     cred_id: &str,
 ) -> Result<String, ApiError> {
     let now = auth::now();
-    let mut tx = s.pool.begin().await?;
+    let mut tx = s.pool.begin_with("BEGIN IMMEDIATE").await?;
     session_db::upsert_user(&mut tx, &uuid::Uuid::new_v4().to_string(), email, &now).await?;
-    let (user_id, status) = session_db::load_user_id_status(&mut tx, email).await?;
+    let (user_id, status, role) = session_db::load_user_id_status(&mut tx, email).await?;
     if status != "active" {
         return Err(ApiError(StatusCode::FORBIDDEN, "account_disabled"));
     }
+    bootstrap_owner_in_tx(s, &mut tx, &user_id, email, &role, None, &now).await?;
     session_db::upsert_mailbox(
         &mut tx,
         &uuid::Uuid::new_v4().to_string(),
@@ -2830,6 +3019,5 @@ pub(crate) async fn persist_login(
     )
     .await?;
     tx.commit().await?;
-
     Ok(user_id)
 }

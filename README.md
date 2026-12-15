@@ -17,9 +17,11 @@ A self-hosted email platform combining permanent mailboxes and temporary inboxes
   can have its own signature, set on the Organize page. Link extra
   mail-server accounts to one login and switch between them from the
   account menu; each keeps its own folders, labels, filters and
-  signature, and compose always sends from the active mailbox. Admins
-  get an audit trail of logins, sends, and admin actions on the Admin
-  page; its rows are kept forever, with no retention prune.
+  signature, and compose always sends from the active mailbox. Company
+  roles (owner, admin, member) gate the Admin page: owner and admin
+  see People, quotas, delivery status, and an audit trail of logins,
+  sends, role changes, and admin actions; only the owner can change
+  roles, and the last active owner cannot be demoted or disabled.
 - **Temporary inboxes** — anonymous, receive-only addresses that live 1 hour,
   no sign-up. Web UI: `/#/temp`.
 - **Transactional email API** — scoped API keys let your own apps send
@@ -201,7 +203,7 @@ Every variable in [`.env.example`](.env.example) is read by the code
 | `IRIS_BREVO_API_URL` | (empty) | Local fake relay override; accepted only outside `production` and only on localhost |
 | `IRIS_PASSWORD_RESET_SERVICE_TOKEN`, `IRIS_PASSWORD_RESET_EMAIL_FROM`, `IRIS_PASSWORD_RESET_EMAIL_TO`, `IRIS_PASSWORD_RESET_PUBLIC_ORIGIN` | (empty) | Optional password-reset webhook for a trusted companion app; all must be set (plus a relay key, `RESEND_API_KEY` or `BREVO_API_KEY`) for the endpoint to answer. Deprecated `IRIS_TIMELESS_*` / `TIMELESS_PUBLIC_ORIGIN` names still work as fallback — see "Password-reset webhook" below |
 | `MAIL_CONTENT_ORIGIN` | (empty) | Separate origin serving HTML mail bodies (bare `https://host`, no path); empty = same-origin srcdoc frame |
-| `IRIS_ADMIN_EMAILS` | (empty) | Comma-separated emails allowed to see the read-only admin dashboard (`#/admin`); empty = nobody is an admin, every admin request answers 403 |
+| `IRIS_ADMIN_EMAILS` | (empty) | Bootstrap only: comma-separated emails. While no active owner exists, the first listed email to sign in, or to use an already-live pre-upgrade session, becomes the company owner once; no relogin is needed after upgrading. Other listed emails keep their database role (member unless already admin) until the owner promotes them in Admin, People. After bootstrap the list is inert. Changing it later grants and removes nothing |
 
 ### Login CAPTCHA (Cloudflare Turnstile)
 
@@ -385,3 +387,26 @@ Licensed under either of
 - MIT license ([LICENSE-MIT](LICENSE-MIT) or https://opensource.org/licenses/MIT)
 
 at your option.
+
+
+### Upgrading and foreign-key repair
+
+Back up the IRIS database before upgrading. Before a startup applies
+pending migrations, IRIS stores the current `PRAGMA foreign_key_check`
+result as a baseline in the `iris_migration_fk_guard` table. After the
+migrations, startup fails if the check shows violations beyond that
+baseline. Orphan rows that already existed before the upgrade are part
+of the baseline and do not block restarts.
+
+The guard row stays until a startup check passes, so a migration that
+created an orphan keeps failing every restart, including automatic
+service restarts. Restarting alone never clears it. Do not delete the
+guard row or table by hand to bypass the check.
+
+If that check fails, stop IRIS and keep the failed database copy.
+Restore the pre-upgrade backup, or repair the orphan rows named by
+`PRAGMA foreign_key_check` in a copy first. Verify the copy shows no
+violations beyond the stored baseline, then replace the database and
+restart. The guard clears itself only after that passing check. Do not
+delete rows blindly: an orphan session is usually safe to remove, but
+mailbox, alias, and audit rows need inspection first.

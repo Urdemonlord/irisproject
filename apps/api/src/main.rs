@@ -94,6 +94,12 @@ pub(crate) struct Creds {
 pub(crate) struct CurrentUser {
     pub(crate) user_id: String,
     pub(crate) email: String,
+    /// Company role from `app_users.role`, read fresh on every
+    /// request in `require_session`: owner, admin, or member. This
+    /// is the only authorization source for admin/company routes;
+    /// `IRIS_ADMIN_EMAILS` only bootstraps the first active owner,
+    /// at login or on first use of a pre-upgrade live session.
+    pub(crate) role: String,
     pub(crate) creds: Creds,
     /// The session behind this request: its row id and raw token. The
     /// link/unlock handlers need both: a new app password is sealed
@@ -111,6 +117,16 @@ pub(crate) struct CurrentUser {
 }
 
 impl CurrentUser {
+    /// Owner and admin may use the Admin area; member may not.
+    pub(crate) fn is_admin(&self) -> bool {
+        self.role == "owner" || self.role == "admin"
+    }
+
+    /// Only the owner may change company roles.
+    pub(crate) fn is_owner(&self) -> bool {
+        self.role == "owner"
+    }
+
     /// Credentials for one mailbox, or `None` when the mailbox is linked
     /// but its app password was never minted for this session.
     pub(crate) fn creds_for(&self, mailbox_id: &str) -> Option<&Creds> {
@@ -302,6 +318,11 @@ async fn main() {
     let protected = Router::new()
         .route("/api/v1/session", get(session))
         .route("/api/v1/admin/summary", get(admin::summary))
+        .route("/api/v1/company/people", get(admin::company_people))
+        .route(
+            "/api/v1/company/people/:user_id/role",
+            axum::routing::patch(admin::set_company_role),
+        )
         .route("/api/v1/admin/audit", get(audit::list))
         .route("/api/v1/admin/users/:id/disable", post(admin::disable_user))
         .route("/api/v1/admin/users/:id/enable", post(admin::enable_user))
@@ -1012,14 +1033,14 @@ async fn require_session(
     else {
         return unauthorized();
     };
-    let row: Option<(String, String, String, Option<String>)> = match sqlx::query_as(
-        "SELECT s.id, s.user_id, u.email, s.mail_credential_sealed FROM auth_sessions s JOIN app_users u ON u.id=s.user_id
+    let row: Option<(String, String, String, String, Option<String>)> = match sqlx::query_as(
+        "SELECT s.id, s.user_id, u.email, u.role, s.mail_credential_sealed FROM auth_sessions s JOIN app_users u ON u.id=s.user_id
          WHERE s.token_hash=? AND s.revoked_at IS NULL AND s.expires_at>? AND u.status='active'",
     ).bind(auth::hash_token(token)).bind(auth::now()).fetch_optional(&s.pool).await {
         Ok(r) => r,
         Err(e) => return ApiError::from(e).into_response(),
     };
-    let Some((session_id, user_id, email, sealed)) = row else {
+    let Some((session_id, user_id, email, mut role, sealed)) = row else {
         return unauthorized();
     };
     let Some(pass) = sealed.and_then(|x| auth::open(&s.config.session_secret, token, &x)) else {
@@ -1079,9 +1100,18 @@ async fn require_session(
         .get::<axum::extract::ConnectInfo<std::net::SocketAddr>>()
         .map(|c| client_ip(c.0, &headers))
         .unwrap_or_default();
+    // A session minted before the company-roles upgrade never ran
+    // persist_login under the new rules. Give an env email the same
+    // one-time bootstrap here, rechecked under the write lock, so
+    // upgrading does not revoke the operator's access until relogin.
+    match apply::bootstrap_owner_for_session(&s, &user_id, &email, &role, &ip).await {
+        Ok(current_role) => role = current_role,
+        Err(e) => return e.into_response(),
+    }
     req.extensions_mut().insert(CurrentUser {
         user_id,
         email,
+        role,
         creds,
         session_id,
         session_token: token.to_string(),
@@ -1091,13 +1121,15 @@ async fn require_session(
     next.run(req).await
 }
 
-async fn session(State(s): S, Extension(u): Extension<CurrentUser>) -> Json<serde_json::Value> {
-    // `is_admin` only decides whether the web shows the Admin nav link;
-    // the server-side gate is `admin::require_admin` on the admin routes.
+async fn session(State(_s): S, Extension(u): Extension<CurrentUser>) -> Json<serde_json::Value> {
+    // `role` is the company role; `is_admin` stays for older web
+    // builds and only decides whether the Admin nav link shows. The
+    // server-side gate is `admin::require_admin` on the admin routes.
     Json(json!({
         "authenticated": true,
         "email": u.email,
-        "is_admin": iris_config::is_admin_email(&s.config.admin_emails, &u.email),
+        "role": u.role,
+        "is_admin": u.is_admin(),
     }))
 }
 
@@ -2865,6 +2897,7 @@ mod read_limit_tests {
         CurrentUser {
             user_id: id.to_string(),
             email: format!("{id}@example.test"),
+            role: "member".into(),
             creds: Creds {
                 user: id.to_string(),
                 pass: ["sec", "ret"].concat(),
@@ -3372,6 +3405,7 @@ mod handler_integration_tests {
         CurrentUser {
             user_id: "u-alice".into(),
             email: "alice@example.com".into(),
+            role: "member".into(),
             creds: Creds {
                 user: "alice@example.com".into(),
                 pass: ["sec", "ret"].concat(),

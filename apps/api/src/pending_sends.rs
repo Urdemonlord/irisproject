@@ -78,6 +78,7 @@ mod tests {
         CurrentUser {
             user_id: "u1".into(),
             email: "me@x.id".into(),
+            role: "member".into(),
             creds: Creds {
                 user: "me@x.id".into(),
                 pass: "secret".into(),

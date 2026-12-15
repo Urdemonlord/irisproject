@@ -2,18 +2,16 @@
 //! actions an admin needs: disable/enable users, revoke their
 //! sessions, revoke integration keys, and delete temp inboxes.
 //!
-//! The gate is an explicit allow-list, `IRIS_ADMIN_EMAILS`
-//! (comma-separated, lowercased), read into `Config::admin_emails`.
-//! There is no admin role in the login flow: any mail account that
-//! passes JMAP auth gets an `app_users` row with role `user`, and
-//! `app_users.role` is never read or written by any code, so the only
-//! way to grant it would be hand-editing the production database —
-//! invisible, unaudited, and typo-prone. An env list is visible in
-//! the deployment config and fails closed when unset (empty list =
-//! nobody is an admin). The check runs server-side at the top of the
-//! handler, after `require_session` (so unauthenticated requests
-//! answer 401 before this code is reached); the web only uses
-//! `is_admin` from `/api/v1/session` to show or hide the nav link.
+//! The gate is the company role in `app_users.role` (owner, admin,
+//! member), read fresh from the database on every request by
+//! `require_session`. Owner and admin may use this area; only the
+//! owner may change roles (People). `IRIS_ADMIN_EMAILS` no longer
+//! grants access: it only bootstraps the first owner at login,
+//! once, and is inert after that (see `apply::persist_login`).
+//! The check runs server-side at the top of the handler, after
+//! `require_session` (so unauthenticated requests answer 401
+//! before this code is reached); the web only uses `role` and
+//! `is_admin` from `/api/v1/session` to show or hide controls.
 //!
 //! The dashboard reads tables the API already maintains:
 //! `app_users` / `permanent_mailboxes` / `auth_sessions`
@@ -31,7 +29,7 @@
 
 use crate::{ApiError, ApiResult, CurrentUser, S};
 use axum::{
-    extract::{Path, State},
+    extract::{Path, Query, State},
     http::StatusCode,
     response::IntoResponse,
     Extension, Json,
@@ -48,51 +46,92 @@ use serde::Deserialize;
 use serde_json::json;
 use std::collections::HashMap;
 
-/// Admin gate: the session user's email must be on the
-/// `IRIS_ADMIN_EMAILS` allow-list. Non-admins get 403 `forbidden`;
-/// an empty allow-list denies everyone.
-pub(crate) fn require_admin(config: &iris_config::Config, email: &str) -> Result<(), ApiError> {
-    if iris_config::is_admin_email(&config.admin_emails, email) {
+/// Admin gate: the session user's company role must be owner or
+/// admin. Members get 403 `forbidden`. The role comes from the
+/// database via `require_session`, never from the env list.
+pub(crate) fn require_admin(u: &CurrentUser) -> Result<(), ApiError> {
+    if u.is_admin() {
         Ok(())
     } else {
         Err(ApiError(StatusCode::FORBIDDEN, "forbidden"))
     }
 }
 
-/// One page of the dashboard. Every count is a live query; the users
-/// list is capped at 100 (newest first) and `truncated` says whether
-/// more users exist beyond the cap. The reads live in the repository
-/// (`iris_database::admin`); this handler only assembles the
-/// response, plus the in-memory reads (registry snapshot, config,
-/// relay state) that are not SQL.
-pub(crate) async fn summary(State(s): S, Extension(u): Extension<CurrentUser>) -> ApiResult {
-    require_admin(&s.config, &u.email)?;
-    let now = auth::now();
-    let day_ago = (chrono::Utc::now() - chrono::Duration::hours(24)).to_rfc3339();
-    let week_ago = (chrono::Utc::now() - chrono::Duration::days(7)).to_rfc3339();
+/// Owner gate for company role changes. Admins and members get
+/// 403 `forbidden`.
+pub(crate) fn require_owner(u: &CurrentUser) -> Result<(), ApiError> {
+    if u.is_owner() {
+        Ok(())
+    } else {
+        Err(ApiError(StatusCode::FORBIDDEN, "forbidden"))
+    }
+}
 
-    // --- Users -------------------------------------------------------
-    let (total_users, active_users, disabled_users) = admin_db::count_users(&s.pool).await?;
-    let user_rows = admin_db::list_users(&s.pool).await?;
-    let truncated = total_users > user_rows.len() as i64;
-    let mailbox_rows = admin_db::list_mailboxes(&s.pool).await?;
-    let session_rows = admin_db::list_active_sessions(&s.pool, &now).await?;
-    let mailboxes_by_user: HashMap<String, Vec<(String, i64, String)>> = {
-        let mut m: HashMap<String, Vec<(String, i64, String)>> = HashMap::new();
-        for row in mailbox_rows {
-            m.entry(row.user_id).or_default().push((
-                row.email_address,
-                row.quota_bytes,
-                row.status,
-            ));
+#[derive(Debug, Default, Deserialize)]
+pub(crate) struct CompanyPeopleQuery {
+    q: Option<String>,
+    limit: Option<String>,
+    offset: Option<String>,
+}
+
+struct PeoplePage {
+    total: i64,
+    active: i64,
+    disabled: i64,
+    truncated: bool,
+    next_offset: Option<i64>,
+    people: Vec<serde_json::Value>,
+}
+
+fn parse_people_query(q: &CompanyPeopleQuery) -> Result<(Option<String>, i64, i64), ApiError> {
+    let search = q.q.as_deref().map(str::trim).filter(|v| !v.is_empty());
+    if search.is_some_and(|v| v.chars().count() > 100) {
+        return Err(ApiError(StatusCode::BAD_REQUEST, "invalid_request"));
+    }
+    let parse = |v: &Option<String>, default: i64| -> Result<i64, ApiError> {
+        match v {
+            None => Ok(default),
+            Some(v) => v
+                .parse::<i64>()
+                .map_err(|_| ApiError(StatusCode::BAD_REQUEST, "invalid_request")),
         }
-        m
     };
+    let limit = parse(&q.limit, 100)?;
+    let offset = parse(&q.offset, 0)?;
+    if !(1..=100).contains(&limit) || !(0..=1_000_000).contains(&offset) {
+        return Err(ApiError(StatusCode::BAD_REQUEST, "invalid_request"));
+    }
+    Ok((search.map(str::to_string), limit, offset))
+}
+
+/// One bounded People page. Mailboxes and sessions are fetched for
+/// exactly the page's user ids, one query each, never N+1.
+async fn people_list(
+    s: &crate::AppState,
+    search: Option<&str>,
+    limit: i64,
+    offset: i64,
+) -> Result<PeoplePage, ApiError> {
+    let now = auth::now();
+    let (_all, active, disabled) = admin_db::count_users(&s.pool).await?;
+    let (total, user_rows) = admin_db::search_users(&s.pool, search, limit, offset).await?;
+    let ids: Vec<String> = user_rows.iter().map(|r| r.id.clone()).collect();
+    let mailbox_rows = admin_db::list_mailboxes_for_users(&s.pool, &ids).await?;
+    let session_rows = admin_db::list_active_sessions_for_users(&s.pool, &now, &ids).await?;
+    let mut mailboxes_by_user: HashMap<String, Vec<(String, i64, String)>> = HashMap::new();
+    for row in mailbox_rows {
+        mailboxes_by_user.entry(row.user_id).or_default().push((
+            row.email_address,
+            row.quota_bytes,
+            row.status,
+        ));
+    }
     let sessions_by_user: HashMap<String, (i64, Option<String>)> = session_rows
         .into_iter()
         .map(|row| (row.user_id, (row.count, row.last_seen)))
         .collect();
-    let users: Vec<_> = user_rows
+    let returned = user_rows.len() as i64;
+    let people = user_rows
         .into_iter()
         .map(|row| {
             let mailboxes = mailboxes_by_user.get(&row.id).cloned().unwrap_or_default();
@@ -115,6 +154,92 @@ pub(crate) async fn summary(State(s): S, Extension(u): Extension<CurrentUser>) -
             })
         })
         .collect();
+    let next_offset = if offset + returned < total {
+        Some(offset + returned)
+    } else {
+        None
+    };
+    Ok(PeoplePage {
+        total,
+        active,
+        disabled,
+        truncated: next_offset.is_some(),
+        next_offset,
+        people,
+    })
+}
+
+/// `GET /api/v1/company/people?q=&limit=&offset=`: the company
+/// directory for owner and admin. Members get 403. `q` matches a
+/// case-insensitive substring of email or display name; `limit` is
+/// 1..=100 (default 100), `offset` is 0..=1_000_000 (default 0).
+pub(crate) async fn company_people(
+    State(s): S,
+    Extension(u): Extension<CurrentUser>,
+    Query(query): Query<CompanyPeopleQuery>,
+) -> ApiResult {
+    require_admin(&u)?;
+    let (search, limit, offset) = parse_people_query(&query)?;
+    let page = people_list(&s, search.as_deref(), limit, offset).await?;
+    Ok(Json(json!({
+        "total": page.total,
+        "truncated": page.truncated,
+        "limit": limit,
+        "offset": offset,
+        "next_offset": page.next_offset,
+        "people": page.people,
+    }))
+    .into_response())
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct SetCompanyRoleBody {
+    role: String,
+}
+
+/// `PATCH /api/v1/company/people/:user_id/role`: owner only.
+/// Unknown role answers 400 `invalid_role`; unknown person 404;
+/// demoting the last active owner 409 `last_owner`.
+pub(crate) async fn set_company_role(
+    State(s): S,
+    Extension(u): Extension<CurrentUser>,
+    Path(user_id): Path<String>,
+    Json(body): Json<SetCompanyRoleBody>,
+) -> ApiResult {
+    require_owner(&u)?;
+    if !matches!(body.role.as_str(), "owner" | "admin" | "member") {
+        return Err(ApiError(StatusCode::BAD_REQUEST, "invalid_role"));
+    }
+    let updated = crate::apply::set_company_role(&s, &u, &user_id, &body.role).await?;
+    Ok(Json(json!({
+        "id": updated.id,
+        "email": updated.email,
+        "role": updated.role,
+    }))
+    .into_response())
+}
+
+/// One page of the dashboard. Every count is a live query; the users
+/// list is capped at 100 (newest first) and `truncated` says whether
+/// more users exist beyond the cap. The reads live in the repository
+/// (`iris_database::admin`); this handler only assembles the
+/// response, plus the in-memory reads (registry snapshot, config,
+/// relay state) that are not SQL.
+pub(crate) async fn summary(State(s): S, Extension(u): Extension<CurrentUser>) -> ApiResult {
+    require_admin(&u)?;
+    let day_ago = (chrono::Utc::now() - chrono::Duration::hours(24)).to_rfc3339();
+    let week_ago = (chrono::Utc::now() - chrono::Duration::days(7)).to_rfc3339();
+
+    // --- Users -------------------------------------------------------
+    let page = people_list(&s, None, 100, 0).await?;
+    let (total_users, active_users, disabled_users, truncated, users) = (
+        page.total,
+        page.active,
+        page.disabled,
+        page.truncated,
+        page.people,
+    );
 
     // --- Transactional delivery --------------------------------------
     // Status counts for the last 24h and 7 days, per-app breakdown,
@@ -290,7 +415,7 @@ pub(crate) async fn disable_user(
     Extension(u): Extension<CurrentUser>,
     Path(id): Path<String>,
 ) -> ApiResult {
-    require_admin(&s.config, &u.email)?;
+    require_admin(&u)?;
     if u.user_id == id {
         return Err(ApiError(StatusCode::CONFLICT, "cannot_disable_self"));
     }
@@ -307,7 +432,7 @@ pub(crate) async fn enable_user(
     Extension(u): Extension<CurrentUser>,
     Path(id): Path<String>,
 ) -> ApiResult {
-    require_admin(&s.config, &u.email)?;
+    require_admin(&u)?;
     let updated = crate::apply::set_user_status(&s, &u, &id, "disabled", "active").await?;
     Ok(
         Json(json!({ "id": updated.id, "email": updated.email, "status": updated.status }))
@@ -326,7 +451,7 @@ pub(crate) async fn revoke_user_sessions(
     Extension(u): Extension<CurrentUser>,
     Path(id): Path<String>,
 ) -> ApiResult {
-    require_admin(&s.config, &u.email)?;
+    require_admin(&u)?;
     let revoked = crate::apply::revoke_user_sessions(&s, &u, &id).await?;
     Ok(Json(json!({ "id": id, "revoked": revoked })).into_response())
 }
@@ -340,7 +465,7 @@ pub(crate) async fn revoke_integration_key(
     Extension(u): Extension<CurrentUser>,
     Path(key_id): Path<String>,
 ) -> ApiResult {
-    require_admin(&s.config, &u.email)?;
+    require_admin(&u)?;
     if !crate::integration_keys::valid_key_id(&key_id) {
         return Err(ApiError(StatusCode::BAD_REQUEST, "invalid_key_id"));
     }
@@ -376,7 +501,7 @@ pub(crate) async fn create_integration_key(
     Extension(u): Extension<CurrentUser>,
     Json(body): Json<CreateIntegrationKeyBody>,
 ) -> ApiResult {
-    require_admin(&s.config, &u.email)?;
+    require_admin(&u)?;
     if !crate::integration_apps::valid_app_slug(&body.app) {
         return Err(ApiError(StatusCode::BAD_REQUEST, "invalid_app"));
     }
@@ -487,7 +612,7 @@ pub(crate) async fn list_integration_apps(
     State(s): S,
     Extension(u): Extension<CurrentUser>,
 ) -> ApiResult {
-    require_admin(&s.config, &u.email)?;
+    require_admin(&u)?;
     let stored = crate::integration_apps::load_stored_apps(&s.pool).await?;
     let apps: Vec<_> = stored
         .iter()
@@ -507,7 +632,7 @@ pub(crate) async fn create_integration_app(
     Extension(u): Extension<CurrentUser>,
     Json(body): Json<CreateIntegrationAppBody>,
 ) -> ApiResult {
-    require_admin(&s.config, &u.email)?;
+    require_admin(&u)?;
     let app = integration_app_from(body.id, body.host, body.templates);
     crate::integration_apps::validate_app(&app).map_err(app_validation_error)?;
     let now = crate::apply::create_integration_app(&s, &app).await?;
@@ -525,7 +650,7 @@ pub(crate) async fn update_integration_app(
     Path(id): Path<String>,
     Json(body): Json<UpdateIntegrationAppBody>,
 ) -> ApiResult {
-    require_admin(&s.config, &u.email)?;
+    require_admin(&u)?;
     let app = integration_app_from(id.clone(), body.host, body.templates);
     crate::integration_apps::validate_app(&app).map_err(app_validation_error)?;
     let created_at = crate::apply::update_integration_app(&s, &id, &app).await?;
@@ -543,7 +668,7 @@ pub(crate) async fn delete_integration_app(
     Extension(u): Extension<CurrentUser>,
     Path(id): Path<String>,
 ) -> ApiResult {
-    require_admin(&s.config, &u.email)?;
+    require_admin(&u)?;
     crate::apply::delete_integration_app(&s, &id).await?;
     Ok(Json(json!({ "id": id, "deleted": true })).into_response())
 }
@@ -557,7 +682,7 @@ pub(crate) async fn delete_temp_inbox(
     Extension(u): Extension<CurrentUser>,
     Path(id): Path<String>,
 ) -> ApiResult {
-    require_admin(&s.config, &u.email)?;
+    require_admin(&u)?;
     let deleted = crate::apply::delete_temp_inbox_as_admin(&s, &u, &id).await?;
     Ok(Json(json!({
         "id": deleted.id, "address": deleted.address, "status": "deleted", "deleted_at": deleted.deleted_at,
@@ -626,6 +751,7 @@ mod tests {
         CurrentUser {
             user_id: format!("u-{email}"),
             email: email.to_string(),
+            role: "member".into(),
             creds: Creds {
                 user: email.to_string(),
                 pass: "secret".into(),
@@ -646,14 +772,14 @@ mod tests {
         let pool = &s.pool;
         let now = auth::now();
         let old = (chrono::Utc::now() - chrono::Duration::days(10)).to_rfc3339();
-        // Users: one admin, one active, one disabled.
-        for (id, email, status) in [
-            ("u-admin", "admin@example.test", "active"),
-            ("u-alice", "alice@example.test", "active"),
-            ("u-bob", "bob@example.test", "disabled"),
+        // Users: one admin, one active member, one disabled member.
+        for (id, email, role, status) in [
+            ("u-admin", "admin@example.test", "admin", "active"),
+            ("u-alice", "alice@example.test", "member", "active"),
+            ("u-bob", "bob@example.test", "member", "disabled"),
         ] {
-            sqlx::query("INSERT INTO app_users (id,email,display_name,created_at,updated_at,status) VALUES (?,?,?,?,?,?)")
-                .bind(id).bind(email).bind(email).bind(&now).bind(&now).bind(status)
+            sqlx::query("INSERT INTO app_users (id,email,display_name,created_at,updated_at,role,status) VALUES (?,?,?,?,?,?,?)")
+                .bind(id).bind(email).bind(email).bind(&now).bind(&now).bind(role).bind(status)
                 .execute(pool).await.unwrap();
         }
         // Alice has a mailbox with a 1 GiB quota; bob has none.
@@ -722,9 +848,7 @@ mod tests {
     async fn admin_sees_users_quotas_and_delivery() {
         let s = test_state(vec!["admin@example.test".into()]).await;
         seed(&s).await;
-        let resp = summary(State(s.clone()), Extension(user("admin@example.test")))
-            .await
-            .unwrap();
+        let resp = summary(State(s.clone()), Extension(admin())).await.unwrap();
         let v = body_json(resp).await;
 
         assert_eq!(v["users"]["total"], 3);
@@ -828,22 +952,19 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn empty_allow_list_denies_everyone() {
-        let s = test_state(vec![]).await;
-        let err = summary(State(s), Extension(user("admin@example.test")))
+    async fn env_list_does_not_grant_admin() {
+        // IRIS_ADMIN_EMAILS is bootstrap-only: a member whose email
+        // is listed still gets 403, and an admin with an empty env
+        // list still gets in. The DB role is the gate.
+        let s = test_state(vec!["alice@example.test".into()]).await;
+        let err = summary(State(s.clone()), Extension(user("alice@example.test")))
             .await
-            .expect_err("an empty allow-list must deny everyone");
+            .expect_err("env listing must not grant admin");
         assert_eq!(err.0, StatusCode::FORBIDDEN);
-    }
-
-    #[tokio::test]
-    async fn admin_check_is_case_insensitive() {
-        let s = test_state(vec!["admin@example.test".into()]).await;
-        // Session emails are lowercased at login, but the gate must not
-        // depend on that: an upper-case email still matches.
-        summary(State(s), Extension(user("ADMIN@Example.Test")))
+        let s = test_state(vec![]).await;
+        summary(State(s), Extension(admin()))
             .await
-            .expect("case must not matter for the admin check");
+            .expect("DB admin role works with an empty env list");
     }
 
     /// The seeded admin, with the real `u-admin` id the seed uses (the
@@ -852,6 +973,7 @@ mod tests {
         CurrentUser {
             user_id: "u-admin".into(),
             email: "admin@example.test".into(),
+            role: "admin".into(),
             creds: Creds {
                 user: "admin@example.test".into(),
                 pass: "secret".into(),
@@ -1627,5 +1749,573 @@ mod tests {
         .await
         .unwrap();
         assert_eq!(active, 2);
+    }
+
+    fn person(id: &str, email: &str, role: &str) -> CurrentUser {
+        CurrentUser {
+            user_id: id.into(),
+            email: email.into(),
+            role: role.into(),
+            creds: Creds {
+                user: email.into(),
+                pass: "secret".into(),
+            },
+            session_id: "sess-1".into(),
+            session_token: "token".into(),
+            ip: "127.0.0.1".into(),
+            mailbox_creds: vec![],
+        }
+    }
+
+    async fn seed_owner(s: &AppState) {
+        let now = auth::now();
+        sqlx::query(
+            "INSERT INTO app_users (id,email,display_name,role,status,created_at,updated_at) \
+             VALUES ('u-owner','owner@example.test','Owner','owner','active',?,?)",
+        )
+        .bind(&now)
+        .bind(&now)
+        .execute(&s.pool)
+        .await
+        .unwrap();
+    }
+
+    fn owner() -> CurrentUser {
+        person("u-owner", "owner@example.test", "owner")
+    }
+
+    #[tokio::test]
+    async fn company_people_member_403_admin_and_owner_read() {
+        // The env list names alice, but her DB role is member: env is
+        // bootstrap-only and must not grant admin after roles exist.
+        let s = test_state(vec!["alice@example.test".into()]).await;
+        seed(&s).await;
+        seed_owner(&s).await;
+        let err = company_people(
+            State(s.clone()),
+            Extension(person("u-alice", "alice@example.test", "member")),
+            Query(CompanyPeopleQuery::default()),
+        )
+        .await
+        .expect_err("member must be refused");
+        assert_eq!(err.0, StatusCode::FORBIDDEN);
+        for actor in [admin(), owner()] {
+            let resp = company_people(
+                State(s.clone()),
+                Extension(actor),
+                Query(CompanyPeopleQuery::default()),
+            )
+            .await
+            .expect("admin and owner can read People");
+            let v = body_json(resp).await;
+            assert_eq!(v["total"], 4);
+            assert_eq!(v["truncated"], false);
+            let alice = v["people"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .find(|u| u["id"] == "u-alice")
+                .expect("alice listed");
+            assert_eq!(alice["email"], "alice@example.test");
+            assert_eq!(alice["role"], "member");
+            assert_eq!(alice["status"], "active");
+            assert_eq!(alice["mailboxes"][0]["email_address"], "alice@example.test");
+            assert_eq!(alice["active_sessions"], 1);
+            assert!(alice.get("token_hash").is_none());
+        }
+    }
+
+    #[tokio::test]
+    async fn company_role_change_owner_only_and_audited() {
+        let s = test_state(vec![]).await;
+        seed(&s).await;
+        seed_owner(&s).await;
+        for actor in [person("u-alice", "alice@example.test", "member"), admin()] {
+            let err = set_company_role(
+                State(s.clone()),
+                Extension(actor),
+                Path("u-alice".into()),
+                Json(SetCompanyRoleBody {
+                    role: "admin".into(),
+                }),
+            )
+            .await
+            .expect_err("only owner may change roles");
+            assert_eq!(err.0, StatusCode::FORBIDDEN);
+        }
+        let err = set_company_role(
+            State(s.clone()),
+            Extension(owner()),
+            Path("u-alice".into()),
+            Json(SetCompanyRoleBody {
+                role: "root".into(),
+            }),
+        )
+        .await
+        .expect_err("unknown role must be refused");
+        assert_eq!(err.0, StatusCode::BAD_REQUEST);
+        assert_eq!(err.1, "invalid_role");
+        let err = set_company_role(
+            State(s.clone()),
+            Extension(owner()),
+            Path("u-nobody".into()),
+            Json(SetCompanyRoleBody {
+                role: "admin".into(),
+            }),
+        )
+        .await
+        .expect_err("unknown user must be 404");
+        assert_eq!(err.0, StatusCode::NOT_FOUND);
+
+        let resp = set_company_role(
+            State(s.clone()),
+            Extension(owner()),
+            Path("u-alice".into()),
+            Json(SetCompanyRoleBody {
+                role: "admin".into(),
+            }),
+        )
+        .await
+        .expect("owner changes role");
+        let v = body_json(resp).await;
+        assert_eq!(v["id"], "u-alice");
+        assert_eq!(v["role"], "admin");
+        let role: String = sqlx::query_scalar("SELECT role FROM app_users WHERE id='u-alice'")
+            .fetch_one(&s.pool)
+            .await
+            .unwrap();
+        assert_eq!(role, "admin");
+        let audit: (String, String, String) = sqlx::query_as(
+            "SELECT actor_email, action, detail FROM audit_events WHERE target_id='u-alice'",
+        )
+        .fetch_one(&s.pool)
+        .await
+        .unwrap();
+        assert_eq!(audit.0, "owner@example.test");
+        assert_eq!(audit.1, "company.role_change");
+        assert!(audit.2.contains("\"from\":\"member\""), "{}", audit.2);
+        assert!(audit.2.contains("\"to\":\"admin\""), "{}", audit.2);
+        assert!(!audit.2.contains("secret"), "{}", audit.2);
+    }
+
+    // The session snapshot says owner, but the database row changed
+    // after require_session: demoted or disabled actors must not
+    // change roles, and the refused attempt writes no audit row.
+    #[tokio::test]
+    async fn role_change_rechecks_actor_inside_transaction() {
+        for (role, status) in [("admin", "active"), ("owner", "disabled")] {
+            let s = test_state(vec![]).await;
+            seed(&s).await;
+            seed_owner(&s).await;
+            sqlx::query("UPDATE app_users SET role=?, status=? WHERE id='u-owner'")
+                .bind(role)
+                .bind(status)
+                .execute(&s.pool)
+                .await
+                .unwrap();
+            let err = set_company_role(
+                State(s.clone()),
+                Extension(owner()),
+                Path("u-alice".into()),
+                Json(SetCompanyRoleBody {
+                    role: "admin".into(),
+                }),
+            )
+            .await
+            .expect_err("stale owner snapshot must be refused");
+            assert_eq!(err.0, StatusCode::FORBIDDEN, "actor {role}/{status}");
+            assert_eq!(err.1, "forbidden");
+            let alice_role: String =
+                sqlx::query_scalar("SELECT role FROM app_users WHERE id='u-alice'")
+                    .fetch_one(&s.pool)
+                    .await
+                    .unwrap();
+            assert_eq!(alice_role, "member", "target must be unchanged");
+            let audits: i64 = sqlx::query_scalar(
+                "SELECT COUNT(*) FROM audit_events WHERE action='company.role_change'",
+            )
+            .fetch_one(&s.pool)
+            .await
+            .unwrap();
+            assert_eq!(audits, 0, "refused change must not audit");
+        }
+    }
+
+    #[tokio::test]
+    async fn last_active_owner_cannot_be_demoted_or_disabled() {
+        let s = test_state(vec![]).await;
+        seed(&s).await;
+        seed_owner(&s).await;
+        let err = set_company_role(
+            State(s.clone()),
+            Extension(owner()),
+            Path("u-owner".into()),
+            Json(SetCompanyRoleBody {
+                role: "admin".into(),
+            }),
+        )
+        .await
+        .expect_err("last owner demotion must fail");
+        assert_eq!(err.0, StatusCode::CONFLICT);
+        assert_eq!(err.1, "last_owner");
+        let err = disable_user(State(s.clone()), Extension(admin()), Path("u-owner".into()))
+            .await
+            .expect_err("last owner disable must fail");
+        assert_eq!(err.0, StatusCode::CONFLICT);
+        assert_eq!(err.1, "last_owner");
+
+        // With a second active owner, demoting the first is allowed;
+        // the remaining owner is then protected again.
+        let now = auth::now();
+        sqlx::query(
+            "INSERT INTO app_users (id,email,display_name,role,status,created_at,updated_at) \
+             VALUES ('u-owner2','owner2@example.test','Owner Two','owner','active',?,?)",
+        )
+        .bind(&now)
+        .bind(&now)
+        .execute(&s.pool)
+        .await
+        .unwrap();
+        set_company_role(
+            State(s.clone()),
+            Extension(owner()),
+            Path("u-owner".into()),
+            Json(SetCompanyRoleBody {
+                role: "member".into(),
+            }),
+        )
+        .await
+        .expect("demotion with another active owner");
+        let err = disable_user(
+            State(s.clone()),
+            Extension(admin()),
+            Path("u-owner2".into()),
+        )
+        .await
+        .expect_err("remaining owner disable must fail");
+        assert_eq!(err.1, "last_owner");
+    }
+
+    #[tokio::test]
+    async fn bootstrap_owner_once_and_env_does_not_re_elevate() {
+        let s = test_state(vec![
+            "owner@example.test".into(),
+            "second@example.test".into(),
+        ])
+        .await;
+        let expiry = auth::expiry_at();
+        let login = |email: &'static str, token: &'static str| {
+            let s = s.clone();
+            async move {
+                crate::apply::persist_login(
+                    &s,
+                    email,
+                    "acct-test",
+                    token,
+                    &expiry,
+                    "app-secret",
+                    "cred-test",
+                )
+                .await
+                .unwrap()
+            }
+        };
+        login("owner@example.test", "token-owner-1").await;
+        let role: String =
+            sqlx::query_scalar("SELECT role FROM app_users WHERE email='owner@example.test'")
+                .fetch_one(&s.pool)
+                .await
+                .unwrap();
+        assert_eq!(role, "owner");
+        let bootstrap_audits: i64 = sqlx::query_scalar(
+            "SELECT COUNT(*) FROM audit_events WHERE action='company.owner_bootstrap'",
+        )
+        .fetch_one(&s.pool)
+        .await
+        .unwrap();
+        assert_eq!(bootstrap_audits, 1);
+
+        // A second env email does not become owner after bootstrap.
+        login("second@example.test", "token-second-1").await;
+        let role: String =
+            sqlx::query_scalar("SELECT role FROM app_users WHERE email='second@example.test'")
+                .fetch_one(&s.pool)
+                .await
+                .unwrap();
+        assert_eq!(role, "member");
+
+        // Simulate the owner later being demoted by another owner:
+        // the env list must not silently raise them again on login.
+        sqlx::query("UPDATE app_users SET role='member' WHERE email='owner@example.test'")
+            .execute(&s.pool)
+            .await
+            .unwrap();
+        login("owner@example.test", "token-owner-2").await;
+        let role: String =
+            sqlx::query_scalar("SELECT role FROM app_users WHERE email='owner@example.test'")
+                .fetch_one(&s.pool)
+                .await
+                .unwrap();
+        assert_eq!(role, "member");
+        let bootstrap_audits: i64 = sqlx::query_scalar(
+            "SELECT COUNT(*) FROM audit_events WHERE action='company.owner_bootstrap'",
+        )
+        .fetch_one(&s.pool)
+        .await
+        .unwrap();
+        assert_eq!(bootstrap_audits, 1);
+    }
+
+    #[tokio::test]
+    async fn company_people_search_pagination_and_validation() {
+        let s = test_state(vec![]).await;
+        seed_owner(&s).await;
+        for i in 0..105 {
+            let created = format!("2026-01-01T00:{:02}:{:02}Z", i / 60, i % 60);
+            let name = if i == 0 {
+                "Needle Person".to_string()
+            } else {
+                format!("Person {i}")
+            };
+            sqlx::query(
+                "INSERT INTO app_users (id,email,display_name,role,status,created_at,updated_at) \
+                 VALUES (?,?,?, 'member','active',?,?)",
+            )
+            .bind(format!("u-{i}"))
+            .bind(format!("person{i}@example.test"))
+            .bind(name)
+            .bind(&created)
+            .bind(&created)
+            .execute(&s.pool)
+            .await
+            .unwrap();
+        }
+        let page = |q: CompanyPeopleQuery| {
+            let s = s.clone();
+            async move { company_people(State(s), Extension(owner()), Query(q)).await }
+        };
+        let v = body_json(
+            page(CompanyPeopleQuery {
+                q: Some("needle".into()),
+                limit: Some("10".into()),
+                offset: Some("0".into()),
+            })
+            .await
+            .unwrap(),
+        )
+        .await;
+        assert_eq!(v["total"], 1);
+        assert_eq!(v["people"][0]["id"], "u-0");
+        let v = body_json(
+            page(CompanyPeopleQuery {
+                q: Some("PERSON104@".into()),
+                limit: None,
+                offset: None,
+            })
+            .await
+            .unwrap(),
+        )
+        .await;
+        assert_eq!(v["people"][0]["id"], "u-104");
+        let v = body_json(
+            page(CompanyPeopleQuery {
+                q: None,
+                limit: Some("100".into()),
+                offset: Some("100".into()),
+            })
+            .await
+            .unwrap(),
+        )
+        .await;
+        assert_eq!(v["total"], 106);
+        assert_eq!(v["people"].as_array().unwrap().len(), 6);
+        assert_eq!(v["next_offset"], serde_json::Value::Null);
+        assert!(v["people"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|u| u["id"] == "u-0"));
+        for q in [
+            CompanyPeopleQuery {
+                q: None,
+                limit: Some("0".into()),
+                offset: None,
+            },
+            CompanyPeopleQuery {
+                q: None,
+                limit: Some("101".into()),
+                offset: None,
+            },
+            CompanyPeopleQuery {
+                q: None,
+                limit: Some("x".into()),
+                offset: None,
+            },
+            CompanyPeopleQuery {
+                q: None,
+                limit: None,
+                offset: Some("-1".into()),
+            },
+            CompanyPeopleQuery {
+                q: None,
+                limit: None,
+                offset: Some("x".into()),
+            },
+        ] {
+            let err = page(q).await.expect_err("invalid pagination");
+            assert_eq!(err.0, StatusCode::BAD_REQUEST);
+            assert_eq!(err.1, "invalid_request");
+        }
+    }
+
+    #[tokio::test]
+    async fn bootstrap_ignores_inactive_owner_and_existing_session_can_bootstrap() {
+        for status in ["disabled", "pending"] {
+            let s = test_state(vec!["env@example.test".into()]).await;
+            let now = auth::now();
+            sqlx::query(
+                "INSERT INTO app_users (id,email,display_name,role,status,created_at,updated_at) \
+                 VALUES ('u-old','old@example.test','Old','owner',?,?,?)",
+            )
+            .bind(status)
+            .bind(&now)
+            .bind(&now)
+            .execute(&s.pool)
+            .await
+            .unwrap();
+            let expiry = auth::expiry_at();
+            crate::apply::persist_login(
+                &s,
+                "member@example.test",
+                "acct",
+                "tok-member",
+                &expiry,
+                "secret",
+                "cred",
+            )
+            .await
+            .unwrap();
+            let marker: i64 = sqlx::query_scalar(
+                "SELECT COUNT(*) FROM app_settings WHERE key='company_owner_bootstrap'",
+            )
+            .fetch_one(&s.pool)
+            .await
+            .unwrap();
+            assert_eq!(marker, 0, "{status} owner must not seal bootstrap");
+            crate::apply::persist_login(
+                &s,
+                "env@example.test",
+                "acct",
+                "tok-env",
+                &expiry,
+                "secret",
+                "cred",
+            )
+            .await
+            .unwrap();
+            let role: String =
+                sqlx::query_scalar("SELECT role FROM app_users WHERE email='env@example.test'")
+                    .fetch_one(&s.pool)
+                    .await
+                    .unwrap();
+            assert_eq!(role, "owner", "{status} owner must not block bootstrap");
+        }
+
+        let s = test_state(vec![
+            "env@example.test".into(),
+            "second@example.test".into(),
+        ])
+        .await;
+        let now = auth::now();
+        for id in ["env", "second"] {
+            sqlx::query(
+                "INSERT INTO app_users (id,email,display_name,role,status,created_at,updated_at) \
+                 VALUES (?,?,?,'member','active',?,?)",
+            )
+            .bind(format!("u-{id}"))
+            .bind(format!("{id}@example.test"))
+            .bind(id)
+            .bind(&now)
+            .bind(&now)
+            .execute(&s.pool)
+            .await
+            .unwrap();
+        }
+        let role = crate::apply::bootstrap_owner_for_session(
+            &s,
+            "u-env",
+            "env@example.test",
+            "member",
+            "127.0.0.1",
+        )
+        .await
+        .unwrap();
+        assert_eq!(role, "owner");
+        let role = crate::apply::bootstrap_owner_for_session(
+            &s,
+            "u-second",
+            "second@example.test",
+            "member",
+            "127.0.0.1",
+        )
+        .await
+        .unwrap();
+        assert_eq!(role, "member");
+        sqlx::query("UPDATE app_users SET role='member' WHERE id='u-env'")
+            .execute(&s.pool)
+            .await
+            .unwrap();
+        let role = crate::apply::bootstrap_owner_for_session(
+            &s,
+            "u-env",
+            "env@example.test",
+            "member",
+            "127.0.0.1",
+        )
+        .await
+        .unwrap();
+        assert_eq!(role, "member", "sealed marker must prevent re-elevation");
+    }
+
+    #[tokio::test]
+    async fn role_change_audit_is_atomic() {
+        let s = test_state(vec![]).await;
+        seed(&s).await;
+        seed_owner(&s).await;
+        sqlx::query("ALTER TABLE audit_events RENAME TO audit_events_broken")
+            .execute(&s.pool)
+            .await
+            .unwrap();
+        let err = set_company_role(
+            State(s.clone()),
+            Extension(owner()),
+            Path("u-alice".into()),
+            Json(SetCompanyRoleBody {
+                role: "admin".into(),
+            }),
+        )
+        .await
+        .expect_err("audit failure must roll back role change");
+        assert_eq!(err.0, StatusCode::INTERNAL_SERVER_ERROR);
+        let role: String = sqlx::query_scalar("SELECT role FROM app_users WHERE id='u-alice'")
+            .fetch_one(&s.pool)
+            .await
+            .unwrap();
+        assert_eq!(role, "member");
+    }
+
+    #[tokio::test]
+    async fn session_role_and_is_admin_are_consistent() {
+        let s = test_state(vec!["member@example.test".into()]).await;
+        for (role, is_admin) in [("member", false), ("admin", true), ("owner", true)] {
+            let v = crate::session(
+                State(s.clone()),
+                Extension(person("u-x", "member@example.test", role)),
+            )
+            .await
+            .0;
+            assert_eq!(v["role"], role);
+            assert_eq!(v["is_admin"], is_admin);
+        }
     }
 }

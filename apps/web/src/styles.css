@@ -888,3 +888,5 @@ dialog.confirm h2 { font-family: var(--iris-font-display); font-weight: 800; fon
   .mail-layout[data-view="list"] .list-pane,
   .reader-body > * { animation: none; }
 }
+
+.admin-role-select { min-width: 7.5rem; }

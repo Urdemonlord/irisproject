@@ -123,14 +123,11 @@ pub struct Config {
     /// rendering HTML mail in a same-origin srcdoc iframe. Only used to
     /// build one-time render URLs; never a secret.
     pub mail_content_origin: String,
-    /// Admin allow-list for the read-only admin dashboard
-    /// (`GET /api/v1/admin/summary`). Read from `IRIS_ADMIN_EMAILS`
-    /// (comma-separated, lowercased). Empty = nobody is an admin: every
-    /// admin request answers 403. There is no admin role in the login
-    /// flow and `app_users.role` is never read or written by any code,
-    /// so an explicit env list is the gate: it is visible in the
-    /// deployment config, needs no hand-editing of the production
-    /// database, and fails closed when unset.
+    /// Owner-bootstrap list, read from `IRIS_ADMIN_EMAILS`
+    /// (comma-separated, lowercased). The first listed email to sign
+    /// in while no owner exists becomes the company owner, once;
+    /// after that the list is inert and `app_users.role`
+    /// (owner/admin/member) is the only authorization source.
     pub admin_emails: Vec<String>,
 }
 

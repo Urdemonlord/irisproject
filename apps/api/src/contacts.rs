@@ -236,6 +236,7 @@ mod tests {
         CurrentUser {
             user_id: id.to_string(),
             email: format!("{id}@example.test"),
+            role: "member".into(),
             creds: Creds {
                 user: id.to_string(),
                 pass: "secret".into(),

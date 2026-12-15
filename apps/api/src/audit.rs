@@ -64,6 +64,45 @@ pub(crate) const ALIAS_DELETE: &str = "alias.delete";
 pub(crate) const CATCHALL_SET: &str = "catchall.set";
 /// A per-mailbox signature was saved (or cleared).
 pub(crate) const SIGNATURE_SAVE: &str = "signature.save";
+/// The owner changed a person's company role.
+pub(crate) const COMPANY_ROLE_CHANGE: &str = "company.role_change";
+/// The first owner was bootstrapped from `IRIS_ADMIN_EMAILS`.
+pub(crate) const COMPANY_OWNER_BOOTSTRAP: &str = "company.owner_bootstrap";
+
+/// Insert one audit event inside the caller's transaction. Unlike
+/// `record`, failure is returned so security-sensitive mutations
+/// (role change, owner bootstrap) roll back instead of committing
+/// without their audit row.
+#[allow(clippy::too_many_arguments)]
+pub(crate) async fn record_tx(
+    tx: &mut iris_database::session::SqliteTx<'_>,
+    user_id: Option<&str>,
+    actor_email: &str,
+    action: &str,
+    target_type: Option<&str>,
+    target_id: Option<&str>,
+    detail: serde_json::Value,
+    ip: Option<&str>,
+) -> Result<(), sqlx::Error> {
+    let detail = serde_json::to_string(&detail).unwrap_or_else(|_| "{}".to_string());
+    let ip = ip.filter(|s| !s.is_empty());
+    sqlx::query(
+        "INSERT INTO audit_events (id,actor_user_id,actor_email,action,target_type,target_id,detail,ip,created_at) \
+         VALUES (?,?,?,?,?,?,?,?,?)",
+    )
+    .bind(uuid::Uuid::new_v4().to_string())
+    .bind(user_id)
+    .bind(actor_email)
+    .bind(action)
+    .bind(target_type)
+    .bind(target_id)
+    .bind(detail)
+    .bind(ip)
+    .bind(iris_auth::now())
+    .execute(&mut **tx)
+    .await?;
+    Ok(())
+}
 
 /// Record one audit event. Best effort: a failed write is logged and
 /// swallowed, never returned, so the recorded action is unaffected.
@@ -150,7 +189,7 @@ pub(crate) async fn list(
     Extension(u): Extension<CurrentUser>,
     Query(q): Query<AuditQuery>,
 ) -> ApiResult {
-    admin::require_admin(&s.config, &u.email)?;
+    admin::require_admin(&u)?;
     let limit = q.limit.unwrap_or(50).clamp(1, 200) as i64;
     let before = match &q.before {
         Some(cursor) => Some(decode_cursor(cursor)?),
@@ -249,6 +288,13 @@ mod tests {
         CurrentUser {
             user_id: format!("u-{email}"),
             email: email.to_string(),
+            // The audit tests use admin@x.id as the admin actor; the
+            // gate is the DB role, so the helper mirrors that.
+            role: if email.starts_with("admin@") {
+                "admin".into()
+            } else {
+                "member".into()
+            },
             creds: Creds {
                 user: email.to_string(),
                 pass: secret_pass(),

@@ -32,9 +32,11 @@ commitment to ship it.
   inbox for report attachments (XML, gzip, zip), parse them, store
   per-report totals and per-source rows, and show totals per domain,
   per-domain detail, and the worst failing sources.
-- **Admin dashboard** — read-only users, quotas, and delivery status
-  in one place (`#/admin`), gated by the `IRIS_ADMIN_EMAILS`
-  allow-list (empty = nobody is an admin).
+- **Admin dashboard** — People with company roles (owner, admin,
+  member), quotas, and delivery status in one place (`#/admin`).
+  Owner and admin can open it; only the owner changes roles; the
+  last active owner cannot be demoted or disabled. The first owner
+  is bootstrapped once from `IRIS_ADMIN_EMAILS` at sign-in.
 - **Temporary inboxes** — anonymous, receive-only, 1-hour addresses;
   10 creates/hour per IP, 3 active per browser. Extendable by 1 hour,
   up to 5 times and 24 hours total life, or deleted early from the
