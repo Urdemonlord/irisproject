@@ -254,9 +254,10 @@ pub async fn revoke_sessions_tx(
     Ok(done.rows_affected())
 }
 
-/// Update the mirrored quota of one mailbox.
-pub async fn set_mailbox_quota(
-    pool: &SqlitePool,
+/// Update the mirrored quota of one mailbox, in the caller's
+/// transaction so the mirror and its audit row commit together.
+pub async fn set_mailbox_quota_tx(
+    tx: &mut SqliteTx<'_>,
     mailbox_id: &str,
     quota_bytes: i64,
     now: &str,
@@ -266,7 +267,7 @@ pub async fn set_mailbox_quota(
             .bind(quota_bytes)
             .bind(now)
             .bind(mailbox_id)
-            .execute(pool)
+            .execute(&mut **tx)
             .await?;
     Ok(done.rows_affected() > 0)
 }

@@ -209,9 +209,12 @@ POST  /api/v1/auth/password-reset/accept         {token, password} (public)
 
 Accept endpoints answer one generic 400 `invalid_token` for wrong,
 expired, used, and wrong-purpose tokens, and cap failures at
-5/minute/IP like login. Provisioning needs the Stalwart admin
-credential below; without it these endpoints answer 503
-`company_unavailable`.
+5/minute/IP like login. Creating a user, changing quota, and
+accepting a link need the Stalwart admin credential below; without
+it those endpoints answer 503 `company_unavailable`. Reissuing an
+invite, issuing a reset link, disable, and enable only touch the
+IRIS mirror, so they still work without the credential, but the
+issued link cannot be accepted until it is configured.
 
 ## Shared mailboxes
 
@@ -225,6 +228,16 @@ the IRIS grant. Revoking deletes the IRIS grant first, so access is
 denied on the next request even if the Stalwart removal fails; that
 failure is audited (`company.shared_sync_failed`) for the operator,
 and direct IMAP/JMAP group access may linger until reconciled.
+Both actions are idempotent and reconcile: re-granting a member
+re-asserts the Stalwart membership, and revoking a non-member
+re-attempts the Stalwart removal instead of answering 404, so
+repeating the admin action repairs a divergence in either
+direction. Renaming or changing quota writes the group account
+first (name as its `description`, quota read back), then mirror
+and audit in one transaction; a failure after the Stalwart write
+is audited with `mirror_failed` and repeating the PATCH
+reconciles. Rename needs the Stalwart admin credential too, so
+the name cannot drift between IRIS and Stalwart.
 Admins add and remove member-role people; only the owner manages
 owner/admin access. Send-as-shared is audited with the member as
 actor. Aliases, unlock, and unlink stay personal-mailbox only.
@@ -241,7 +254,9 @@ DELETE /api/v1/company/shared-mailboxes/:id/members/:user_id
 Shared mailboxes appear in the member's mailbox picker and compose
 From line. A queued send from a shared mailbox re-checks access at
 dispatch, so a send queued before a revoke does not go out as the
-group after it.
+group after it. The check fails closed: if it cannot be confirmed
+(query error, missing mailbox row) the send is deferred or failed,
+never sent.
 
 ## Configuration
 
@@ -259,7 +274,7 @@ Every variable in [`.env.example`](.env.example) is read by the code
 | `TURNSTILE_HOSTNAMES` | (empty) | Comma-separated frontend hostnames a Turnstile token must have been minted on (e.g. `mail.example.com`); while the secret is set, an empty list rejects every login. Loopback hostnames (`localhost`, `127.0.0.1`, `::1`) are rejected at startup in production (allowed outside production, for localhost testing) |
 | `STALWART_API_URL` | `http://localhost:8092` | JMAP API, loopback only |
 | `STALWART_MANAGEMENT_URL` | `http://127.0.0.1:8080` | Stalwart management (JMAP) API, loopback only — the alias and catch-all endpoints talk here, never to `STALWART_API_URL` |
-| `STALWART_ADMIN_USER`, `STALWART_ADMIN_PASSWORD` | (empty) | Stalwart admin credential for the management API (alias and catch-all changes, company user provisioning). The account must hold `sysAccountGet`, `sysAccountCreate`, `sysAccountUpdate`, `sysAccountDestroy`, `sysDomainGet` and `sysDomainUpdate`, and every permission of the accounts it changes (a System Administrator role account). While either is empty, alias and catch-all answer 503 `aliases_unavailable` and company provisioning answers 503 `company_unavailable` |
+| `STALWART_ADMIN_USER`, `STALWART_ADMIN_PASSWORD` | (empty) | Stalwart admin credential for the management API (alias and catch-all changes, company user provisioning). The account must hold `sysAccountGet`, `sysAccountCreate`, `sysAccountUpdate`, `sysAccountDestroy`, `sysDomainGet` and `sysDomainUpdate`, and every permission of the accounts it changes (a System Administrator role account). While either is empty, alias and catch-all answer 503 `aliases_unavailable` and company create, quota, and link accept answer 503 `company_unavailable` |
 | `TEMP_INBOX_DOMAIN` | `inbox.example.com` | Domain for temporary addresses; needs a catch-all mailbox |
 | `TEMP_INBOX_DEFAULT_EXPIRY_HOURS` | `1` | Temp inbox lifetime |
 | `TEMP_INBOX_MAIL_USER`, `TEMP_INBOX_MAIL_PASSWORD` | (empty) | Catch-all mailbox credentials |

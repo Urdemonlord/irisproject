@@ -1817,6 +1817,28 @@ async fn mark_failed_or_release(s: &AppState, row: &sending_db::PendingSend, rea
     }
 }
 
+/// Dispatch decision for the shared-access re-check. Anything
+/// that cannot confirm access blocks the send: `CheckFailed`
+/// defers for retry, the rest fail the row. Only a confirmed
+/// personal mailbox, or a shared mailbox the sender still holds
+/// a grant for, proceeds.
+#[derive(Debug, PartialEq, Eq)]
+enum DispatchGate {
+    Proceed,
+    SharedAccessRevoked,
+    MailboxMissing,
+    CheckFailed,
+}
+
+fn dispatch_gate(state: &Result<Option<(String, i64)>, sqlx::Error>) -> DispatchGate {
+    match state {
+        Err(_) => DispatchGate::CheckFailed,
+        Ok(None) => DispatchGate::MailboxMissing,
+        Ok(Some((kind, has))) if kind == "shared" && *has == 0 => DispatchGate::SharedAccessRevoked,
+        Ok(Some(_)) => DispatchGate::Proceed,
+    }
+}
+
 /// Deliver one claimed row through the same code path an immediate
 /// send used to take: hourly cap first, then the relay for other
 /// domains (with the Sent copy filed afterwards) or JMAP submission
@@ -1843,7 +1865,10 @@ async fn deliver_pending_send(s: &AppState, row: &sending_db::PendingSend) -> Re
     };
     // A shared mailbox send queued before a revoke must not go
     // out as the group after it: re-check access at dispatch.
-    let shared_state: Option<(String, i64)> = sqlx::query_as(
+    // Fail closed: a query error defers for retry and a missing
+    // mailbox row fails the send, because neither can confirm
+    // the sender still holds the mailbox it claims to send as.
+    let shared_state: Result<Option<(String, i64)>, sqlx::Error> = sqlx::query_as(
         "SELECT pm.kind, EXISTS (SELECT 1 FROM mailbox_access ma \
                                  WHERE ma.mailbox_id = pm.id AND ma.user_id = ?) \
          FROM permanent_mailboxes pm WHERE pm.id = ?",
@@ -1851,12 +1876,21 @@ async fn deliver_pending_send(s: &AppState, row: &sending_db::PendingSend) -> Re
     .bind(&row.user_id)
     .bind(&row.mailbox_id)
     .fetch_optional(&s.pool)
-    .await
-    .ok()
-    .flatten();
-    if matches!(&shared_state, Some((kind, has)) if kind == "shared" && *has == 0) {
-        mark_failed_or_release(s, row, "shared_access_revoked").await;
-        return Err("shared_access_revoked".into());
+    .await;
+    match dispatch_gate(&shared_state) {
+        DispatchGate::Proceed => {}
+        DispatchGate::SharedAccessRevoked => {
+            mark_failed_or_release(s, row, "shared_access_revoked").await;
+            return Err("shared_access_revoked".into());
+        }
+        DispatchGate::MailboxMissing => {
+            mark_failed_or_release(s, row, "mailbox_missing").await;
+            return Err("mailbox_missing".into());
+        }
+        DispatchGate::CheckFailed => {
+            defer_pending_send(s, &row.id, row.attempts).await;
+            return Err("shared_access_check_failed".into());
+        }
     }
     // The row carries the sending mailbox's own address and sealed app
     // password (see `queue_pending_send`): the sweeper rebuilds the
@@ -3075,4 +3109,40 @@ pub(crate) async fn persist_login(
     .await?;
     tx.commit().await?;
     Ok(user_id)
+}
+
+#[cfg(test)]
+mod dispatch_gate_tests {
+    use super::{dispatch_gate, DispatchGate};
+
+    #[test]
+    fn confirmed_access_proceeds() {
+        assert_eq!(
+            dispatch_gate(&Ok(Some(("personal".into(), 0)))),
+            DispatchGate::Proceed
+        );
+        assert_eq!(
+            dispatch_gate(&Ok(Some(("shared".into(), 1)))),
+            DispatchGate::Proceed
+        );
+    }
+
+    #[test]
+    fn revoked_shared_access_fails_the_send() {
+        assert_eq!(
+            dispatch_gate(&Ok(Some(("shared".into(), 0)))),
+            DispatchGate::SharedAccessRevoked
+        );
+    }
+
+    #[test]
+    fn unconfirmable_access_never_proceeds() {
+        // Query failure defers for retry; a missing mailbox row
+        // fails. Neither may fall through to sending as the group.
+        assert_eq!(
+            dispatch_gate(&Err(sqlx::Error::PoolTimedOut)),
+            DispatchGate::CheckFailed
+        );
+        assert_eq!(dispatch_gate(&Ok(None)), DispatchGate::MailboxMissing);
+    }
 }

@@ -1,6 +1,7 @@
 import { SITE, footerLinks, initSite, setPage } from './site'
 import { INTEGRATION_DOCS_HTML } from './docs-integrations'
 import { createPeopleSearchControls, peopleSearchError } from './people-search'
+import { fetchAllPeoplePages, PICKER_PAGE_SIZE } from './people-picker'
 import { applySessionIfCurrent, type SessionInfo } from './account-session'
 
 type Summary = { id: string; from: string; to: string[]; subject: string; preview: string; received_at: string; is_read: boolean; is_draft?: boolean; has_attachment?: boolean; is_starred?: boolean; labels?: string[]; thread_id?: string | null }
@@ -3416,7 +3417,9 @@ async function renderAdmin() {
       api<AdminSummary>('/api/v1/admin/summary'),
       api<CompanyPeople>(`/api/v1/company/people?${peopleParams.toString()}`),
       api<{ shared_mailboxes: SharedMailbox[] }>('/api/v1/company/shared-mailboxes'),
-      api<CompanyPeople>('/api/v1/company/people?limit=100&offset=0'),
+      // Every page, not just the first 100: the picker must be
+      // able to add anyone in the company.
+      fetchAllPeoplePages((offset) => api<CompanyPeople>(`/api/v1/company/people?limit=${PICKER_PAGE_SIZE}&offset=${offset}`)),
     ])
     const t24 = s.delivery.transactional_last_24h
     const tempActive = s.temp_inboxes.by_status.active?.count ?? 0
@@ -3450,6 +3453,8 @@ async function renderAdmin() {
       } catch (err) { toast(adminError(err)) }
     }
     const editQuota = async (u: AdminUser) => {
+      // mailboxes[0] is the primary (oldest) mailbox, the one the
+      // quota endpoint writes to; the server orders it first.
       const currentGb = u.mailboxes.length ? u.mailboxes[0].quota_bytes / 1073741824 : 1
       await promptDialog({
         title: `Quota for ${u.email}`,
@@ -3833,7 +3838,7 @@ async function renderAdmin() {
     }
     const sharedRows = shared.shared_mailboxes.map((mb) => {
       const memberIds = new Set(mb.members.map((m) => m.user_id))
-      const candidates = pickerPeople.people.filter((person) => person.status === 'active' && !memberIds.has(person.id))
+      const candidates = pickerPeople.filter((person) => person.status === 'active' && !memberIds.has(person.id))
       const pick = h('select', { className: 'org-select', 'aria-label': `Add member to ${mb.email_address}` },
         ...candidates.map((person) => h('option', { value: person.id }, `${person.display_name} <${person.email}>`))) as HTMLSelectElement
       const addBtn = btn('btn btn-secondary btn-sm', 'Add member', undefined, {

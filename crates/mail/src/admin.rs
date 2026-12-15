@@ -475,6 +475,19 @@ impl AdminClient {
         .await
     }
 
+    /// Sets the account `description` (the display name written at
+    /// create). Same field on the Group variant, so a shared
+    /// mailbox rename syncs to Stalwart instead of drifting.
+    /// Live behavior is UNVERIFIED; tests use a fake server.
+    pub async fn set_account_description(
+        &self,
+        account_id: &str,
+        description: &str,
+    ) -> Result<(), MailError> {
+        self.update_account(account_id, json!({"description": description}))
+            .await
+    }
+
     /// Sets the disk quota (`quotas.maxDiskQuota`, bytes).
     pub async fn set_account_quota(
         &self,
@@ -762,6 +775,10 @@ mod tests {
             .await
             .unwrap();
         client.set_account_quota("acct-1", 2048).await.unwrap();
+        client
+            .set_account_description("acct-1", "Hello Team")
+            .await
+            .unwrap();
 
         let refused = fake_admin_server(
             200,

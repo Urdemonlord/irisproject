@@ -21,6 +21,12 @@
 //!   Stalwart removal is audited for the operator and IRIS stays
 //!   denied. Direct IMAP/JMAP group access may linger until the
 //!   operator reconciles; that is named, not hidden.
+//! * Reconciliation is the same two calls, both idempotent:
+//!   re-granting an existing member re-asserts the Stalwart
+//!   membership, and revoking a non-member re-attempts the
+//!   Stalwart removal instead of answering 404. A divergence in
+//!   either direction is repaired by repeating the admin action,
+//!   never only by hand in Stalwart.
 //!
 //! Role rules follow Slice 2: members get 403 on this admin API.
 //! An admin manages shared mailboxes and may add or remove
@@ -31,7 +37,9 @@
 //! mailbox the same way Stalwart does (full access).
 
 use crate::admin::require_admin;
-use crate::company::{actor_now, admin_client, may_act_on, valid_quota, DEFAULT_QUOTA_BYTES};
+use crate::company::{
+    actor_in_tx, actor_now, admin_client, may_act_on, valid_quota, DEFAULT_QUOTA_BYTES,
+};
 use crate::email_address::valid_email_address;
 use crate::{audit, ApiError, ApiResult, AppState, CurrentUser, S};
 use axum::{
@@ -216,8 +224,17 @@ pub(crate) struct UpdateSharedBody {
 }
 
 /// `PATCH /api/v1/company/shared-mailboxes/:mailbox_id`: rename
-/// and/or requota. Quota writes to the group account and reads
-/// back; the mirror stores what the server reports.
+/// and/or requota. Both fields write to the group account first
+/// (display name as its `description`, quota read back where the
+/// API allows); mirror and audit then commit in one transaction
+/// with the actor rechecked inside it, mirroring Slice 2
+/// `set_quota`. A failed read-back mirrors the requested quota
+/// and flags it in the audit instead of erroring as if nothing
+/// changed. Any failure after a Stalwart write may have landed
+/// leaves an audit row naming the stale mirror; repeating the
+/// same PATCH reconciles, because both writes are idempotent.
+/// Needs the Stalwart admin credential even for a rename, so the
+/// name cannot drift between IRIS and Stalwart.
 pub(crate) async fn update_shared(
     State(s): S,
     Extension(u): Extension<CurrentUser>,
@@ -237,49 +254,98 @@ pub(crate) async fn update_shared(
     }
     let _guard = s.organize_lock.lock().await;
     let mb = load_shared_or_404(&s, &mailbox_id).await?;
+    // Fresh actor right before the Stalwart writes narrows the
+    // demotion window; the transaction recheck plus the
+    // mirror-failure audit below cover the rest.
+    actor_now(&s, &u).await?;
+    let client = admin_client(&s)?;
     let mut effective_quota = mb.quota_bytes;
-    if let Some(quota) = body.quota_bytes {
-        let client = admin_client(&s)?;
-        client
-            .set_account_quota(&mb.mail_server_account_id, quota)
-            .await?;
-        effective_quota = client
-            .get_account_quota(&mb.mail_server_account_id)
-            .await?
-            .unwrap_or(quota);
+    let mut read_back_failed = false;
+    let applied = async {
+        if let Some(name) = &display_name {
+            client
+                .set_account_description(&mb.mail_server_account_id, name)
+                .await?;
+        }
+        if let Some(quota) = body.quota_bytes {
+            client
+                .set_account_quota(&mb.mail_server_account_id, quota)
+                .await?;
+            // Read back: the mirror stores what the server
+            // reports, not what we asked for. A failed read-back
+            // does not undo the accepted write.
+            match client.get_account_quota(&mb.mail_server_account_id).await {
+                Ok(reported) => effective_quota = reported.unwrap_or(quota),
+                Err(_) => {
+                    effective_quota = quota;
+                    read_back_failed = true;
+                }
+            }
+        }
+        let now = auth::now();
+        let mut tx = s.pool.begin_with("BEGIN IMMEDIATE").await?;
+        let actor = admin_db::load_user_status_tx(&mut tx, &u.user_id).await?;
+        if !matches!(actor, Some((_, ref status, ref role))
+            if status == "active" && (role == "owner" || role == "admin"))
+        {
+            return Err(ApiError(StatusCode::FORBIDDEN, "forbidden"));
+        }
+        if !shared_db::update_shared_tx(
+            &mut tx,
+            &mailbox_id,
+            display_name.as_deref(),
+            body.quota_bytes.map(|_| effective_quota),
+            &now,
+        )
+        .await?
+        {
+            return Err(ApiError(StatusCode::NOT_FOUND, "not_found"));
+        }
+        audit::record_tx(
+            &mut tx,
+            Some(&u.user_id),
+            &u.email,
+            audit::COMPANY_SHARED_UPDATE,
+            Some("mailbox"),
+            Some(&mailbox_id),
+            json!({
+                "email": mb.email_address,
+                "display_name": display_name,
+                "quota_bytes": body.quota_bytes.map(|_| effective_quota),
+                "read_back_failed": read_back_failed,
+            }),
+            Some(&u.ip),
+        )
+        .await?;
+        tx.commit().await?;
+        Ok::<(), ApiError>(())
     }
-    let now = auth::now();
-    let mut tx = s.pool.begin_with("BEGIN IMMEDIATE").await?;
-    let actor = admin_db::load_user_status_tx(&mut tx, &u.user_id).await?;
-    if !matches!(actor, Some((_, ref status, ref role))
-        if status == "active" && (role == "owner" || role == "admin"))
-    {
-        return Err(ApiError(StatusCode::FORBIDDEN, "forbidden"));
+    .await;
+    if let Err(err) = applied {
+        // Stalwart may already hold the new name and/or quota
+        // while the mirror is stale (partial write, demoted
+        // actor, mirror failure). Leave an audit row naming that
+        // before surfacing the error; repeating the PATCH
+        // reconciles.
+        audit::record(
+            &s.pool,
+            Some(&u.user_id),
+            &u.email,
+            audit::COMPANY_SHARED_UPDATE,
+            Some("mailbox"),
+            Some(&mailbox_id),
+            json!({
+                "email": mb.email_address,
+                "display_name": display_name,
+                "quota_bytes": body.quota_bytes.map(|_| effective_quota),
+                "read_back_failed": read_back_failed,
+                "mirror_failed": true,
+            }),
+            Some(&u.ip),
+        )
+        .await;
+        return Err(err);
     }
-    shared_db::update_shared_tx(
-        &mut tx,
-        &mailbox_id,
-        display_name.as_deref(),
-        body.quota_bytes.map(|_| effective_quota),
-        &now,
-    )
-    .await?;
-    audit::record_tx(
-        &mut tx,
-        Some(&u.user_id),
-        &u.email,
-        audit::COMPANY_SHARED_UPDATE,
-        Some("mailbox"),
-        Some(&mailbox_id),
-        json!({
-            "email": mb.email_address,
-            "display_name": display_name,
-            "quota_bytes": body.quota_bytes.map(|_| effective_quota),
-        }),
-        Some(&u.ip),
-    )
-    .await?;
-    tx.commit().await?;
     let mb = load_shared_or_404(&s, &mailbox_id).await?;
     let members = shared_db::list_members(&s.pool, &mailbox_id).await?;
     Ok(Json(shared_json(&mb, &members)).into_response())
@@ -309,9 +375,86 @@ async fn load_member_target(
     Ok(person)
 }
 
+/// IRIS side of a grant, in one write transaction: actor and
+/// target role/status are reloaded inside it, so a target
+/// promoted to admin/owner or disabled after the handler loaded
+/// it (and after the Stalwart membership write) cannot ride the
+/// stale snapshot into a grant. Returns true when a new grant
+/// row landed, false on an idempotent re-grant.
+async fn grant_mirror(
+    s: &AppState,
+    u: &CurrentUser,
+    mb: &shared_db::SharedMailbox,
+    person: &company_db::CompanyPerson,
+    access_role: &str,
+) -> Result<bool, ApiError> {
+    let now = auth::now();
+    let mut tx = s.pool.begin_with("BEGIN IMMEDIATE").await?;
+    let (target_status, _) = actor_in_tx(&mut tx, u, &person.id).await?;
+    if target_status != "active" {
+        return Err(ApiError(StatusCode::CONFLICT, "user_not_active"));
+    }
+    let inserted =
+        shared_db::grant_tx(&mut tx, &mb.id, &person.id, access_role, &u.user_id, &now).await?;
+    audit::record_tx(
+        &mut tx,
+        Some(&u.user_id),
+        &u.email,
+        audit::COMPANY_SHARED_GRANT,
+        Some("mailbox"),
+        Some(&mb.id),
+        json!({
+            "email": mb.email_address,
+            "member_email": person.email,
+            "access_role": access_role,
+            "reconciled": !inserted,
+        }),
+        Some(&u.ip),
+    )
+    .await?;
+    tx.commit().await?;
+    Ok(inserted)
+}
+
+/// IRIS side of a revoke, in one write transaction with actor
+/// and target role reloaded inside it. Returns true when a
+/// grant row was deleted, false when there was none; the caller
+/// attempts the Stalwart removal either way, so a repeat revoke
+/// reconciles a leftover membership instead of answering 404.
+async fn revoke_mirror(
+    s: &AppState,
+    u: &CurrentUser,
+    mb: &shared_db::SharedMailbox,
+    person: &company_db::CompanyPerson,
+) -> Result<bool, ApiError> {
+    let mut tx = s.pool.begin_with("BEGIN IMMEDIATE").await?;
+    actor_in_tx(&mut tx, u, &person.id).await?;
+    let removed = shared_db::revoke_tx(&mut tx, &mb.id, &person.id).await?;
+    audit::record_tx(
+        &mut tx,
+        Some(&u.user_id),
+        &u.email,
+        audit::COMPANY_SHARED_REVOKE,
+        Some("mailbox"),
+        Some(&mb.id),
+        json!({
+            "email": mb.email_address,
+            "member_email": person.email,
+            "reconciled": !removed,
+        }),
+        Some(&u.ip),
+    )
+    .await?;
+    tx.commit().await?;
+    Ok(removed)
+}
+
 /// `POST /api/v1/company/shared-mailboxes/:mailbox_id/members`:
 /// grant access. Stalwart membership first, IRIS grant second,
-/// rollback on IRIS failure. Re-grant is idempotent.
+/// rollback on IRIS failure. Re-grant is idempotent and
+/// re-asserts the Stalwart membership, so a grant row whose
+/// membership never landed (or was removed in Stalwart) is
+/// repaired by granting again.
 pub(crate) async fn add_member(
     State(s): S,
     Extension(u): Extension<CurrentUser>,
@@ -333,63 +476,28 @@ pub(crate) async fn add_member(
     let Some(user_account_id) = person.mail_server_account_id.clone() else {
         return Err(ApiError(StatusCode::CONFLICT, "no_mailbox"));
     };
-    if shared_db::has_access(&s.pool, &mailbox_id, &person.id).await? {
-        let members = shared_db::list_members(&s.pool, &mailbox_id).await?;
-        return Ok(Json(shared_json(&mb, &members)).into_response());
+    // Fresh actor before the Stalwart write; the mirror
+    // transaction rechecks actor and target again and the
+    // rollback below compensates if either changed meanwhile.
+    let fresh_role = actor_now(&s, &u).await?;
+    if !may_act_on(&fresh_role, &person.role) {
+        return Err(ApiError(StatusCode::FORBIDDEN, "forbidden"));
     }
     let client = admin_client(&s)?;
     // Stalwart first: IRIS must never grant what the mail server
-    // would refuse.
+    // would refuse. The patch is idempotent, so a re-grant
+    // reconciles a missing membership instead of short-circuiting.
     client
         .add_member_group(&user_account_id, &mb.mail_server_account_id)
         .await?;
-    let now = auth::now();
-    let mirror = async {
-        let mut tx = s.pool.begin_with("BEGIN IMMEDIATE").await?;
-        let actor = admin_db::load_user_status_tx(&mut tx, &u.user_id).await?;
-        let fresh_role = match actor {
-            Some((_, ref status, ref role))
-                if status == "active" && (role == "owner" || role == "admin") =>
-            {
-                role.clone()
-            }
-            _ => return Err(ApiError(StatusCode::FORBIDDEN, "forbidden")),
-        };
-        if !may_act_on(&fresh_role, &person.role) {
-            return Err(ApiError(StatusCode::FORBIDDEN, "forbidden"));
-        }
-        shared_db::grant_tx(
-            &mut tx,
-            &mailbox_id,
-            &person.id,
-            access_role,
-            &u.user_id,
-            &now,
-        )
-        .await?;
-        audit::record_tx(
-            &mut tx,
-            Some(&u.user_id),
-            &u.email,
-            audit::COMPANY_SHARED_GRANT,
-            Some("mailbox"),
-            Some(&mailbox_id),
-            json!({
-                "email": mb.email_address,
-                "member_email": person.email,
-                "access_role": access_role,
-            }),
-            Some(&u.ip),
-        )
-        .await?;
-        tx.commit().await?;
-        Ok::<(), ApiError>(())
-    }
-    .await;
-    if let Err(err) = mirror {
-        // Roll the membership back. If rollback also fails, audit
-        // the divergence: Stalwart would let them in directly,
-        // IRIS still denies.
+    if let Err(err) = grant_mirror(&s, &u, &mb, &person, access_role).await {
+        // Roll the membership back, even on a re-grant: a refused
+        // mirror (promoted or disabled target, demoted actor)
+        // must not leave Stalwart access the fresh check just
+        // denied. A grant row that already existed stays, and a
+        // later authorized re-grant re-asserts the membership.
+        // If rollback also fails, audit the divergence: Stalwart
+        // would let them in directly, IRIS still denies.
         if client
             .remove_member_group(&user_account_id, &mb.mail_server_account_id)
             .await
@@ -419,7 +527,12 @@ pub(crate) async fn add_member(
 
 /// `DELETE /api/v1/company/shared-mailboxes/:mailbox_id/members/:user_id`:
 /// revoke access. IRIS grant deleted first (denied next request),
-/// Stalwart membership second, sync failure audited.
+/// Stalwart membership second, sync failure audited. Idempotent:
+/// revoking someone with no grant row still attempts the
+/// Stalwart removal and answers success, so a repeat revoke
+/// after a sync failure reconciles the leftover membership.
+/// Unknown mailbox or person is still 404, and the role rule
+/// still applies.
 pub(crate) async fn remove_member(
     State(s): S,
     Extension(u): Extension<CurrentUser>,
@@ -431,38 +544,10 @@ pub(crate) async fn remove_member(
     let mb = load_shared_or_404(&s, &mailbox_id).await?;
     let person = load_member_target(&s, &actor_role, &user_id).await?;
     // IRIS first: this delete is the revoke's effective moment.
-    {
-        let mut tx = s.pool.begin_with("BEGIN IMMEDIATE").await?;
-        let actor = admin_db::load_user_status_tx(&mut tx, &u.user_id).await?;
-        let fresh_role = match actor {
-            Some((_, ref status, ref role))
-                if status == "active" && (role == "owner" || role == "admin") =>
-            {
-                role.clone()
-            }
-            _ => return Err(ApiError(StatusCode::FORBIDDEN, "forbidden")),
-        };
-        if !may_act_on(&fresh_role, &person.role) {
-            return Err(ApiError(StatusCode::FORBIDDEN, "forbidden"));
-        }
-        if !shared_db::revoke_tx(&mut tx, &mailbox_id, &person.id).await? {
-            return Err(ApiError(StatusCode::NOT_FOUND, "not_found"));
-        }
-        audit::record_tx(
-            &mut tx,
-            Some(&u.user_id),
-            &u.email,
-            audit::COMPANY_SHARED_REVOKE,
-            Some("mailbox"),
-            Some(&mailbox_id),
-            json!({"email": mb.email_address, "member_email": person.email}),
-            Some(&u.ip),
-        )
-        .await?;
-        tx.commit().await?;
-    }
-    // Stalwart second. Failure does not resurrect IRIS access; it
-    // is audited so the operator can remove the membership, until
+    revoke_mirror(&s, &u, &mb, &person).await?;
+    // Stalwart second, attempted even when no grant row existed
+    // (reconciliation). Failure does not resurrect IRIS access;
+    // it is audited so the operator can retry the revoke, until
     // which direct IMAP/JMAP group access may linger.
     let sync = async {
         let client = admin_client(&s)?;
@@ -525,6 +610,7 @@ mod tests {
         state: Arc<Mutex<FakeState>>,
         destroy_fails: Arc<AtomicBool>,
         update_fails: Arc<AtomicBool>,
+        get_fails: Arc<AtomicBool>,
         _task: tokio::task::JoinHandle<()>,
     }
 
@@ -534,8 +620,13 @@ mod tests {
         let state = Arc::new(Mutex::new(FakeState::default()));
         let destroy_fails = Arc::new(AtomicBool::new(false));
         let update_fails = Arc::new(AtomicBool::new(false));
-        let (task_state, task_destroy, task_update) =
-            (state.clone(), destroy_fails.clone(), update_fails.clone());
+        let get_fails = Arc::new(AtomicBool::new(false));
+        let (task_state, task_destroy, task_update, task_get) = (
+            state.clone(),
+            destroy_fails.clone(),
+            update_fails.clone(),
+            get_fails.clone(),
+        );
         let task = tokio::spawn(async move {
             loop {
                 let Ok(Ok((mut stream, _))) =
@@ -588,13 +679,17 @@ mod tests {
                     ], "notFound": []}),
                     "x:Account/get" => {
                         let id = args["ids"][0].as_str().unwrap_or_default();
-                        let st = task_state.lock().unwrap();
-                        match st.accounts.get(id) {
-                            Some(acct) => json!({"list": [{
+                        if task_get.load(Ordering::SeqCst) {
+                            json!({"list": [], "notFound": [id]})
+                        } else {
+                            let st = task_state.lock().unwrap();
+                            match st.accounts.get(id) {
+                                Some(acct) => json!({"list": [{
                                 "id": id,
                                 "quotas": acct["quotas"].clone(),
                             }], "notFound": []}),
-                            None => json!({"list": [], "notFound": [id]}),
+                                None => json!({"list": [], "notFound": [id]}),
+                            }
                         }
                     }
                     "x:Account/set" => {
@@ -681,6 +776,7 @@ mod tests {
             state,
             destroy_fails,
             update_fails,
+            get_fails,
             _task: task,
         }
     }
@@ -1069,5 +1165,229 @@ mod tests {
             fake.state.lock().unwrap().accounts["acct-hello"]["quotas"]["maxDiskQuota"],
             4096
         );
+        // Rename syncs to the group description, not mirror-only.
+        assert_eq!(
+            fake.state.lock().unwrap().accounts["acct-hello"]["description"],
+            "Hello Team"
+        );
+    }
+
+    #[tokio::test]
+    async fn stale_target_snapshot_cannot_ride_promotion_or_disable() {
+        let fake = fake_mgmt().await;
+        let s = test_state(&fake).await;
+        let mb_id = create_hello(&s).await;
+        let mb = load_shared_or_404(&s, &mb_id).await.unwrap();
+        // Snapshot taken while the target was a member; the target
+        // is then promoted. The mirror transaction must refuse an
+        // admin grant and revoke off the stale snapshot.
+        let stale = company_db::load_person(&s.pool, "u-member")
+            .await
+            .unwrap()
+            .unwrap();
+        sqlx::query("UPDATE app_users SET role = 'admin' WHERE id = 'u-member'")
+            .execute(&s.pool)
+            .await
+            .unwrap();
+        let err = grant_mirror(&s, &admin(), &mb, &stale, "member")
+            .await
+            .unwrap_err();
+        assert_eq!(err.0, StatusCode::FORBIDDEN);
+        let err = revoke_mirror(&s, &admin(), &mb, &stale).await.unwrap_err();
+        assert_eq!(err.0, StatusCode::FORBIDDEN);
+        assert!(!shared_db::has_access(&s.pool, &mb_id, "u-member")
+            .await
+            .unwrap());
+
+        // Disabled after the snapshot: no grant that would turn
+        // active again on re-enable.
+        sqlx::query(
+            "UPDATE app_users SET role = 'member', status = 'disabled' WHERE id = 'u-member'",
+        )
+        .execute(&s.pool)
+        .await
+        .unwrap();
+        let err = grant_mirror(&s, &admin(), &mb, &stale, "member")
+            .await
+            .unwrap_err();
+        assert_eq!(err.0, StatusCode::CONFLICT);
+        assert!(!shared_db::has_access(&s.pool, &mb_id, "u-member")
+            .await
+            .unwrap());
+    }
+
+    #[tokio::test]
+    async fn regrant_and_repeat_revoke_reconcile_stalwart_membership() {
+        let fake = fake_mgmt().await;
+        let s = test_state(&fake).await;
+        let mb_id = create_hello(&s).await;
+        let grant = |s: Arc<AppState>, mb_id: String| async move {
+            add_member(
+                State(s),
+                Extension(owner()),
+                Path(mb_id),
+                Json(AddMemberBody {
+                    user_id: "u-member".into(),
+                    access_role: None,
+                }),
+            )
+            .await
+        };
+        grant(s.clone(), mb_id.clone()).await.unwrap();
+        // Membership lost in Stalwart, grant row stays: re-grant
+        // re-asserts it instead of short-circuiting on has_access.
+        fake.state
+            .lock()
+            .unwrap()
+            .memberships
+            .insert("acct-u-member".into(), Vec::new());
+        grant(s.clone(), mb_id.clone()).await.unwrap();
+        assert_eq!(
+            fake.state.lock().unwrap().memberships["acct-u-member"],
+            vec!["acct-hello".to_string()]
+        );
+        assert_eq!(
+            shared_db::list_members(&s.pool, &mb_id)
+                .await
+                .unwrap()
+                .len(),
+            1
+        );
+
+        // Revoke with Stalwart failing: IRIS denied, membership
+        // left over. A repeat revoke retries the removal instead
+        // of answering 404.
+        fake.update_fails.store(true, Ordering::SeqCst);
+        remove_member(
+            State(s.clone()),
+            Extension(owner()),
+            Path((mb_id.clone(), "u-member".to_string())),
+        )
+        .await
+        .unwrap();
+        assert!(owned_mailbox(&s, &member(), &mb_id).await.is_err());
+        assert_eq!(
+            fake.state.lock().unwrap().memberships["acct-u-member"],
+            vec!["acct-hello".to_string()]
+        );
+        fake.update_fails.store(false, Ordering::SeqCst);
+        remove_member(
+            State(s.clone()),
+            Extension(owner()),
+            Path((mb_id.clone(), "u-member".to_string())),
+        )
+        .await
+        .unwrap();
+        assert!(fake.state.lock().unwrap().memberships["acct-u-member"].is_empty());
+
+        // Revoking a never-member is idempotent success; unknown
+        // person is still 404.
+        remove_member(
+            State(s.clone()),
+            Extension(owner()),
+            Path((mb_id.clone(), "u-other".to_string())),
+        )
+        .await
+        .unwrap();
+        assert_eq!(
+            remove_member(
+                State(s.clone()),
+                Extension(owner()),
+                Path((mb_id.clone(), "u-nope".to_string())),
+            )
+            .await
+            .err()
+            .unwrap()
+            .0,
+            StatusCode::NOT_FOUND
+        );
+    }
+
+    #[tokio::test]
+    async fn update_read_back_and_mirror_failures_are_audited_not_hidden() {
+        let fake = fake_mgmt().await;
+        let s = test_state(&fake).await;
+        let mb_id = create_hello(&s).await;
+        // Read-back fails after the quota write landed: mirror the
+        // requested value and flag it, do not error.
+        fake.get_fails.store(true, Ordering::SeqCst);
+        let resp = update_shared(
+            State(s.clone()),
+            Extension(admin()),
+            Path(mb_id.clone()),
+            Json(UpdateSharedBody {
+                display_name: None,
+                quota_bytes: Some(8192),
+            }),
+        )
+        .await
+        .unwrap();
+        assert_eq!(body_json(resp).await["quota_bytes"], 8192);
+        let detail: String = sqlx::query_scalar(
+            "SELECT detail FROM audit_events WHERE action = 'company.shared_update' \
+             ORDER BY created_at DESC, rowid DESC LIMIT 1",
+        )
+        .fetch_one(&s.pool)
+        .await
+        .unwrap();
+        assert!(detail.contains("\"read_back_failed\":true"), "{detail}");
+        fake.get_fails.store(false, Ordering::SeqCst);
+
+        // Mirror fails after Stalwart landed: error surfaces, the
+        // stale mirror is named in an audit row, and repeating
+        // the PATCH after the fault clears reconciles.
+        sqlx::query(
+            "CREATE TRIGGER fail_shared_update BEFORE UPDATE ON permanent_mailboxes \
+             WHEN NEW.kind = 'shared' BEGIN SELECT RAISE(ABORT, 'forced'); END",
+        )
+        .execute(&s.pool)
+        .await
+        .unwrap();
+        assert!(update_shared(
+            State(s.clone()),
+            Extension(admin()),
+            Path(mb_id.clone()),
+            Json(UpdateSharedBody {
+                display_name: Some("Hello Again".into()),
+                quota_bytes: Some(16384),
+            }),
+        )
+        .await
+        .is_err());
+        assert_eq!(
+            fake.state.lock().unwrap().accounts["acct-hello"]["quotas"]["maxDiskQuota"],
+            16384
+        );
+        assert_eq!(
+            load_shared_or_404(&s, &mb_id).await.unwrap().quota_bytes,
+            8192
+        );
+        let mirror_failed: i64 = sqlx::query_scalar(
+            "SELECT COUNT(*) FROM audit_events WHERE action = 'company.shared_update' \
+             AND detail LIKE '%\"mirror_failed\":true%'",
+        )
+        .fetch_one(&s.pool)
+        .await
+        .unwrap();
+        assert_eq!(mirror_failed, 1);
+
+        sqlx::query("DROP TRIGGER fail_shared_update")
+            .execute(&s.pool)
+            .await
+            .unwrap();
+        let resp = update_shared(
+            State(s.clone()),
+            Extension(admin()),
+            Path(mb_id.clone()),
+            Json(UpdateSharedBody {
+                display_name: Some("Hello Again".into()),
+                quota_bytes: Some(16384),
+            }),
+        )
+        .await
+        .unwrap();
+        let body = body_json(resp).await;
+        assert_eq!(body["display_name"], "Hello Again");
+        assert_eq!(body["quota_bytes"], 16384);
     }
 }

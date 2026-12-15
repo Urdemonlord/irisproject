@@ -97,25 +97,31 @@ async fn load_target(
     Ok(person)
 }
 
-/// Recheck the actor inside a write transaction, so a demotion or
-/// disable landing after the handler gate cannot ride a stale
-/// snapshot into the mutation.
-async fn actor_in_tx(
+/// Recheck actor and target inside a write transaction, so a
+/// demotion, disable, or target promotion landing after the
+/// handler gate cannot ride a stale snapshot into the mutation.
+/// Returns the target's fresh (status, role).
+pub(crate) async fn actor_in_tx(
     tx: &mut iris_database::session::SqliteTx<'_>,
     u: &CurrentUser,
-    target_role: &str,
-) -> Result<(), ApiError> {
+    target_id: &str,
+) -> Result<(String, String), ApiError> {
     let actor = admin_db::load_user_status_tx(tx, &u.user_id).await?;
-    match actor {
+    let actor_role = match actor {
         Some((_, ref status, ref role))
-            if status == "active"
-                && (role == "owner" || role == "admin")
-                && may_act_on(role, target_role) =>
+            if status == "active" && (role == "owner" || role == "admin") =>
         {
-            Ok(())
+            role.clone()
         }
-        _ => Err(ApiError(StatusCode::FORBIDDEN, "forbidden")),
+        _ => return Err(ApiError(StatusCode::FORBIDDEN, "forbidden")),
+    };
+    let target = admin_db::load_user_status_tx(tx, target_id)
+        .await?
+        .ok_or(ApiError(StatusCode::NOT_FOUND, "not_found"))?;
+    if !may_act_on(&actor_role, &target.2) {
+        return Err(ApiError(StatusCode::FORBIDDEN, "forbidden"));
     }
+    Ok((target.1, target.2))
 }
 
 pub(crate) fn valid_quota(quota_bytes: i64) -> bool {
@@ -299,17 +305,17 @@ async fn issue_link(
     let now = auth::now();
     let expires_at = (chrono::Utc::now() + chrono::Duration::hours(ttl_hours)).to_rfc3339();
     let mut tx = s.pool.begin_with("BEGIN IMMEDIATE").await?;
-    let actor = admin_db::load_user_status_tx(&mut tx, &u.user_id).await?;
-    let actor_role = match actor {
-        Some((_, ref status, ref role))
-            if status == "active" && (role == "owner" || role == "admin") =>
-        {
-            role.clone()
-        }
-        _ => return Err(ApiError(StatusCode::FORBIDDEN, "forbidden")),
+    // Fresh actor and target role/status inside the write lock: a
+    // target promoted after load_target must not receive a link
+    // from an admin, and a status flip must not be ridden over.
+    let (target_status, _) = actor_in_tx(&mut tx, u, &person.id).await?;
+    let (want_status, conflict) = if purpose == "invite" {
+        ("pending", "user_not_pending")
+    } else {
+        ("active", "user_not_active")
     };
-    if !may_act_on(&actor_role, &person.role) {
-        return Err(ApiError(StatusCode::FORBIDDEN, "forbidden"));
+    if target_status != want_status {
+        return Err(ApiError(StatusCode::CONFLICT, conflict));
     }
     company_db::issue_token_tx(
         &mut tx,
@@ -430,23 +436,55 @@ pub(crate) async fn set_quota(
         .set_account_quota(&account_id, body.quota_bytes)
         .await?;
     // Read back where the API allows: the mirror stores what the
-    // server reports, not what we asked for.
-    let effective = client
-        .get_account_quota(&account_id)
-        .await?
-        .unwrap_or(body.quota_bytes);
-    company_db::set_mailbox_quota(&s.pool, &mailbox_id, effective, &auth::now()).await?;
-    audit::record(
-        &s.pool,
-        Some(&u.user_id),
-        &u.email,
-        audit::COMPANY_QUOTA_CHANGE,
-        Some("user"),
-        Some(&person.id),
-        json!({"email": person.email, "quota_bytes": effective}),
-        Some(&u.ip),
-    )
+    // server reports, not what we asked for. A failed read-back
+    // does not undo the accepted write, so mirror the requested
+    // value and flag it in the audit detail instead of answering
+    // an error that implies nothing changed.
+    let (effective, read_back_failed) = match client.get_account_quota(&account_id).await {
+        Ok(reported) => (reported.unwrap_or(body.quota_bytes), false),
+        Err(_) => (body.quota_bytes, true),
+    };
+    // Mirror and audit commit together, with actor and target
+    // rechecked inside the write lock after the Stalwart calls.
+    let mirror = async {
+        let mut tx = s.pool.begin_with("BEGIN IMMEDIATE").await?;
+        actor_in_tx(&mut tx, &u, &person.id).await?;
+        if !company_db::set_mailbox_quota_tx(&mut tx, &mailbox_id, effective, &auth::now()).await? {
+            return Err(ApiError(StatusCode::CONFLICT, "no_mailbox"));
+        }
+        audit::record_tx(
+            &mut tx,
+            Some(&u.user_id),
+            &u.email,
+            audit::COMPANY_QUOTA_CHANGE,
+            Some("user"),
+            Some(&person.id),
+            json!({"email": person.email, "quota_bytes": effective,
+                   "read_back_failed": read_back_failed}),
+            Some(&u.ip),
+        )
+        .await?;
+        tx.commit().await?;
+        Ok::<(), ApiError>(())
+    }
     .await;
+    if let Err(err) = mirror {
+        // Stalwart already holds the new quota. Leave an audit row
+        // naming the stale mirror before surfacing the error.
+        audit::record(
+            &s.pool,
+            Some(&u.user_id),
+            &u.email,
+            audit::COMPANY_QUOTA_CHANGE,
+            Some("user"),
+            Some(&person.id),
+            json!({"email": person.email, "quota_bytes": effective,
+                   "read_back_failed": read_back_failed, "mirror_failed": true}),
+            Some(&u.ip),
+        )
+        .await;
+        return Err(err);
+    }
     Ok(Json(json!({
         "id": person.id,
         "email": person.email,
@@ -474,7 +512,7 @@ pub(crate) async fn disable_person(
     }
     let now = auth::now();
     let mut tx = s.pool.begin_with("BEGIN IMMEDIATE").await?;
-    actor_in_tx(&mut tx, &u, &person.role).await?;
+    actor_in_tx(&mut tx, &u, &user_id).await?;
     if !admin_db::set_user_status_cond_tx(&mut tx, &user_id, "active", "disabled", &now).await? {
         if let Some((_, status, role)) = admin_db::load_user_status_tx(&mut tx, &user_id).await? {
             if status == "active" && role == "owner" {
@@ -519,7 +557,7 @@ pub(crate) async fn enable_person(
     }
     let now = auth::now();
     let mut tx = s.pool.begin_with("BEGIN IMMEDIATE").await?;
-    actor_in_tx(&mut tx, &u, &person.role).await?;
+    actor_in_tx(&mut tx, &u, &user_id).await?;
     if !admin_db::set_user_status_cond_tx(&mut tx, &user_id, "disabled", "active", &now).await? {
         return Err(ApiError(StatusCode::CONFLICT, "user_not_disabled"));
     }
@@ -581,6 +619,33 @@ async fn record_accept_failure(s: &AppState, ip: &str) {
     .await;
 }
 
+/// Claim a token inside one write transaction, rechecking the
+/// user's fresh status there: a user disabled (or activated) after
+/// the snapshot load must not complete the accept. False means the
+/// token was not consumed.
+async fn claim_accept_token(
+    s: &AppState,
+    invite: &company_db::InviteRow,
+    purpose: &str,
+    claim_at: &str,
+) -> Result<bool, ApiError> {
+    let mut tx = s.pool.begin_with("BEGIN IMMEDIATE").await?;
+    let fresh = admin_db::load_user_status_tx(&mut tx, &invite.user_id).await?;
+    let want_status = if purpose == "invite" {
+        "pending"
+    } else {
+        "active"
+    };
+    if !matches!(fresh, Some((_, ref status, _)) if status == want_status) {
+        return Ok(false);
+    }
+    if !company_db::consume_token_tx(&mut tx, &invite.id, claim_at).await? {
+        return Ok(false);
+    }
+    tx.commit().await?;
+    Ok(true)
+}
+
 /// Shared accept flow for invite and password reset. The token is
 /// claimed (consumed) before the Stalwart password write, so a
 /// racing second accept can never overwrite the winner's password.
@@ -622,13 +687,9 @@ async fn accept(
 
     // Claim the token first: exactly one accept can pass here.
     let claim_at = auth::now();
-    {
-        let mut tx = s.pool.begin_with("BEGIN IMMEDIATE").await?;
-        if !company_db::consume_token_tx(&mut tx, &invite.id, &claim_at).await? {
-            record_accept_failure(s, &ip).await;
-            return Err(ApiError(StatusCode::BAD_REQUEST, "invalid_token"));
-        }
-        tx.commit().await?;
+    if !claim_accept_token(s, &invite, purpose, &claim_at).await? {
+        record_accept_failure(s, &ip).await;
+        return Err(ApiError(StatusCode::BAD_REQUEST, "invalid_token"));
     }
     if let Err(e) = client
         .set_account_password(&account_id, &body.password)
@@ -648,11 +709,17 @@ async fn accept(
 
     let now = auth::now();
     let mut tx = s.pool.begin_with("BEGIN IMMEDIATE").await?;
-    if purpose == "invite" {
-        company_db::activate_pending_tx(&mut tx, &invite.user_id, &now).await?;
+    // The password is already written to Stalwart and cannot be
+    // rolled back. If the status flipped during that write, say so
+    // instead of claiming success: do not activate a non-pending
+    // user, always revoke sessions on reset, and audit the flip.
+    let status_ok = if purpose == "invite" {
+        company_db::activate_pending_tx(&mut tx, &invite.user_id, &now).await?
     } else {
         company_db::revoke_sessions_tx(&mut tx, &invite.user_id, &now).await?;
-    }
+        let fresh = admin_db::load_user_status_tx(&mut tx, &invite.user_id).await?;
+        matches!(fresh, Some((_, ref status, _)) if status == "active")
+    };
     audit::record_tx(
         &mut tx,
         Some(&invite.user_id),
@@ -664,11 +731,19 @@ async fn accept(
         },
         Some("user"),
         Some(&invite.user_id),
-        json!({"email": invite.email}),
+        json!({"email": invite.email, "status_ok": status_ok}),
         Some(&ip),
     )
     .await?;
     tx.commit().await?;
+    if !status_ok {
+        let conflict = if purpose == "invite" {
+            "user_not_pending"
+        } else {
+            "user_not_active"
+        };
+        return Err(ApiError(StatusCode::CONFLICT, conflict));
+    }
     Ok(Json(json!({ "accepted": true, "email": invite.email })).into_response())
 }
 
@@ -721,6 +796,7 @@ mod tests {
         state: Arc<Mutex<FakeState>>,
         destroy_fails: Arc<AtomicBool>,
         update_fails: Arc<AtomicBool>,
+        get_fails: Arc<AtomicBool>,
         _task: tokio::task::JoinHandle<()>,
     }
 
@@ -730,8 +806,13 @@ mod tests {
         let state = Arc::new(Mutex::new(FakeState::default()));
         let destroy_fails = Arc::new(AtomicBool::new(false));
         let update_fails = Arc::new(AtomicBool::new(false));
-        let (task_state, task_destroy, task_update) =
-            (state.clone(), destroy_fails.clone(), update_fails.clone());
+        let get_fails = Arc::new(AtomicBool::new(false));
+        let (task_state, task_destroy, task_update, task_get) = (
+            state.clone(),
+            destroy_fails.clone(),
+            update_fails.clone(),
+            get_fails.clone(),
+        );
         let task = tokio::spawn(async move {
             loop {
                 let Ok(Ok((mut stream, _))) =
@@ -784,13 +865,17 @@ mod tests {
                     ], "notFound": []}),
                     "x:Account/get" => {
                         let id = args["ids"][0].as_str().unwrap_or_default();
-                        let st = task_state.lock().unwrap();
-                        match st.accounts.get(id) {
-                            Some(acct) => json!({"list": [{
+                        if task_get.load(Ordering::SeqCst) {
+                            json!({"list": [], "notFound": [id]})
+                        } else {
+                            let st = task_state.lock().unwrap();
+                            match st.accounts.get(id) {
+                                Some(acct) => json!({"list": [{
                                 "id": id,
                                 "quotas": acct["quotas"].clone(),
                             }], "notFound": []}),
-                            None => json!({"list": [], "notFound": [id]}),
+                                None => json!({"list": [], "notFound": [id]}),
+                            }
                         }
                     }
                     "x:Account/set" => {
@@ -867,6 +952,7 @@ mod tests {
             state,
             destroy_fails,
             update_fails,
+            get_fails,
             _task: task,
         }
     }
@@ -1372,6 +1458,119 @@ mod tests {
         .await
         .unwrap();
         assert_eq!(body_json(resp).await["status"], "active");
+    }
+
+    #[tokio::test]
+    async fn stale_target_snapshot_cannot_ride_promotion_or_disable() {
+        let fake = fake_mgmt().await;
+        let s = test_state(&fake).await;
+        // Snapshot taken while the target was a member; the target
+        // is then promoted. An admin must not issue a reset link
+        // off the stale snapshot.
+        let stale = company_db::load_person(&s.pool, "u-member")
+            .await
+            .unwrap()
+            .unwrap();
+        sqlx::query("UPDATE app_users SET role = 'admin' WHERE id = 'u-member'")
+            .execute(&s.pool)
+            .await
+            .unwrap();
+        let err = issue_link(
+            &s,
+            &admin(),
+            &stale,
+            "password_reset",
+            RESET_TTL_HOURS,
+            audit::COMPANY_PASSWORD_RESET_ISSUE,
+        )
+        .await
+        .unwrap_err();
+        assert_eq!(err.0, StatusCode::FORBIDDEN);
+        // Same for the disable/enable gate.
+        let mut tx = s.pool.begin_with("BEGIN IMMEDIATE").await.unwrap();
+        let err = actor_in_tx(&mut tx, &admin(), "u-member")
+            .await
+            .unwrap_err();
+        assert_eq!(err.0, StatusCode::FORBIDDEN);
+        drop(tx);
+
+        // Accept claim rechecks status: a reset token issued while
+        // active cannot be claimed after a disable, and the token
+        // stays unconsumed.
+        sqlx::query("UPDATE app_users SET role = 'member' WHERE id = 'u-member'")
+            .execute(&s.pool)
+            .await
+            .unwrap();
+        let resp = issue_password_reset(
+            State(s.clone()),
+            Extension(admin()),
+            Path("u-member".into()),
+        )
+        .await
+        .unwrap();
+        let token = body_json(resp).await["reset_token"]
+            .as_str()
+            .unwrap()
+            .to_string();
+        let invite = company_db::load_invite_by_hash(&s.pool, &auth::hash_token(&token))
+            .await
+            .unwrap()
+            .unwrap();
+        sqlx::query("UPDATE app_users SET status = 'disabled' WHERE id = 'u-member'")
+            .execute(&s.pool)
+            .await
+            .unwrap();
+        assert!(
+            !claim_accept_token(&s, &invite, "password_reset", &auth::now())
+                .await
+                .unwrap(),
+            "disabled user must not claim a reset token"
+        );
+        let after = company_db::load_invite_by_hash(&s.pool, &auth::hash_token(&token))
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(after.used_at.is_none(), "refused claim must not consume");
+    }
+
+    #[tokio::test]
+    async fn quota_read_back_failure_mirrors_requested_and_audits() {
+        let fake = fake_mgmt().await;
+        let s = test_state(&fake).await;
+        {
+            let mut st = fake.state.lock().unwrap();
+            st.accounts.insert(
+                "acct-u-member".into(),
+                json!({"quotas": {"maxDiskQuota": 1073741824}}),
+            );
+        }
+        fake.get_fails.store(true, Ordering::SeqCst);
+        let resp = set_quota(
+            State(s.clone()),
+            Extension(admin()),
+            Path("u-member".into()),
+            Json(SetQuotaBody {
+                quota_bytes: 3 * 1024 * 1024 * 1024,
+            }),
+        )
+        .await
+        .unwrap();
+        assert_eq!(
+            body_json(resp).await["quota_bytes"],
+            3 * 1024 * 1024 * 1024i64
+        );
+        let person = company_db::load_person(&s.pool, "u-member")
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(person.quota_bytes, Some(3 * 1024 * 1024 * 1024));
+        let detail: String = sqlx::query_scalar(
+            "SELECT detail FROM audit_events WHERE action = 'company.quota_change'",
+        )
+        .fetch_one(&s.pool)
+        .await
+        .unwrap();
+        assert!(detail.contains("\"read_back_failed\":true"), "{detail}");
     }
 
     #[tokio::test]
