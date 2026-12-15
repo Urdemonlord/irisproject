@@ -28,8 +28,8 @@ CREATE TABLE app_users (
     id TEXT PRIMARY KEY,
     email TEXT NOT NULL UNIQUE,
     display_name TEXT NOT NULL,
-    role TEXT NOT NULL DEFAULT 'user'
-        CHECK (role IN ('user', 'admin')),
+    role TEXT NOT NULL DEFAULT 'member'
+        CHECK (role IN ('owner', 'admin', 'member')),
     status TEXT NOT NULL DEFAULT 'active'
         CHECK (status IN ('active', 'disabled', 'pending')),
     created_at TEXT NOT NULL,
@@ -202,6 +202,8 @@ GET    /api/v1/temp-inboxes/{inbox_id}/messages/{message_id}
 POST   /api/v1/temp-inboxes/{inbox_id}/extend
 DELETE /api/v1/temp-inboxes/{inbox_id}
 
+GET    /api/v1/company/people                  (owner/admin)
+PATCH  /api/v1/company/people/{user_id}/role   (owner only)
 GET    /api/v1/admin/health
 GET    /api/v1/admin/temp-inboxes
 POST   /api/v1/admin/temp-inboxes/{inbox_id}/block

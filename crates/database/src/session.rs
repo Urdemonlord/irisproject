@@ -35,16 +35,94 @@ pub async fn upsert_user(
     Ok(())
 }
 
-/// The user's id and status, by email. Called inside the login
-/// transaction right after the upsert, so the row always exists.
+/// The user's id, status, and company role, by email. Called
+/// inside the login transaction right after the upsert, so the
+/// row always exists.
 pub async fn load_user_id_status(
     tx: &mut SqliteTx<'_>,
     email: &str,
-) -> Result<(String, String), SqlxError> {
-    sqlx::query_as("SELECT id,status FROM app_users WHERE email=?")
+) -> Result<(String, String, String), SqlxError> {
+    sqlx::query_as("SELECT id,status,role FROM app_users WHERE email=?")
         .bind(email)
         .fetch_one(&mut **tx)
         .await
+}
+
+/// Owner-bootstrap state for the login transaction: whether the
+/// one-time bootstrap marker exists, and whether any active
+/// owner row exists. The orchestrator seals the marker the first time an
+/// owner exists or is created, so `IRIS_ADMIN_EMAILS` can never
+/// raise a role again afterwards.
+pub async fn owner_bootstrap_state(
+    tx: &mut SqliteTx<'_>,
+    marker_key: &str,
+) -> Result<(bool, bool), SqlxError> {
+    let marker: Option<String> = sqlx::query_scalar("SELECT key FROM app_settings WHERE key=?")
+        .bind(marker_key)
+        .fetch_optional(&mut **tx)
+        .await?;
+    let owners: i64 =
+        sqlx::query_scalar("SELECT COUNT(*) FROM app_users WHERE role='owner' AND status='active'")
+            .fetch_one(&mut **tx)
+            .await?;
+    Ok((marker.is_some(), owners > 0))
+}
+
+/// Pool version of `owner_bootstrap_state`, used only as a cheap
+/// pre-check before taking the write lock in a live session. The
+/// decision itself is always rechecked inside `BEGIN IMMEDIATE`.
+pub async fn owner_bootstrap_state_pool(
+    pool: &sqlx::sqlite::SqlitePool,
+    marker_key: &str,
+) -> Result<(bool, bool), SqlxError> {
+    let marker: Option<String> = sqlx::query_scalar("SELECT key FROM app_settings WHERE key=?")
+        .bind(marker_key)
+        .fetch_optional(pool)
+        .await?;
+    let owners: i64 =
+        sqlx::query_scalar("SELECT COUNT(*) FROM app_users WHERE role='owner' AND status='active'")
+            .fetch_one(pool)
+            .await?;
+    Ok((marker.is_some(), owners > 0))
+}
+
+/// Seal the one-time owner bootstrap. Insert-or-ignore: a racing
+/// login that already sealed it wins, and this login changes no
+/// role because the state check ran in the same transaction.
+pub async fn seal_owner_bootstrap(
+    tx: &mut SqliteTx<'_>,
+    marker_key: &str,
+    value_json: &str,
+    now: &str,
+    updated_by: &str,
+) -> Result<(), SqlxError> {
+    sqlx::query(
+        "INSERT OR IGNORE INTO app_settings (key, value_json, updated_at, updated_by) \
+         VALUES (?,?,?,?)",
+    )
+    .bind(marker_key)
+    .bind(value_json)
+    .bind(now)
+    .bind(updated_by)
+    .execute(&mut **tx)
+    .await?;
+    Ok(())
+}
+
+/// Promote one user to owner inside the login transaction. Only
+/// the bootstrap path calls this, and only before the marker is
+/// sealed and while no owner exists.
+pub async fn promote_to_owner(
+    tx: &mut SqliteTx<'_>,
+    user_id: &str,
+    now: &str,
+) -> Result<(), SqlxError> {
+    sqlx::query("UPDATE app_users SET role='owner', updated_at=? WHERE id=?")
+        .bind(now)
+        .bind(user_id)
+        .execute(&mut **tx)
+        .await?;
+    Ok(())
 }
 
 /// Upsert the primary mailbox row for this login: first login
@@ -109,11 +187,12 @@ mod tests {
         upsert_user(&mut tx, "u1", "alice@example.test", "2026-01-01T00:00:00Z")
             .await
             .unwrap();
-        let (user_id, status) = load_user_id_status(&mut tx, "alice@example.test")
+        let (user_id, status, role) = load_user_id_status(&mut tx, "alice@example.test")
             .await
             .unwrap();
         assert_eq!(user_id, "u1");
         assert_eq!(status, "active");
+        assert_eq!(role, "member");
         upsert_mailbox(
             &mut tx,
             "mb1",
@@ -150,7 +229,7 @@ mod tests {
         upsert_user(&mut tx, "u2", "alice@example.test", "2026-01-02T00:00:00Z")
             .await
             .unwrap();
-        let (user_id, _) = load_user_id_status(&mut tx, "alice@example.test")
+        let (user_id, _, _) = load_user_id_status(&mut tx, "alice@example.test")
             .await
             .unwrap();
         assert_eq!(user_id, "u1");
@@ -190,7 +269,7 @@ mod tests {
         upsert_user(&mut tx, "u3", "alice@example.test", "2026-01-03T00:00:00Z")
             .await
             .unwrap();
-        let (_, status) = load_user_id_status(&mut tx, "alice@example.test")
+        let (_, status, _) = load_user_id_status(&mut tx, "alice@example.test")
             .await
             .unwrap();
         assert_eq!(status, "disabled");

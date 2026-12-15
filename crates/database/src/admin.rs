@@ -13,6 +13,7 @@
 //! here. Audit for the writes stays best-effort after commit, in
 //! the orchestrator, exactly as before.
 
+use crate::session::SqliteTx;
 use sqlx::sqlite::SqlitePool;
 use sqlx::Error as SqlxError;
 use std::collections::HashMap;
@@ -100,36 +101,87 @@ pub async fn count_users(pool: &SqlitePool) -> Result<(i64, i64, i64), SqlxError
     .await
 }
 
-/// The users list, newest first, capped at 100.
-pub async fn list_users(pool: &SqlitePool) -> Result<Vec<UserRow>, SqlxError> {
-    sqlx::query_as(
-        "SELECT id,email,display_name,role,status,created_at FROM app_users ORDER BY created_at DESC LIMIT 100",
+/// One page of people, newest first, optionally filtered by a
+/// case-insensitive substring of email or display name. Returns the
+/// filtered total with the page.
+///
+/// One query, filtered in Rust: SQLite `lower()` folds ASCII only,
+/// so a stored `Élodie` would never match `élodie` in SQL, and
+/// separate count/page queries could disagree when a first sign-in
+/// lands between them. The directory is company-sized and this
+/// endpoint is admin-only, so scanning it per search is the honest
+/// trade for Unicode folding and a single snapshot.
+pub async fn search_users(
+    pool: &SqlitePool,
+    q: Option<&str>,
+    limit: i64,
+    offset: i64,
+) -> Result<(i64, Vec<UserRow>), SqlxError> {
+    let rows: Vec<UserRow> = sqlx::query_as(
+        "SELECT id,email,display_name,role,status,created_at FROM app_users \
+         ORDER BY created_at DESC, id DESC",
     )
     .fetch_all(pool)
-    .await
+    .await?;
+    let needle = q.map(|q| q.to_lowercase());
+    let matched: Vec<UserRow> = rows
+        .into_iter()
+        .filter(|u| match &needle {
+            None => true,
+            Some(n) => {
+                u.email.to_lowercase().contains(n.as_str())
+                    || u.display_name.to_lowercase().contains(n.as_str())
+            }
+        })
+        .collect();
+    let total = matched.len() as i64;
+    let page = matched
+        .into_iter()
+        .skip(offset.max(0) as usize)
+        .take(limit.max(0) as usize)
+        .collect();
+    Ok((total, page))
 }
 
-/// Every mailbox, oldest first, for the per-user grouping.
-pub async fn list_mailboxes(pool: &SqlitePool) -> Result<Vec<MailboxRow>, SqlxError> {
-    sqlx::query_as(
-        "SELECT user_id,email_address,quota_bytes,status FROM permanent_mailboxes ORDER BY created_at",
-    )
-    .fetch_all(pool)
-    .await
+/// Mailboxes for exactly one People page (one query, no N+1).
+pub async fn list_mailboxes_for_users(
+    pool: &SqlitePool,
+    user_ids: &[String],
+) -> Result<Vec<MailboxRow>, SqlxError> {
+    if user_ids.is_empty() {
+        return Ok(vec![]);
+    }
+    let marks = vec!["?"; user_ids.len()].join(",");
+    let sql = format!(
+        "SELECT user_id,email_address,quota_bytes,status FROM permanent_mailboxes \
+         WHERE user_id IN ({marks}) ORDER BY created_at"
+    );
+    let mut query = sqlx::query_as(&sql);
+    for id in user_ids {
+        query = query.bind(id);
+    }
+    query.fetch_all(pool).await
 }
 
-/// Live sessions per user: count and last seen. Expired and
-/// revoked sessions are excluded.
-pub async fn list_active_sessions(
+/// Live sessions for exactly one People page (one query, no N+1).
+pub async fn list_active_sessions_for_users(
     pool: &SqlitePool,
     now: &str,
+    user_ids: &[String],
 ) -> Result<Vec<SessionRow>, SqlxError> {
-    sqlx::query_as(
-        "SELECT user_id, COUNT(*) AS count, MAX(last_seen_at) AS last_seen FROM auth_sessions WHERE revoked_at IS NULL AND expires_at>? GROUP BY user_id",
-    )
-    .bind(now)
-    .fetch_all(pool)
-    .await
+    if user_ids.is_empty() {
+        return Ok(vec![]);
+    }
+    let marks = vec!["?"; user_ids.len()].join(",");
+    let sql = format!(
+        "SELECT user_id, COUNT(*) AS count, MAX(last_seen_at) AS last_seen FROM auth_sessions \
+         WHERE revoked_at IS NULL AND expires_at>? AND user_id IN ({marks}) GROUP BY user_id"
+    );
+    let mut query = sqlx::query_as(&sql).bind(now);
+    for id in user_ids {
+        query = query.bind(id);
+    }
+    query.fetch_all(pool).await
 }
 
 /// Transactional delivery status counts since `since`, by status.
@@ -213,12 +265,13 @@ pub async fn list_active_temp_inboxes(pool: &SqlitePool) -> Result<Vec<TempActiv
     .await
 }
 
-/// A user's email and status, or `None` when the id is unknown.
+/// A user's email, status, and company role, or `None` when the
+/// id is unknown.
 pub async fn load_user_status(
     pool: &SqlitePool,
     id: &str,
-) -> Result<Option<(String, String)>, SqlxError> {
-    sqlx::query_as("SELECT email, status FROM app_users WHERE id=?")
+) -> Result<Option<(String, String, String)>, SqlxError> {
+    sqlx::query_as("SELECT email, status, role FROM app_users WHERE id=?")
         .bind(id)
         .fetch_optional(pool)
         .await
@@ -227,22 +280,72 @@ pub async fn load_user_status(
 /// Flip a user's status, but only from the expected old status.
 /// Returns `false` when the row is gone or already in another
 /// status, so a second click (or a second admin) hears 409
-/// instead of silently succeeding.
-pub async fn set_user_status_cond(
-    pool: &SqlitePool,
+/// instead of silently succeeding. Disabling the last active
+/// owner is refused in the same statement: the guard is part of
+/// the UPDATE, so two admins racing to disable the last two
+/// owners cannot both win and leave the company ownerless.
+pub async fn set_user_status_cond_tx(
+    tx: &mut SqliteTx<'_>,
     id: &str,
     from: &str,
     to: &str,
     now: &str,
 ) -> Result<bool, SqlxError> {
-    let updated =
-        sqlx::query("UPDATE app_users SET status=?, updated_at=? WHERE id=? AND status=?")
-            .bind(to)
-            .bind(now)
-            .bind(id)
-            .bind(from)
-            .execute(pool)
-            .await?;
+    let updated = sqlx::query(
+        "UPDATE app_users SET status=?, updated_at=? WHERE id=? AND status=? \
+         AND NOT (role='owner' AND status='active' AND ?='disabled' \
+                  AND (SELECT COUNT(*) FROM app_users \
+                       WHERE role='owner' AND status='active') <= 1)",
+    )
+    .bind(to)
+    .bind(now)
+    .bind(id)
+    .bind(from)
+    .bind(to)
+    .execute(&mut **tx)
+    .await?;
+    Ok(updated.rows_affected() > 0)
+}
+
+/// Transaction version of `load_user_status`.
+pub async fn load_user_status_tx(
+    tx: &mut SqliteTx<'_>,
+    id: &str,
+) -> Result<Option<(String, String, String)>, SqlxError> {
+    sqlx::query_as("SELECT email, status, role FROM app_users WHERE id=?")
+        .bind(id)
+        .fetch_optional(&mut **tx)
+        .await
+}
+
+/// Change a user's company role, but only from the expected old
+/// role. Demoting the last active owner is refused in the same
+/// statement (see `set_user_status_cond_tx` for why the guard lives
+/// in the UPDATE). Returns `false` when the row is gone, already
+/// in another role, or protected as the last active owner; the
+/// orchestrator reloads to tell those apart. Runs in the caller's
+/// transaction, so the audit row commits or rolls back with the
+/// role change.
+pub async fn set_user_role_cond_tx(
+    tx: &mut SqliteTx<'_>,
+    id: &str,
+    from: &str,
+    to: &str,
+    now: &str,
+) -> Result<bool, SqlxError> {
+    let updated = sqlx::query(
+        "UPDATE app_users SET role=?, updated_at=? WHERE id=? AND role=? \
+         AND NOT (role='owner' AND status='active' AND ?<>'owner' \
+                  AND (SELECT COUNT(*) FROM app_users \
+                       WHERE role='owner' AND status='active') <= 1)",
+    )
+    .bind(to)
+    .bind(now)
+    .bind(id)
+    .bind(from)
+    .bind(to)
+    .execute(&mut **tx)
+    .await?;
     Ok(updated.rows_affected() > 0)
 }
 
@@ -304,10 +407,14 @@ mod tests {
         seed_user(&pool, "bob", "disabled").await;
         seed_user(&pool, "carol", "active").await;
         assert_eq!(count_users(&pool).await.unwrap(), (3, 2, 1));
-        assert_eq!(list_users(&pool).await.unwrap().len(), 3);
+        assert_eq!(search_users(&pool, None, 100, 0).await.unwrap().1.len(), 3);
         assert_eq!(
             load_user_status(&pool, "bob").await.unwrap(),
-            Some(("bob@example.test".to_string(), "disabled".to_string()))
+            Some((
+                "bob@example.test".to_string(),
+                "disabled".to_string(),
+                "member".to_string()
+            ))
         );
         assert!(load_user_status(&pool, "nobody").await.unwrap().is_none());
         assert!(user_exists(&pool, "alice").await.unwrap());
@@ -315,44 +422,64 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn people_search_folds_unicode_case() {
+        let pool = init_pool("sqlite::memory:").await.unwrap();
+        sqlx::query(
+            "INSERT INTO app_users (id,email,display_name,status,created_at,updated_at) \
+             VALUES ('elodie','elodie@example.test','Élodie','active', \
+                     '2026-01-01T00:00:00Z','2026-01-01T00:00:00Z')",
+        )
+        .execute(&pool)
+        .await
+        .unwrap();
+        seed_user(&pool, "alice", "active").await;
+        for q in ["ÉLODIE", "élodie", "Élo"] {
+            let (total, rows) = search_users(&pool, Some(q), 25, 0).await.unwrap();
+            assert_eq!(total, 1, "query {q}");
+            assert_eq!(rows[0].id, "elodie", "query {q}");
+        }
+        // LIKE wildcards in the term stay literal.
+        let (total, _) = search_users(&pool, Some("%"), 25, 0).await.unwrap();
+        assert_eq!(total, 0);
+    }
+
+    async fn set_status(pool: &SqlitePool, id: &str, from: &str, to: &str, now: &str) -> bool {
+        let mut tx = pool.begin_with("BEGIN IMMEDIATE").await.unwrap();
+        let done = set_user_status_cond_tx(&mut tx, id, from, to, now)
+            .await
+            .unwrap();
+        tx.commit().await.unwrap();
+        done
+    }
+
+    #[tokio::test]
     async fn set_status_is_conditional() {
         let pool = init_pool("sqlite::memory:").await.unwrap();
         seed_user(&pool, "alice", "active").await;
         // Happy path: active -> disabled.
-        assert!(
-            set_user_status_cond(&pool, "alice", "active", "disabled", "2026-01-02T00:00:00Z")
-                .await
-                .unwrap()
-        );
+        assert!(set_status(&pool, "alice", "active", "disabled", "2026-01-02T00:00:00Z").await);
         // Second flip from the old status: refused, no silent success.
-        assert!(!set_user_status_cond(
-            &pool,
-            "alice",
-            "active",
-            "disabled",
-            "2026-01-02T00:00:00Z"
-        )
-        .await
-        .unwrap());
+        assert!(!set_status(&pool, "alice", "active", "disabled", "2026-01-02T00:00:00Z").await);
         // Back to active, from the status it is actually in.
-        assert!(
-            set_user_status_cond(&pool, "alice", "disabled", "active", "2026-01-03T00:00:00Z")
-                .await
-                .unwrap()
-        );
+        assert!(set_status(&pool, "alice", "disabled", "active", "2026-01-03T00:00:00Z").await);
         // Unknown user: false, not an error.
-        assert!(!set_user_status_cond(
-            &pool,
-            "nobody",
-            "active",
-            "disabled",
-            "2026-01-02T00:00:00Z"
-        )
-        .await
-        .unwrap());
+        assert!(
+            !set_status(
+                &pool,
+                "nobody",
+                "active",
+                "disabled",
+                "2026-01-02T00:00:00Z"
+            )
+            .await
+        );
         assert_eq!(
             load_user_status(&pool, "alice").await.unwrap(),
-            Some(("alice@example.test".to_string(), "active".to_string()))
+            Some((
+                "alice@example.test".to_string(),
+                "active".to_string(),
+                "member".to_string()
+            ))
         );
     }
 
@@ -423,9 +550,13 @@ mod tests {
         .execute(&pool)
         .await
         .unwrap();
-        assert_eq!(list_mailboxes(&pool).await.unwrap().len(), 1);
+        let alice = vec!["alice".to_string()];
         assert_eq!(
-            list_mailboxes(&pool).await.unwrap()[0].quota_bytes,
+            list_mailboxes_for_users(&pool, &alice).await.unwrap().len(),
+            1
+        );
+        assert_eq!(
+            list_mailboxes_for_users(&pool, &alice).await.unwrap()[0].quota_bytes,
             1073741824
         );
         assert_eq!(temp_by_status(&pool).await.unwrap().len(), 1);
@@ -452,9 +583,11 @@ mod tests {
             .is_empty());
         assert!(recent_requests(&pool).await.unwrap().is_empty());
         assert!(list_integration_keys(&pool).await.unwrap().is_empty());
-        assert!(list_active_sessions(&pool, "2026-01-01T00:00:00Z")
-            .await
-            .unwrap()
-            .is_empty());
+        assert!(
+            list_active_sessions_for_users(&pool, "2026-01-01T00:00:00Z", &alice)
+                .await
+                .unwrap()
+                .is_empty()
+        );
     }
 }

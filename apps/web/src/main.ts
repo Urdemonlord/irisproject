@@ -1,5 +1,7 @@
 import { SITE, footerLinks, initSite, setPage } from './site'
 import { INTEGRATION_DOCS_HTML } from './docs-integrations'
+import { createPeopleSearchControls, peopleSearchError } from './people-search'
+import { applySessionIfCurrent, type SessionInfo } from './account-session'
 
 type Summary = { id: string; from: string; to: string[]; subject: string; preview: string; received_at: string; is_read: boolean; is_draft?: boolean; has_attachment?: boolean; is_starred?: boolean; labels?: string[]; thread_id?: string | null }
 type Attachment = { part_id: string; blob_id: string; name: string; content_type: string; size: number; disposition?: string | null }
@@ -810,7 +812,11 @@ function viewMeta(v: MailView): { label: string; icon: string; empty: [string, s
 type LinkedMailbox = { id: string; email_address: string; is_primary: boolean; unlocked: boolean }
 
 /** Signed-in account, kept while switching folders so each switch skips two requests. `is_admin` only decides whether the Admin nav link shows; the server gates the admin endpoints. `boxes` is every mailbox linked to this login, primary first; `mb` is the active one. */
-let account: { email: string; mb: string; is_admin: boolean; boxes: LinkedMailbox[] } | null = null
+let account: { email: string; lifetime: number; mb: string; role: string; is_admin: boolean; boxes: LinkedMailbox[] } | null = null
+/** One id per signed-in lifetime. A fresh sign-in, even of the same
+ * account, gets a new id, so a session response captured before a
+ * logout cannot land on the account that signed in after it. */
+let nextAccountLifetime = 1
 
 const sendErrors: Record<string, string> = {
   external_sending_disabled: 'IRIS can only send to local addresses for now. Sending to other domains isn’t set up yet.',
@@ -1368,12 +1374,26 @@ async function openComposer(base: string, d: ComposeDraft, onChange: () => void,
 async function ensureAccount() {
   if (!account) {
     const [session, { mailboxes }] = await Promise.all([
-      api<{ email: string; is_admin?: boolean }>('/api/v1/session'),
+      api<{ email: string; role?: string; is_admin?: boolean }>('/api/v1/session'),
       api<{ mailboxes: LinkedMailbox[] }>('/api/v1/mailboxes'),
     ])
-    account = { email: session.email, mb: mailboxes[0]?.id ?? '', is_admin: session.is_admin === true, boxes: mailboxes }
+    account = { email: session.email, lifetime: nextAccountLifetime++, mb: mailboxes[0]?.id ?? '', role: session.role ?? (session.is_admin ? 'admin' : 'member'), is_admin: session.is_admin === true, boxes: mailboxes }
   }
   return account
+}
+
+/** Re-reads the session role from the server into the cached
+ * account, preserving the selected mailbox. Opening Admin calls
+ * this so a promotion or demotion by another owner takes effect
+ * without a relogin; the cached role alone would hide the owner
+ * controls from a newly promoted admin. */
+async function refreshSessionRole() {
+  if (!account) return
+  const captured = account
+  const session = await api<SessionInfo>('/api/v1/session')
+  // Logout or a 401 may have cleared the account while the request
+  // was in flight; a late response must not resurrect it.
+  account = applySessionIfCurrent(captured, account, session)
 }
 
 /** Re-reads the linked mailboxes from the server (after link/unlink/unlock). If the active mailbox is gone, falls back to the first one. */
@@ -2926,7 +2946,7 @@ async function renderTempStart(note = '') {
   stopTemp()
   setPage({ title: 'Free temporary email', description: 'Get a free disposable email address in one click. Receive-only, no sign-up, deleted automatically after 1 hour.', path: '/#/temp' })
   if (!account) {
-    try { const s = await api<{ email: string; is_admin?: boolean }>('/api/v1/session'); account = { email: s.email, mb: '', is_admin: s.is_admin === true, boxes: [] } } catch { account = null }
+    try { const s = await api<{ email: string; role?: string; is_admin?: boolean }>('/api/v1/session'); account = { email: s.email, lifetime: nextAccountLifetime++, mb: '', role: s.role ?? (s.is_admin ? 'admin' : 'member'), is_admin: s.is_admin === true, boxes: [] } } catch { account = null }
   }
   const loggedIn = !!account
   const status = h('div', { className: 'form-error', role: 'alert' }, ...(note ? [icon('alert'), note] : []))
@@ -3002,7 +3022,7 @@ async function renderTempInbox(inbox: TempInbox, justCreated = false) {
   // Resolve auth state so the topbar reflects a logged-in session instead of
   // always showing "Sign in" (issue: logged-in users saw "Sign in" on /#/temp).
   if (!account) {
-    try { const s = await api<{ email: string; is_admin?: boolean }>('/api/v1/session'); account = { email: s.email, mb: '', is_admin: s.is_admin === true, boxes: [] } } catch { account = null }
+    try { const s = await api<{ email: string; role?: string; is_admin?: boolean }>('/api/v1/session'); account = { email: s.email, lifetime: nextAccountLifetime++, mb: '', role: s.role ?? (s.is_admin ? 'admin' : 'member'), is_admin: s.is_admin === true, boxes: [] } } catch { account = null }
   }
   const loggedIn = !!account
   const auth = { headers: { authorization: `Bearer ${inbox.access_token}` } }
@@ -3190,6 +3210,10 @@ type AdminUser = {
   mailboxes: { email_address: string; quota_bytes: number; status: string }[]
   active_sessions: number; last_seen_at: string | null
 }
+type CompanyPeople = { total: number; truncated: boolean; limit: number; offset: number; next_offset: number | null; people: AdminUser[] }
+let peopleSearch = ''
+let peopleOffset = 0
+const PEOPLE_PAGE_SIZE = 25
 type IntegrationAppFull = {
   id: string
   host: string
@@ -3236,13 +3260,32 @@ type AuditPage = { events: AuditEvent[]; next_before: string | null }
  * so a non-admin only ever sees the "not an admin" notice below,
  * never the data. */
 async function renderAdmin() {
-  const { email } = await ensureAccount()
+  const myRender = ++renderSeq
+  let email = account?.email ?? ''
+  try {
+    email = (await ensureAccount()).email
+    await refreshSessionRole()
+    email = account?.email ?? email
+  } catch (err) {
+    // Navigated away (or a newer Admin render started) while waiting:
+    // do not paint Admin, a toast, or the login page over the new route.
+    if (myRender !== renderSeq) return
+    if ((err as HttpError).status === 401) { account = null; return renderLogin() }
+    if (!account) {
+      toast('Could not load your account. Try again.')
+      return
+    }
+    // A failed role refresh keeps the cached role for this render;
+    // the server still gates every admin write.
+    toast('Could not refresh your role. Showing the last known role.')
+  }
+  if (myRender !== renderSeq) return
   setPage({ title: 'Admin', description: 'IRIS admin dashboard: users, quotas and delivery status.', path: '/', noindex: true })
   const back = h('a', { href: '#/', className: 'btn btn-ghost btn-sm' }, icon('back'), h('span', { className: 'btn-label' }, 'Back to mail'))
   const topbar = h('header', { className: 'topbar organize-top' }, brand(location.hostname), back,
     h('div', { className: 'topbar-right' }, accountChip(email)))
   const title = h('h1', { className: 'pane-title' }, 'Admin')
-  const intro = h('p', { className: 'muted' }, 'Users, quotas and delivery status. Disable users, revoke sessions and keys, and delete temp inboxes.')
+  const intro = h('p', { className: 'muted' }, 'People, quotas and delivery status. Manage company roles, disable users, revoke sessions and keys, and delete temp inboxes.')
   const body = h('div', { className: 'admin-inner' })
   app.className = 'app-shell'
   app.replaceChildren(topbar, h('main', { className: 'app-main organize' }, body), mobileNav('admin', account?.is_admin === true))
@@ -3265,6 +3308,10 @@ async function renderAdmin() {
     user_not_active: 'That user is already disabled.',
     user_not_disabled: 'That user is already active.',
     cannot_disable_self: 'You cannot disable your own account.',
+    last_owner: 'That is the last active owner. Make another person owner first.',
+    invalid_role: 'That role is not valid. Choose owner, admin or member.',
+    forbidden: 'Only the owner can change company roles.',
+    role_changed: 'That role just changed. Reload the page to see the latest state.',
     key_not_active: 'That key is already revoked.',
     temp_inbox_not_active: 'That inbox is already gone.',
     not_found: 'That item no longer exists. Reload the page to see the latest state.',
@@ -3286,10 +3333,13 @@ async function renderAdmin() {
   }
 
   try {
-    const s = await api<AdminSummary>('/api/v1/admin/summary')
+    const peopleParams = new URLSearchParams({ limit: String(PEOPLE_PAGE_SIZE), offset: String(peopleOffset) })
+    if (peopleSearch) peopleParams.set('q', peopleSearch)
+    const [s, people] = await Promise.all([api<AdminSummary>('/api/v1/admin/summary'), api<CompanyPeople>(`/api/v1/company/people?${peopleParams.toString()}`)])
     const t24 = s.delivery.transactional_last_24h
     const tempActive = s.temp_inboxes.by_status.active?.count ?? 0
-    const userRows = s.users.list.map((u) => {
+    const isOwner = account?.role === 'owner'
+    const userRows = people.people.map((u) => {
       const actions = u.email === email
         ? h('span', { className: 'muted' }, 'This is you')
         : h('span', { className: 'admin-actions' },
@@ -3303,10 +3353,31 @@ async function renderAdmin() {
           btn('btn btn-ghost btn-sm', 'Revoke sessions', undefined, { onclick: () => void adminAction(
             [`Revoke sessions for ${u.email}?`, 'The account is signed out everywhere at once.', 'Revoke sessions'],
             `/api/v1/admin/users/${u.id}/revoke-sessions`, `Sessions revoked for ${u.email}`) }))
+      const roleCell = isOwner
+        ? (() => {
+          const sel = h('select', { className: 'org-select admin-role-select', 'aria-label': `Role for ${u.email}` },
+            ...['owner', 'admin', 'member'].map((r) => h('option', { value: r, selected: r === u.role }, r))) as HTMLSelectElement
+          sel.onchange = async () => {
+            const next = sel.value
+            sel.disabled = true
+            try {
+              if (!(await confirmDialog(`Change role for ${u.email}?`, `Their company role changes from ${u.role} to ${next} at once.`, 'Change role'))) { sel.value = u.role; return }
+              await api(`/api/v1/company/people/${encodeURIComponent(u.id)}/role`, { method: 'PATCH', body: JSON.stringify({ role: next }) })
+              u.role = next
+              toast(`${u.email} is now ${next}`)
+            } catch (err) { sel.value = u.role; toast(adminError(err)); return } finally { sel.disabled = false }
+            // The role change already succeeded; a failed refresh
+            // must not read as a failed change. renderAdmin handles
+            // its own errors, this catch is the last resort.
+            try { await renderAdmin() } catch { toast('Role changed, but the page could not refresh. Reload to see the latest state.') }
+          }
+          return sel
+        })()
+        : u.role
       return [
         u.email,
         u.display_name,
-        u.role,
+        roleCell,
         u.status,
         u.mailboxes.length ? u.mailboxes.map((m) => `${m.email_address} (${fmtBytes(m.quota_bytes)})`).join(', ') : '—',
         String(u.active_sessions),
@@ -3535,16 +3606,34 @@ async function renderAdmin() {
       h('div', { className: 'field' }, h('label', {}, 'Action'), auditAction),
       h('div', { className: 'field' }, h('label', {}, 'User'), auditUser),
       btn('btn btn-secondary btn-sm', 'Filter', undefined, { onclick: () => { void loadAudit(true) } }))
+    const peopleControls = createPeopleSearchControls(peopleSearch,
+      (query) => { peopleSearch = query; peopleOffset = 0; void renderAdmin() },
+      () => { peopleSearch = ''; peopleOffset = 0; void renderAdmin() })
+    const peoplePager = h('div', { className: 'load-more' },
+      h('span', { className: 'load-more-count' }, people.total ? `Showing ${people.offset + 1} to ${people.offset + people.people.length} of ${people.total}` : 'No people match'),
+      btn('btn btn-secondary btn-sm', 'Previous', undefined, {
+        disabled: people.offset === 0,
+        onclick: () => { peopleOffset = Math.max(0, people.offset - PEOPLE_PAGE_SIZE); void renderAdmin() },
+      }),
+      btn('btn btn-secondary btn-sm', 'Next', undefined, {
+        disabled: people.next_offset === null,
+        onclick: () => { if (people.next_offset !== null) { peopleOffset = people.next_offset; void renderAdmin() } },
+      }))
     body.replaceChildren(title, intro,
       h('div', { className: 'admin-stats' },
-        stat('Users', String(s.users.total)),
-        stat('Active users', String(s.users.active)),
+        stat('People', String(s.users.total)),
+        stat('Active people', String(s.users.active)),
         stat('Transactional accepted, 24h', String(t24.accepted ?? 0)),
         stat('Transactional failed, 24h', String(t24.failed ?? 0)),
         stat('User sends, 24h', String(s.delivery.user_sends_last_24h)),
         stat('Active temp inboxes', String(tempActive))),
-      section('Users', s.users.truncated ? `Showing the 100 newest of ${s.users.total} users.` : `${s.users.total} users.`,
-        table(['Email', 'Name', 'Role', 'Status', 'Mailboxes', 'Sessions', 'Last seen', 'Joined', 'Actions'], userRows)),
+      section('People', `${people.total} matching people. ` +
+        (isOwner ? 'You are the owner, so you can change roles. The last active owner cannot be demoted or disabled.' : 'Only the owner can change roles.'),
+        peopleControls,
+        ...(userRows.length
+          ? [table(['Email', 'Name', 'Role', 'Status', 'Mailboxes', 'Sessions', 'Last seen', 'Joined', 'Actions'], userRows)]
+          : [h('p', { className: 'muted' }, 'No people match.')]),
+        peoplePager),
       section('Quotas', 'Limits in force for every user. Mailbox quotas are per mailbox, in the users table above.',
         table(['Limit', 'Value'], [
           ['Sends', `${s.quotas.sends_per_hour} per hour`],
@@ -3606,15 +3695,28 @@ async function renderAdmin() {
   } catch (err) {
     if ((err as HttpError).status === 401) { account = null; return renderLogin() }
     if ((err as HttpError).status === 403) {
-      body.replaceChildren(title, h('p', { className: 'muted' }, 'This page is only for admins. Your account is not on the admin list.'))
+      body.replaceChildren(title, h('p', { className: 'muted' }, 'This page is only for the company owner and admins. Your role does not allow it.'))
       return
     }
-    body.replaceChildren(title, errorState('Could not load the dashboard. Try again.', () => { void renderAdmin() }))
+    // While a People search is active the error state must offer
+    // Clear search: plain retry would resend the same query and
+    // lock the dashboard on the same failure.
+    body.replaceChildren(title, peopleSearch
+      ? peopleSearchError(
+        () => { peopleSearch = ''; peopleOffset = 0; void renderAdmin() },
+        () => { void renderAdmin() })
+      : errorState('Could not load the dashboard. Try again.', () => { void renderAdmin() }))
   }
 }
 
 // ---------- Router ----------
+// Bumped on every navigation and every Admin render start. Admin
+// captures it before its account awaits and abandons the render if
+// it changed, so a slow Admin load cannot paint over the route the
+// user moved to meanwhile.
+let renderSeq = 0
 function route() {
+  renderSeq++
   stopTemp()
   window.scrollTo(0, 0)
   const r = location.hash.replace(/^#/, '') || '/'
