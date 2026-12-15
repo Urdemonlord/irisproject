@@ -209,9 +209,12 @@ POST  /api/v1/auth/password-reset/accept         {token, password} (public)
 
 Accept endpoints answer one generic 400 `invalid_token` for wrong,
 expired, used, and wrong-purpose tokens, and cap failures at
-5/minute/IP like login. Provisioning needs the Stalwart admin
-credential below; without it these endpoints answer 503
-`company_unavailable`.
+5/minute/IP like login. Creating a user, changing quota, and
+accepting a link need the Stalwart admin credential below; without
+it those endpoints answer 503 `company_unavailable`. Reissuing an
+invite, issuing a reset link, disable, and enable only touch the
+IRIS mirror, so they still work without the credential, but the
+issued link cannot be accepted until it is configured.
 
 ## Configuration
 
@@ -229,7 +232,7 @@ Every variable in [`.env.example`](.env.example) is read by the code
 | `TURNSTILE_HOSTNAMES` | (empty) | Comma-separated frontend hostnames a Turnstile token must have been minted on (e.g. `mail.example.com`); while the secret is set, an empty list rejects every login. Loopback hostnames (`localhost`, `127.0.0.1`, `::1`) are rejected at startup in production (allowed outside production, for localhost testing) |
 | `STALWART_API_URL` | `http://localhost:8092` | JMAP API, loopback only |
 | `STALWART_MANAGEMENT_URL` | `http://127.0.0.1:8080` | Stalwart management (JMAP) API, loopback only — the alias and catch-all endpoints talk here, never to `STALWART_API_URL` |
-| `STALWART_ADMIN_USER`, `STALWART_ADMIN_PASSWORD` | (empty) | Stalwart admin credential for the management API (alias and catch-all changes, company user provisioning). The account must hold `sysAccountGet`, `sysAccountCreate`, `sysAccountUpdate`, `sysAccountDestroy`, `sysDomainGet` and `sysDomainUpdate`, and every permission of the accounts it changes (a System Administrator role account). While either is empty, alias and catch-all answer 503 `aliases_unavailable` and company provisioning answers 503 `company_unavailable` |
+| `STALWART_ADMIN_USER`, `STALWART_ADMIN_PASSWORD` | (empty) | Stalwart admin credential for the management API (alias and catch-all changes, company user provisioning). The account must hold `sysAccountGet`, `sysAccountCreate`, `sysAccountUpdate`, `sysAccountDestroy`, `sysDomainGet` and `sysDomainUpdate`, and every permission of the accounts it changes (a System Administrator role account). While either is empty, alias and catch-all answer 503 `aliases_unavailable` and company create, quota, and link accept answer 503 `company_unavailable` |
 | `TEMP_INBOX_DOMAIN` | `inbox.example.com` | Domain for temporary addresses; needs a catch-all mailbox |
 | `TEMP_INBOX_DEFAULT_EXPIRY_HOURS` | `1` | Temp inbox lifetime |
 | `TEMP_INBOX_MAIL_USER`, `TEMP_INBOX_MAIL_PASSWORD` | (empty) | Catch-all mailbox credentials |

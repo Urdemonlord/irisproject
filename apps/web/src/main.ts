@@ -3441,6 +3441,8 @@ async function renderAdmin() {
       } catch (err) { toast(adminError(err)) }
     }
     const editQuota = async (u: AdminUser) => {
+      // mailboxes[0] is the primary (oldest) mailbox, the one the
+      // quota endpoint writes to; the server orders it first.
       const currentGb = u.mailboxes.length ? u.mailboxes[0].quota_bytes / 1073741824 : 1
       await promptDialog({
         title: `Quota for ${u.email}`,
