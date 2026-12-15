@@ -809,7 +809,7 @@ function viewMeta(v: MailView): { label: string; icon: string; empty: [string, s
 }
 
 /** A mailbox linked to this login, as the list endpoint returns it. */
-type LinkedMailbox = { id: string; email_address: string; is_primary: boolean; unlocked: boolean }
+type LinkedMailbox = { id: string; email_address: string; is_primary: boolean; unlocked: boolean; kind?: string; display_name?: string }
 
 /** Signed-in account, kept while switching folders so each switch skips two requests. `is_admin` only decides whether the Admin nav link shows; the server gates the admin endpoints. `boxes` is every mailbox linked to this login, primary first; `mb` is the active one. */
 let account: { email: string; lifetime: number; mb: string; role: string; is_admin: boolean; boxes: LinkedMailbox[] } | null = null
@@ -1448,7 +1448,7 @@ async function manageMailboxes() {
   const closeBtn = h('button', { type: 'button', className: 'btn btn-secondary' }, h('span', { className: 'btn-label' }, 'Close'))
   const d = h('dialog', { className: 'confirm mailbox-dialog' },
     h('h2', {}, 'Mailboxes'),
-    h('p', { className: 'muted' }, 'Switch between your linked mailboxes, or add another one.'),
+    h('p', { className: 'muted' }, 'Switch between your mailboxes, including shared team mailboxes, or add another one.'),
     list,
     h('div', { className: 'mailbox-add' },
       h('div', { className: 'field' }, h('label', {}, 'Add a mailbox'), emailInput, passInput, err),
@@ -1461,9 +1461,11 @@ async function manageMailboxes() {
     const boxes = account!.boxes
     list.replaceChildren(...boxes.map((b) => {
       const active = b.id === account!.mb
-      const tagText = active ? 'Active' : b.is_primary ? 'Primary' : b.unlocked ? '' : 'Locked'
+      const isShared = b.kind === 'shared'
+      const tagText = active ? 'Active' : b.is_primary ? 'Primary' : isShared ? 'Shared' : b.unlocked ? '' : 'Locked'
+      const label = isShared && b.display_name ? `${b.display_name} <${b.email_address}>` : b.email_address
       const row = h('div', { className: 'mailbox-row' },
-        icon('mail', 'icon'), h('span', { className: 'mailbox-email', title: b.email_address }, b.email_address),
+        icon('mail', 'icon'), h('span', { className: 'mailbox-email', title: b.email_address }, label),
         ...(tagText ? [h('span', { className: 'mailbox-tag' }, tagText)] : []))
       const unlockErr = h('p', { className: 'field-error', role: 'alert' })
       if (!b.unlocked) {
@@ -1483,7 +1485,7 @@ async function manageMailboxes() {
         switchBtn.onclick = async () => { done(); await switchMailbox(b.id) }
         row.append(switchBtn)
       }
-      if (!b.is_primary) {
+      if (!b.is_primary && !isShared) {
         const unlinkBtn = h('button', { type: 'button', className: 'btn btn-ghost btn-sm' }, h('span', { className: 'btn-label' }, 'Unlink')) as HTMLButtonElement
         unlinkBtn.onclick = async () => {
           const ok = await confirmDialog(`Unlink ${b.email_address}?`, 'Only the IRIS-side data for this mailbox is removed. Mail on the server stays untouched.', 'Unlink')
@@ -3277,6 +3279,8 @@ type AdminUser = {
   active_sessions: number; last_seen_at: string | null
 }
 type CompanyPeople = { total: number; truncated: boolean; limit: number; offset: number; next_offset: number | null; people: AdminUser[] }
+type SharedMember = { user_id: string; email: string; display_name: string; role: string; status: string; access_role: string }
+type SharedMailbox = { id: string; email_address: string; display_name: string; status: string; quota_bytes: number; members: SharedMember[] }
 let peopleSearch = ''
 let peopleOffset = 0
 const PEOPLE_PAGE_SIZE = 25
@@ -3408,7 +3412,12 @@ async function renderAdmin() {
   try {
     const peopleParams = new URLSearchParams({ limit: String(PEOPLE_PAGE_SIZE), offset: String(peopleOffset) })
     if (peopleSearch) peopleParams.set('q', peopleSearch)
-    const [s, people] = await Promise.all([api<AdminSummary>('/api/v1/admin/summary'), api<CompanyPeople>(`/api/v1/company/people?${peopleParams.toString()}`)])
+    const [s, people, shared, pickerPeople] = await Promise.all([
+      api<AdminSummary>('/api/v1/admin/summary'),
+      api<CompanyPeople>(`/api/v1/company/people?${peopleParams.toString()}`),
+      api<{ shared_mailboxes: SharedMailbox[] }>('/api/v1/company/shared-mailboxes'),
+      api<CompanyPeople>('/api/v1/company/people?limit=100&offset=0'),
+    ])
     const t24 = s.delivery.transactional_last_24h
     const tempActive = s.temp_inboxes.by_status.active?.count ?? 0
     const isOwner = account?.role === 'owner'
@@ -3786,6 +3795,113 @@ async function renderAdmin() {
         disabled: people.next_offset === null,
         onclick: () => { if (people.next_offset !== null) { peopleOffset = people.next_offset; void renderAdmin() } },
       }))
+
+    // Shared mailboxes (Slice 3): team addresses with no shared
+    // password. Members open them with their own login and send
+    // as the shared address; the sent copy lands in the shared
+    // Sent for the whole team.
+    const sharedName = h('input', { id: 'shared-name', type: 'text', autocomplete: 'off', placeholder: 'Support' }) as HTMLInputElement
+    const sharedEmail = h('input', { id: 'shared-email', type: 'email', autocomplete: 'off', spellcheck: false, placeholder: 'support@company.id' }) as HTMLInputElement
+    const sharedQuota = h('input', { id: 'shared-quota', type: 'number', min: '0.1', max: '10240', step: '0.5', value: '1', autocomplete: 'off' }) as HTMLInputElement
+    const sharedError = h('div', { className: 'form-error', role: 'alert' })
+    const sharedForm = h('form', { className: 'org-form' },
+      h('div', { className: 'field' }, h('label', { htmlFor: 'shared-name' }, 'Name'), sharedName),
+      h('div', { className: 'field' }, h('label', { htmlFor: 'shared-email' }, 'Email'), sharedEmail),
+      h('div', { className: 'field' }, h('label', { htmlFor: 'shared-quota' }, 'Quota (GB)'), sharedQuota),
+      sharedError,
+      h('button', { type: 'submit', className: 'btn btn-primary' }, h('span', { className: 'btn-label' }, 'Create shared mailbox')))
+    sharedForm.onsubmit = async (e) => {
+      e.preventDefault()
+      sharedError.replaceChildren()
+      const gb = Number(sharedQuota.value)
+      if (!sharedName.value.trim() || !sharedEmail.value.trim() || !Number.isFinite(gb) || gb <= 0 || gb > 10240) {
+        sharedError.replaceChildren(h('span', {}, 'Fill in name, email and a quota between 0 and 10240 GB.'))
+        return
+      }
+      try {
+        await api('/api/v1/company/shared-mailboxes', {
+          method: 'POST',
+          body: JSON.stringify({
+            display_name: sharedName.value.trim(),
+            email: sharedEmail.value.trim(),
+            quota_bytes: Math.round(gb * 1073741824),
+          }),
+        })
+        toast('Shared mailbox created. Add members below.')
+        void renderAdmin()
+      } catch (err) { sharedError.replaceChildren(h('span', {}, adminError(err))) }
+    }
+    const sharedRows = shared.shared_mailboxes.map((mb) => {
+      const memberIds = new Set(mb.members.map((m) => m.user_id))
+      const candidates = pickerPeople.people.filter((person) => person.status === 'active' && !memberIds.has(person.id))
+      const pick = h('select', { className: 'org-select', 'aria-label': `Add member to ${mb.email_address}` },
+        ...candidates.map((person) => h('option', { value: person.id }, `${person.display_name} <${person.email}>`))) as HTMLSelectElement
+      const addBtn = btn('btn btn-secondary btn-sm', 'Add member', undefined, {
+        disabled: candidates.length === 0,
+        onclick: async () => {
+          try {
+            await api(`/api/v1/company/shared-mailboxes/${encodeURIComponent(mb.id)}/members`, {
+              method: 'POST',
+              body: JSON.stringify({ user_id: pick.value }),
+            })
+            toast('Member added.')
+            void renderAdmin()
+          } catch (err) { toast(adminError(err)) }
+        },
+      })
+      const memberCell = h('span', { className: 'admin-actions' },
+        ...(mb.members.length
+          ? mb.members.flatMap((m) => [
+            h('span', {}, `${m.display_name} <${m.email}> (${m.access_role})`),
+            btn('btn btn-ghost btn-sm', 'Remove', undefined, {
+              onclick: async () => {
+                if (!(await confirmDialog(`Remove ${m.email} from ${mb.email_address}?`, 'They lose access to this shared mailbox right away. Their own mailbox is untouched.', 'Remove member'))) return
+                try {
+                  await api(`/api/v1/company/shared-mailboxes/${encodeURIComponent(mb.id)}/members/${encodeURIComponent(m.user_id)}`, { method: 'DELETE' })
+                  toast('Member removed.')
+                  void renderAdmin()
+                } catch (err) { toast(adminError(err)) }
+              },
+            }),
+          ])
+          : [h('span', { className: 'muted' }, 'No members yet.')]))
+      const editBtn = btn('btn btn-ghost btn-sm', 'Name & quota', undefined, {
+        onclick: async () => {
+          let newName = ''
+          const named = await promptDialog({
+            title: `Rename ${mb.email_address}`, label: 'Display name', value: mb.display_name, confirm: 'Continue',
+            submit: async (v) => {
+              if (!v.trim()) return 'Name cannot be empty.'
+              newName = v.trim()
+              return null
+            },
+          })
+          if (!named) return
+          await promptDialog({
+            title: `Quota for ${mb.email_address}`, label: 'Quota (GB)', value: String(mb.quota_bytes / 1073741824), confirm: 'Save',
+            submit: async (v) => {
+              const gb = Number(v)
+              if (!Number.isFinite(gb) || gb <= 0 || gb > 10240) return 'Quota must be between 0 and 10240 GB.'
+              try {
+                await api(`/api/v1/company/shared-mailboxes/${encodeURIComponent(mb.id)}`, {
+                  method: 'PATCH',
+                  body: JSON.stringify({ display_name: newName, quota_bytes: Math.round(gb * 1073741824) }),
+                })
+                toast('Shared mailbox updated.')
+                void renderAdmin()
+                return null
+              } catch (err) { return adminError(err) }
+            },
+          })
+        },
+      })
+      return [
+        `${mb.display_name} <${mb.email_address}>`,
+        fmtBytes(mb.quota_bytes),
+        memberCell,
+        h('span', { className: 'admin-actions' }, pick, addBtn, editBtn),
+      ]
+    })
     body.replaceChildren(title, intro,
       h('div', { className: 'admin-stats' },
         stat('People', String(s.users.total)),
@@ -3803,6 +3919,12 @@ async function renderAdmin() {
           ? [table(['Email', 'Name', 'Role', 'Status', 'Mailboxes', 'Sessions', 'Last seen', 'Joined', 'Actions'], userRows)]
           : [h('p', { className: 'muted' }, 'No people match.')]),
         peoplePager),
+      section('Shared mailboxes', 'Team addresses like support@ or billing@, with no shared password. Members open them with their own login, send as the shared address, and see the same Sent. ' +
+        (isOwner ? 'You can add or remove anyone.' : 'Admins can add or remove members; only the owner manages owner/admin access.'),
+        sharedForm,
+        ...(sharedRows.length
+          ? [table(['Shared mailbox', 'Quota', 'Members', 'Add member'], sharedRows)]
+          : [h('p', { className: 'muted' }, 'No shared mailboxes yet.')])),
       section('Quotas', 'Limits in force for every user. Mailbox quotas are per mailbox, in the users table above.',
         table(['Limit', 'Value'], [
           ['Sends', `${s.quotas.sends_per_hour} per hour`],

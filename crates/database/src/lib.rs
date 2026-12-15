@@ -12,6 +12,7 @@ pub mod integration;
 pub mod mailbox;
 pub mod sending;
 pub mod session;
+pub mod shared;
 pub mod temp;
 
 pub async fn init_pool(database_url: &str) -> Result<SqlitePool> {
@@ -622,6 +623,103 @@ mod tests {
             ),
             "{sql}"
         );
+        pool.close().await;
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    // Migration 019: the permanent_mailboxes rebuild keeps every
+    // personal row and its FK children (labels, aliases), marks
+    // rows personal, and adds mailbox_access + pending auth_email.
+    #[tokio::test]
+    async fn shared_mailboxes_migration_keeps_personal_rows_and_children() {
+        let nanos = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let dir = std::env::temp_dir().join(format!("iris-shared-test-{nanos}"));
+        std::fs::create_dir_all(&dir).unwrap();
+        let src = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../migrations");
+        let copy_upto = |n: u32| {
+            for entry in std::fs::read_dir(&src).unwrap() {
+                let entry = entry.unwrap();
+                let name = entry.file_name().to_string_lossy().into_owned();
+                let num: u32 = name[..3].parse().unwrap_or(0);
+                if num != 0 && num <= n {
+                    std::fs::copy(entry.path(), dir.join(&name)).unwrap();
+                }
+            }
+        };
+        copy_upto(18);
+        let db_path = dir.join("shared.db");
+        let url = format!("sqlite://{}?mode=rwc", db_path.display());
+        let pool = SqlitePool::connect_with(
+            SqliteConnectOptions::from_str(&url)
+                .unwrap()
+                .create_if_missing(true)
+                .foreign_keys(true),
+        )
+        .await
+        .unwrap();
+        sqlx::migrate::Migrator::new(dir.clone())
+            .await
+            .unwrap()
+            .run(&pool)
+            .await
+            .unwrap();
+        for q in [
+            "INSERT INTO app_users (id,email,display_name,role,status,created_at,updated_at) \
+             VALUES ('u1','me@x.id','Me','member','active','2026-01-01T00:00:00Z','2026-01-01T00:00:00Z')",
+            "INSERT INTO permanent_mailboxes (id,user_id,email_address,mail_server_account_id,status,quota_bytes,created_at,updated_at) \
+             VALUES ('mb1','u1','me@x.id','acct-me','active',4096,'2026-01-01T00:00:00Z','2026-01-01T00:00:00Z')",
+            "INSERT INTO mailbox_labels (mailbox_id,name,created_at) \
+             VALUES ('mb1','Work','2026-01-01T00:00:00Z')",
+            "INSERT INTO mail_aliases (id,user_id,mailbox_id,address,stalwart_account_id,enabled,created_at) \
+             VALUES ('al1','u1','mb1','sales@x.id','acct-me',1,'2026-01-01T00:00:00Z')",
+        ] {
+            sqlx::query(q).execute(&pool).await.unwrap();
+        }
+        copy_upto(19);
+        // The real runner: FK off during, guard after.
+        run_migrations_with(
+            &pool,
+            &sqlx::migrate::Migrator::new(dir.clone()).await.unwrap(),
+        )
+        .await
+        .unwrap();
+        let row: (Option<String>, String, String, i64) = sqlx::query_as(
+            "SELECT user_id, kind, display_name, quota_bytes \
+             FROM permanent_mailboxes WHERE id='mb1'",
+        )
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+        assert_eq!(
+            row,
+            (
+                Some("u1".to_string()),
+                "personal".to_string(),
+                String::new(),
+                4096
+            )
+        );
+        for (table, want) in [
+            ("mailbox_labels", 1i64),
+            ("mail_aliases", 1),
+            ("mailbox_access", 0),
+        ] {
+            let n: i64 = sqlx::query_scalar(&format!("SELECT COUNT(*) FROM {table}"))
+                .fetch_one(&pool)
+                .await
+                .unwrap();
+            assert_eq!(n, want, "{table}");
+        }
+        // auth_email exists and old pending rows read NULL.
+        let cols: Vec<String> =
+            sqlx::query_scalar("SELECT name FROM pragma_table_info('pending_sends')")
+                .fetch_all(&pool)
+                .await
+                .unwrap();
+        assert!(cols.iter().any(|c| c == "auth_email"), "{cols:?}");
         pool.close().await;
         let _ = std::fs::remove_dir_all(&dir);
     }
