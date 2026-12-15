@@ -411,6 +411,9 @@ you. Keep the failed database. Make the repair copy with a
 SQLite-consistent backup, not a plain file copy of a live WAL
 database:
 
+The `sqlite3` CLI is not part of the package. Install it first
+(`sudo apt install sqlite3`), then:
+
 ```sh
 sqlite3 iris.db ".backup repair.db"
 ```

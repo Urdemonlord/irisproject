@@ -1,7 +1,7 @@
 import { SITE, footerLinks, initSite, setPage } from './site'
 import { INTEGRATION_DOCS_HTML } from './docs-integrations'
 import { createPeopleSearchControls, peopleSearchError } from './people-search'
-import { applySession, type SessionInfo } from './account-session'
+import { applySessionIfCurrent, type SessionInfo } from './account-session'
 
 type Summary = { id: string; from: string; to: string[]; subject: string; preview: string; received_at: string; is_read: boolean; is_draft?: boolean; has_attachment?: boolean; is_starred?: boolean; labels?: string[]; thread_id?: string | null }
 type Attachment = { part_id: string; blob_id: string; name: string; content_type: string; size: number; disposition?: string | null }
@@ -1385,8 +1385,11 @@ async function ensureAccount() {
  * controls from a newly promoted admin. */
 async function refreshSessionRole() {
   if (!account) return
+  const captured = account
   const session = await api<SessionInfo>('/api/v1/session')
-  account = applySession(account, session)
+  // Logout or a 401 may have cleared the account while the request
+  // was in flight; a late response must not resurrect it.
+  account = applySessionIfCurrent(captured, account, session)
 }
 
 /** Re-reads the linked mailboxes from the server (after link/unlink/unlock). If the active mailbox is gone, falls back to the first one. */
@@ -3253,12 +3256,16 @@ type AuditPage = { events: AuditEvent[]; next_before: string | null }
  * so a non-admin only ever sees the "not an admin" notice below,
  * never the data. */
 async function renderAdmin() {
+  const myRender = ++renderSeq
   let email = account?.email ?? ''
   try {
     email = (await ensureAccount()).email
     await refreshSessionRole()
     email = account?.email ?? email
   } catch (err) {
+    // Navigated away (or a newer Admin render started) while waiting:
+    // do not paint Admin, a toast, or the login page over the new route.
+    if (myRender !== renderSeq) return
     if ((err as HttpError).status === 401) { account = null; return renderLogin() }
     if (!account) {
       toast('Could not load your account. Try again.')
@@ -3268,6 +3275,7 @@ async function renderAdmin() {
     // the server still gates every admin write.
     toast('Could not refresh your role. Showing the last known role.')
   }
+  if (myRender !== renderSeq) return
   setPage({ title: 'Admin', description: 'IRIS admin dashboard: users, quotas and delivery status.', path: '/', noindex: true })
   const back = h('a', { href: '#/', className: 'btn btn-ghost btn-sm' }, icon('back'), h('span', { className: 'btn-label' }, 'Back to mail'))
   const topbar = h('header', { className: 'topbar organize-top' }, brand(location.hostname), back,
@@ -3698,7 +3706,13 @@ async function renderAdmin() {
 }
 
 // ---------- Router ----------
+// Bumped on every navigation and every Admin render start. Admin
+// captures it before its account awaits and abandons the render if
+// it changed, so a slow Admin load cannot paint over the route the
+// user moved to meanwhile.
+let renderSeq = 0
 function route() {
+  renderSeq++
   stopTemp()
   window.scrollTo(0, 0)
   const r = location.hash.replace(/^#/, '') || '/'

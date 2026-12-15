@@ -1,5 +1,5 @@
 import { describe, expect, it } from 'vitest'
-import { applySession } from './account-session'
+import { applySession, applySessionIfCurrent } from './account-session'
 
 describe('applySession', () => {
   it('takes the fresh role and preserves the selected mailbox', () => {
@@ -33,5 +33,32 @@ describe('applySession', () => {
     expect(
       applySession(account, { email: 'a@example.test', is_admin: true }).role,
     ).toBe('admin')
+  })
+})
+
+describe('applySessionIfCurrent', () => {
+  const captured = {
+    email: 'a@example.test',
+    mb: 'box-primary',
+    role: 'admin',
+    is_admin: true,
+    boxes: [{ id: 'box-primary' }],
+  }
+  const session = { email: 'a@example.test', role: 'owner', is_admin: true }
+
+  it('discards the response after logout cleared the account', () => {
+    expect(applySessionIfCurrent(captured, null, session)).toBeNull()
+  })
+
+  it('discards the response when a different account signed in', () => {
+    const other = { ...captured, email: 'b@example.test' }
+    expect(applySessionIfCurrent(captured, other, session)).toBe(other)
+  })
+
+  it('applies to the current account, keeping a mailbox switch made in flight', () => {
+    const current = { ...captured, mb: 'box-secondary' }
+    const next = applySessionIfCurrent(captured, current, session)
+    expect(next?.role).toBe('owner')
+    expect(next?.mb).toBe('box-secondary')
   })
 })

@@ -254,6 +254,9 @@ restarting alone does not clear it, and the guard row must not be
 deleted by hand. Make the repair copy with a SQLite-consistent
 backup, not a plain file copy of a live WAL database:
 
+The `sqlite3` CLI is not a package dependency. Install it first
+(`sudo apt install sqlite3`), then:
+
 ```sh
 sudo -u iris sqlite3 /var/lib/iris/iris.db ".backup /var/lib/iris/repair.db"
 ```
