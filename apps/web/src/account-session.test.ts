@@ -5,6 +5,7 @@ describe('applySession', () => {
   it('takes the fresh role and preserves the selected mailbox', () => {
     const account = {
       email: 'a@example.test',
+      lifetime: 1,
       mb: 'box-secondary',
       role: 'admin',
       is_admin: true,
@@ -23,6 +24,7 @@ describe('applySession', () => {
   it('falls back to is_admin when the server sends no role', () => {
     const account = {
       email: 'a@example.test',
+      lifetime: 1,
       mb: 'b1',
       role: 'owner',
       is_admin: true,
@@ -39,6 +41,7 @@ describe('applySession', () => {
 describe('applySessionIfCurrent', () => {
   const captured = {
     email: 'a@example.test',
+    lifetime: 1,
     mb: 'box-primary',
     role: 'admin',
     is_admin: true,
@@ -53,6 +56,16 @@ describe('applySessionIfCurrent', () => {
   it('discards the response when a different account signed in', () => {
     const other = { ...captured, email: 'b@example.test' }
     expect(applySessionIfCurrent(captured, other, session)).toBe(other)
+  })
+
+  it('discards the response when the same account signed in again', () => {
+    const relogin = {
+      ...captured,
+      lifetime: 2,
+      role: 'member',
+      is_admin: false,
+    }
+    expect(applySessionIfCurrent(captured, relogin, session)).toBe(relogin)
   })
 
   it('applies to the current account, keeping a mailbox switch made in flight', () => {

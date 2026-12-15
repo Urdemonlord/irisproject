@@ -10,7 +10,7 @@ export type SessionInfo = { email: string; role?: string; is_admin?: boolean }
  * preserved: refreshing the role must not bounce the user back to
  * their primary mailbox. */
 export function applySession<
-  A extends { email: string; role: string; is_admin: boolean },
+  A extends { email: string; lifetime: number; role: string; is_admin: boolean },
 >(account: A, session: SessionInfo): A {
   return {
     ...account,
@@ -25,13 +25,15 @@ export function applySession<
  * the cached account while the request is in flight; applying the
  * late response then would resurrect a signed-out account with no
  * mailbox state. A different account signing in meanwhile is also
- * left untouched. Within the same lifetime the response is folded
+ * left untouched. The same account signing in again is a new
+ * lifetime and is also left untouched: email alone cannot tell
+ * the two apart. Within the same lifetime the response is folded
  * into the current account object, so a mailbox switch made while
  * the request was in flight is preserved. Returns the account to
  * keep: the updated one, or `current` unchanged when discarded. */
 export function applySessionIfCurrent<
-  A extends { email: string; role: string; is_admin: boolean },
+  A extends { email: string; lifetime: number; role: string; is_admin: boolean },
 >(captured: A, current: A | null, session: SessionInfo): A | null {
-  if (!current || current.email !== captured.email) return current
+  if (!current || current.lifetime !== captured.lifetime || current.email !== captured.email) return current
   return applySession(current, session)
 }

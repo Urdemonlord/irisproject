@@ -812,7 +812,11 @@ function viewMeta(v: MailView): { label: string; icon: string; empty: [string, s
 type LinkedMailbox = { id: string; email_address: string; is_primary: boolean; unlocked: boolean }
 
 /** Signed-in account, kept while switching folders so each switch skips two requests. `is_admin` only decides whether the Admin nav link shows; the server gates the admin endpoints. `boxes` is every mailbox linked to this login, primary first; `mb` is the active one. */
-let account: { email: string; mb: string; role: string; is_admin: boolean; boxes: LinkedMailbox[] } | null = null
+let account: { email: string; lifetime: number; mb: string; role: string; is_admin: boolean; boxes: LinkedMailbox[] } | null = null
+/** One id per signed-in lifetime. A fresh sign-in, even of the same
+ * account, gets a new id, so a session response captured before a
+ * logout cannot land on the account that signed in after it. */
+let nextAccountLifetime = 1
 
 const sendErrors: Record<string, string> = {
   external_sending_disabled: 'IRIS can only send to local addresses for now. Sending to other domains isn’t set up yet.',
@@ -1373,7 +1377,7 @@ async function ensureAccount() {
       api<{ email: string; role?: string; is_admin?: boolean }>('/api/v1/session'),
       api<{ mailboxes: LinkedMailbox[] }>('/api/v1/mailboxes'),
     ])
-    account = { email: session.email, mb: mailboxes[0]?.id ?? '', role: session.role ?? (session.is_admin ? 'admin' : 'member'), is_admin: session.is_admin === true, boxes: mailboxes }
+    account = { email: session.email, lifetime: nextAccountLifetime++, mb: mailboxes[0]?.id ?? '', role: session.role ?? (session.is_admin ? 'admin' : 'member'), is_admin: session.is_admin === true, boxes: mailboxes }
   }
   return account
 }
@@ -2942,7 +2946,7 @@ async function renderTempStart(note = '') {
   stopTemp()
   setPage({ title: 'Free temporary email', description: 'Get a free disposable email address in one click. Receive-only, no sign-up, deleted automatically after 1 hour.', path: '/#/temp' })
   if (!account) {
-    try { const s = await api<{ email: string; role?: string; is_admin?: boolean }>('/api/v1/session'); account = { email: s.email, mb: '', role: s.role ?? (s.is_admin ? 'admin' : 'member'), is_admin: s.is_admin === true, boxes: [] } } catch { account = null }
+    try { const s = await api<{ email: string; role?: string; is_admin?: boolean }>('/api/v1/session'); account = { email: s.email, lifetime: nextAccountLifetime++, mb: '', role: s.role ?? (s.is_admin ? 'admin' : 'member'), is_admin: s.is_admin === true, boxes: [] } } catch { account = null }
   }
   const loggedIn = !!account
   const status = h('div', { className: 'form-error', role: 'alert' }, ...(note ? [icon('alert'), note] : []))
@@ -3018,7 +3022,7 @@ async function renderTempInbox(inbox: TempInbox, justCreated = false) {
   // Resolve auth state so the topbar reflects a logged-in session instead of
   // always showing "Sign in" (issue: logged-in users saw "Sign in" on /#/temp).
   if (!account) {
-    try { const s = await api<{ email: string; role?: string; is_admin?: boolean }>('/api/v1/session'); account = { email: s.email, mb: '', role: s.role ?? (s.is_admin ? 'admin' : 'member'), is_admin: s.is_admin === true, boxes: [] } } catch { account = null }
+    try { const s = await api<{ email: string; role?: string; is_admin?: boolean }>('/api/v1/session'); account = { email: s.email, lifetime: nextAccountLifetime++, mb: '', role: s.role ?? (s.is_admin ? 'admin' : 'member'), is_admin: s.is_admin === true, boxes: [] } } catch { account = null }
   }
   const loggedIn = !!account
   const auth = { headers: { authorization: `Bearer ${inbox.access_token}` } }
