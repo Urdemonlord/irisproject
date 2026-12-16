@@ -8,6 +8,7 @@ pub mod cleanup;
 pub mod company;
 pub mod contacts;
 pub mod dmarc;
+pub mod domains;
 pub mod integration;
 pub mod mailbox;
 pub mod sending;
