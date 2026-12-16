@@ -50,6 +50,10 @@ const DOH_RESOLVER_URL: &str = "https://cloudflare-dns.com/dns-query";
 /// Queries run sequentially; the record set is small (under a
 /// dozen), so the worst case stays bounded too.
 const DNS_QUERY_TIMEOUT: Duration = Duration::from_secs(5);
+/// Total budget for the informational PTR diagnostic, A query
+/// included. PTR must not delay the required-record result by
+/// one timeout per address.
+const PTR_TOTAL_TIMEOUT: Duration = Duration::from_secs(6);
 /// Suggested TTL shown when the zone file carries none.
 const DEFAULT_TTL: u32 = 3600;
 /// Suffixes that must never be added as a company domain:
@@ -84,7 +88,14 @@ const RESERVED_DOMAINS: &[&str] = &["example.com", "example.net", "example.org"]
 /// Rejects IPs, single labels, underscores, empty or oversized
 /// labels, hyphen edges, numeric TLDs, and internal suffixes.
 pub(crate) fn valid_domain(input: &str) -> Option<String> {
-    let name = input.trim().trim_end_matches('.').to_ascii_lowercase();
+    // Strip at most one root dot: company.id. is fine,
+    // company.id.. is malformed and the empty-label check
+    // below must reject it.
+    let trimmed = input.trim();
+    let name = trimmed
+        .strip_suffix('.')
+        .unwrap_or(trimmed)
+        .to_ascii_lowercase();
     if name.is_empty() || name.len() > 253 || name.parse::<std::net::IpAddr>().is_ok() {
         return None;
     }
@@ -547,8 +558,12 @@ fn parse_doh_answer(body: &serde_json::Value, record_type: &str) -> Result<Vec<S
         Some(status) => return Err(format!("resolver status {status}")),
         None => return Err("resolver answer has no Status".into()),
     }
-    let Some(answers) = body["Answer"].as_array() else {
-        return Ok(Vec::new());
+    // No Answer section on NOERROR means no records. An
+    // Answer that is present but not an array is a malformed
+    // resolver response: error, never missing.
+    let answers = match body.get("Answer") {
+        None => return Ok(Vec::new()),
+        Some(value) => value.as_array().ok_or("resolver Answer is not an array")?,
     };
     // DoH answers carry the numeric type; only rows of the asked
     // type count (a CNAME hop must not pose as the record).
@@ -562,11 +577,16 @@ fn parse_doh_answer(body: &serde_json::Value, record_type: &str) -> Result<Vec<S
     };
     let mut out = Vec::new();
     for answer in answers {
-        if answer["type"].as_i64() != Some(wanted) {
+        let Some(answer_type) = answer["type"].as_i64() else {
+            return Err("resolver answer row has no numeric type".into());
+        };
+        if answer_type != wanted {
             continue;
         }
+        // A row of the asked type without string data is
+        // malformed, not absent.
         let Some(data) = answer["data"].as_str() else {
-            continue;
+            return Err("resolver answer row has no string data".into());
         };
         if record_type == "TXT" {
             out.push(txt_value(&zone_tokens(data)));
@@ -625,12 +645,28 @@ fn tag_map(kind: &str, value: &str) -> Option<std::collections::BTreeMap<String,
 
 /// Whether one found value satisfies the expected record.
 fn record_matches(kind: &str, expected: &str, found: &str) -> bool {
+    // DMARC receivers must ignore a record whose case-sensitive
+    // v=DMARC1 tag is not first (RFC 9989). Tag-map equality
+    // alone would call p=reject; v=DMARC1 valid.
+    if kind == "dmarc" && !dmarc_version_first(found) {
+        return false;
+    }
     if matches!(kind, "dkim" | "dmarc" | "mta_sts" | "tls_rpt") {
         if let (Some(want), Some(got)) = (tag_map(kind, expected), tag_map(kind, found)) {
             return want == got;
         }
     }
     normalize(found) == normalize(expected)
+}
+
+fn dmarc_version_first(value: &str) -> bool {
+    let Some(first) = value.split(';').next() else {
+        return false;
+    };
+    let Some((name, raw)) = first.split_once('=') else {
+        return false;
+    };
+    name.trim() == "v" && raw.trim() == "DMARC1"
 }
 
 /// The version signature that marks a TXT value as this kind
@@ -648,31 +684,17 @@ fn kind_signature(kind: &str) -> Option<&'static str> {
     }
 }
 
-/// CAA is info only and IRIS does not judge the issuer list,
-/// but a CAA set that permits no issuer at all (`issue ";"`,
-/// or only iodef) breaks certificate issuance and is wrong,
-/// not ok.
-fn caa_permits_issuance(found: &[String]) -> bool {
-    found.iter().any(|value| {
-        let mut parts = value.split_whitespace();
-        let _flags = parts.next();
-        let tag = parts.next().unwrap_or_default().to_ascii_lowercase();
-        let issuer = parts
-            .collect::<Vec<_>>()
-            .join(" ")
-            .trim_matches('"')
-            .trim()
-            .to_string();
-        (tag == "issue" || tag == "issuewild") && !issuer.is_empty() && issuer != ";"
-    })
-}
-
-/// Ready means at least one required record exists and every
-/// required record checks ok. An empty expected set (zone
-/// file IRIS could not parse) is never ready.
+/// Ready means every required family (MX, SPF, DKIM, DMARC)
+/// is present in the zone and every required record checks
+/// ok. A family absent from the zone file, for example DKIM
+/// with manual signing and no key yet, never becomes a
+/// check, so presence is asserted here, not assumed.
 fn checks_ready(checks: &[RecordCheck]) -> bool {
     let required: Vec<&RecordCheck> = checks.iter().filter(|c| c.record.required).collect();
-    !required.is_empty() && required.iter().all(|c| c.status == "ok")
+    ["mx", "spf", "dkim", "dmarc"]
+        .iter()
+        .all(|kind| required.iter().any(|c| &c.record.kind == kind))
+        && required.iter().all(|c| c.status == "ok")
 }
 
 #[derive(Debug, Clone, serde::Serialize)]
@@ -716,13 +738,9 @@ pub(crate) async fn check_records(
                         > 1
                 });
                 if record.kind == "caa" {
-                    // Info only: any issuer list is fine, but a
-                    // set that permits no issuance is wrong.
-                    if caa_permits_issuance(&found) {
-                        ("ok", found)
-                    } else {
-                        ("wrong", found)
-                    }
+                    // Info only: presence is the check. IRIS
+                    // does not judge the issuer list.
+                    ("ok", found)
                 } else if matches && !duplicates {
                     ("ok", found)
                 } else {
@@ -753,7 +771,20 @@ async fn check_ptr(resolver: &dyn DnsResolver, expected: &[ExpectedRecord]) -> O
         ttl: DEFAULT_TTL,
         required: false,
     };
-    let (status, found) = match resolver.query(mx_host, "A").await {
+    let (status, found) =
+        match tokio::time::timeout(PTR_TOTAL_TIMEOUT, ptr_status(resolver, mx_host)).await {
+            Ok(result) => result,
+            Err(_) => ("error", Vec::new()),
+        };
+    Some(RecordCheck {
+        record,
+        status: status.to_string(),
+        found,
+    })
+}
+
+async fn ptr_status(resolver: &dyn DnsResolver, mx_host: &str) -> (&'static str, Vec<String>) {
+    match resolver.query(mx_host, "A").await {
         Err(_) => ("error", Vec::new()),
         Ok(ips) if ips.is_empty() => ("missing", Vec::new()),
         Ok(ips) => {
@@ -762,7 +793,10 @@ async fn check_ptr(resolver: &dyn DnsResolver, expected: &[ExpectedRecord]) -> O
             // address must not hide a wrong PTR on another.
             let mut status = "missing";
             let mut found = Vec::new();
-            for ip in &ips {
+            // Bound the work: at most 4 addresses, inside the
+            // total PTR budget above. Precedence applies to
+            // the checked set.
+            for ip in ips.iter().take(4) {
                 let Some(reversed) = reverse_ipv4(ip) else {
                     continue;
                 };
@@ -787,12 +821,7 @@ async fn check_ptr(resolver: &dyn DnsResolver, expected: &[ExpectedRecord]) -> O
             }
             (status, found)
         }
-    };
-    Some(RecordCheck {
-        record,
-        status: status.to_string(),
-        found,
-    })
+    }
 }
 
 fn reverse_ipv4(ip: &str) -> Option<String> {
@@ -958,11 +987,22 @@ pub(crate) async fn create_domain(
             return Err(err);
         }
     }
+    // Mirror and audit already committed. A zone file read
+    // failure here must not answer an error for a domain that
+    // now exists, or the retry hits 409 with no way forward.
+    // Answer 201 with a warning; Show records retries the read.
     let domain = load_domain_or_404(&s, &domain_id).await?;
-    let records = expected_records(&s, &domain).await?;
+    let (records, records_warning) = match expected_records(&s, &domain).await {
+        Ok(records) => (records, None),
+        Err(_) => (
+            Vec::new(),
+            Some("Domain added, but its DNS records could not be read yet. Use Show records to publish to retry."),
+        ),
+    };
     Ok((
         StatusCode::CREATED,
-        Json(json!({"domain": domain_json(&domain), "records": records})),
+        Json(json!({"domain": domain_json(&domain), "records": records,
+                    "records_warning": records_warning})),
     )
         .into_response())
 }
@@ -991,11 +1031,15 @@ pub(crate) async fn dns_check(
     require_admin(&u)?;
     actor_now(&s, &u).await?;
     let domain = load_domain_or_404(&s, &domain_id).await?;
+    // Timestamp at check start, not finish: a slow older
+    // check completing after a newer one must lose the
+    // monotonic cache guard in save_check_tx.
+    let checked_at = auth::now();
     let expected = expected_records(&s, &domain).await?;
     let checks = check_records(s.dns.as_ref(), &expected).await;
     let required_ok = checks_ready(&checks);
     let result = json!({
-        "checked_at": auth::now(),
+        "checked_at": checked_at,
         "ready": required_ok,
         "records": checks,
     });
@@ -1080,6 +1124,7 @@ autodiscover IN CNAME mail.company.id.
             "bad-.id",
             "bad_name.id",
             "a..id",
+            "company.id..",
             "company.123",
             "company.i",
             "exa mple.id",
@@ -1185,6 +1230,18 @@ _dmarc IN TXT \"v=DMARC1; p=reject\"
             "v=DKIM1; k=rsa; p=AbC123",
             "k=rsa; v=DKIM1; p=AbC 123"
         ));
+        // DMARC with v=DMARC1 not first is ignored by
+        // receivers, even when the tag map is equal.
+        assert!(!record_matches(
+            "dmarc",
+            "v=DMARC1; p=reject",
+            "p=reject; v=DMARC1"
+        ));
+        assert!(!record_matches(
+            "dmarc",
+            "v=DMARC1; p=reject",
+            "v=dmarc1; p=reject"
+        ));
         // Base64 key differing only in case is a different key.
         assert!(!record_matches(
             "dkim",
@@ -1194,7 +1251,7 @@ _dmarc IN TXT \"v=DMARC1; p=reject\"
     }
 
     #[tokio::test]
-    async fn duplicate_spf_and_deny_all_caa_are_wrong_and_empty_is_not_ready() {
+    async fn duplicate_spf_is_wrong_caa_presence_is_ok_and_empty_is_not_ready() {
         let expected = parse_zone_file(ZONE, "company.id");
         let mut answers = fake_answers();
         answers.insert(
@@ -1213,9 +1270,31 @@ _dmarc IN TXT \"v=DMARC1; p=reject\"
             .unwrap();
         assert_eq!(spf.status, "wrong", "two SPF records are a permerror");
         let caa = checks.iter().find(|c| c.record.kind == "caa").unwrap();
-        assert_eq!(caa.status, "wrong", "issue \";\" permits no issuer");
+        // CAA is presence-only info: even issue ";" is ok,
+        // IRIS does not judge the issuer list.
+        assert_eq!(caa.status, "ok");
         assert!(!checks_ready(&[]));
         assert!(!checks_ready(&checks));
+    }
+
+    #[tokio::test]
+    async fn readiness_requires_dkim_family_present_in_zone() {
+        // Zone without DKIM (manual signing, no key yet):
+        // MX/SPF/DMARC all match, still not ready.
+        let zone = "$ORIGIN company.id.\n@ IN MX 10 mail.company.id.\n@ IN TXT \"v=spf1 mx -all\"\n_dmarc IN TXT \"v=DMARC1; p=reject\"\n";
+        let expected = parse_zone_file(zone, "company.id");
+        let mut answers = fake_answers();
+        answers.insert(
+            ("_dmarc.company.id".into(), "TXT".into()),
+            Ok(vec!["v=DMARC1; p=reject".into()]),
+        );
+        let resolver = FakeResolver { answers };
+        let checks = check_records(&resolver, &expected).await;
+        assert!(checks
+            .iter()
+            .filter(|c| c.record.required)
+            .all(|c| c.status == "ok"));
+        assert!(!checks_ready(&checks), "no DKIM in zone, not ready");
     }
 
     struct FakeResolver {
@@ -1337,6 +1416,23 @@ _dmarc IN TXT \"v=DMARC1; p=reject\"
             parse_doh_answer(&answer, "MX").unwrap(),
             vec!["10 mail.company.id.".to_string()]
         );
+        // Malformed Answer shapes are errors, never missing.
+        assert!(parse_doh_answer(&json!({"Status": 0, "Answer": {}}), "MX").is_err());
+        assert!(parse_doh_answer(
+            &json!({"Status": 0, "Answer": [{"type": 15, "data": 10}]}),
+            "MX"
+        )
+        .is_err());
+        assert!(parse_doh_answer(
+            &json!({"Status": 0, "Answer": [{"data": "10 mail.company.id."}]}),
+            "MX"
+        )
+        .is_err());
+        // Valid NOERROR with no Answer is missing, not error.
+        assert_eq!(
+            parse_doh_answer(&json!({"Status": 0}), "MX").unwrap(),
+            Vec::<String>::new()
+        );
         let txt = json!({"Status": 0, "Answer": [
             {"name": "x.id", "type": 16, "data": "\"v=DKIM1; p=abc\" \"def\""}
         ]});
@@ -1355,6 +1451,14 @@ _dmarc IN TXT \"v=DMARC1; p=reject\"
     }
 
     async fn fake_mgmt(existing: Option<(&str, &str)>, conflict_first_create: bool) -> FakeMgmt {
+        fake_mgmt_zone(existing, conflict_first_create, false).await
+    }
+
+    async fn fake_mgmt_zone(
+        existing: Option<(&str, &str)>,
+        conflict_first_create: bool,
+        zone_fails: bool,
+    ) -> FakeMgmt {
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let base_url = format!("http://{}", listener.local_addr().unwrap());
         let created = Arc::new(Mutex::new(Vec::new()));
@@ -1415,8 +1519,12 @@ _dmarc IN TXT \"v=DMARC1; p=reject\"
                             .as_array()
                             .is_some_and(|p| p.iter().any(|v| v == "dnsZoneFile"))
                         {
-                            json!({"list": [{"id": "d1", "name": "company.id",
-                                "dnsZoneFile": ZONE}], "notFound": []})
+                            if zone_fails {
+                                json!({"list": [], "notFound": ["d1"]})
+                            } else {
+                                json!({"list": [{"id": "d1", "name": "company.id",
+                                    "dnsZoneFile": ZONE}], "notFound": []})
+                            }
                         } else if conflict_first_create && *task_attempted.lock().unwrap() {
                             json!({"list": [{"id": "d1", "name": "company.id",
                                 "catchAllAddress": null}], "notFound": []})
@@ -1652,6 +1760,116 @@ _dmarc IN TXT \"v=DMARC1; p=reject\"
         .unwrap();
         assert_eq!(resp.status(), StatusCode::CREATED);
         assert!(fake.destroyed.lock().unwrap().is_empty());
+    }
+
+    #[tokio::test]
+    async fn create_domain_zone_read_failure_still_answers_201_with_warning() {
+        let fake = fake_mgmt_zone(None, false, true).await;
+        let s = test_state(&fake).await;
+        let resp = create_domain(
+            State(s.clone()),
+            Extension(actor("u-admin", "admin@x.id", "admin")),
+            Json(CreateDomainBody {
+                name: "company.id".into(),
+            }),
+        )
+        .await
+        .unwrap();
+        assert_eq!(resp.status(), StatusCode::CREATED);
+        let body = body_json(resp).await;
+        assert_eq!(body["domain"]["name"], "company.id");
+        assert_eq!(body["records"].as_array().unwrap().len(), 0);
+        assert!(body["records_warning"]
+            .as_str()
+            .unwrap()
+            .contains("Show records to publish"));
+        // The domain exists, so a retry is a plain duplicate,
+        // not a half-created state.
+        let listed = list_domains(
+            State(s.clone()),
+            Extension(actor("u-admin", "admin@x.id", "admin")),
+        )
+        .await
+        .unwrap();
+        assert_eq!(
+            body_json(listed).await["domains"].as_array().unwrap().len(),
+            1
+        );
+    }
+
+    #[tokio::test]
+    async fn ptr_check_is_capped_at_four_addresses() {
+        let expected = parse_zone_file(ZONE, "company.id");
+        let mut answers = fake_answers();
+        // Six A records; only the first four may be queried.
+        // The matching PTR sits on the sixth address, so a
+        // capped check must not report ok from it.
+        let ips: Vec<String> = (10..16).map(|n| format!("203.0.113.{n}")).collect();
+        answers.insert(("mail.company.id".into(), "A".into()), Ok(ips));
+        for n in 10..15 {
+            answers.insert(
+                (format!("{n}.113.0.203.in-addr.arpa"), "PTR".into()),
+                Ok(vec!["other.id.".into()]),
+            );
+        }
+        answers.insert(
+            ("15.113.0.203.in-addr.arpa".into(), "PTR".into()),
+            Ok(vec!["mail.company.id.".into()]),
+        );
+        let resolver = FakeResolver { answers };
+        let checks = check_records(&resolver, &expected).await;
+        let ptr = checks.iter().find(|c| c.record.kind == "ptr").unwrap();
+        assert_eq!(ptr.status, "wrong", "sixth address must not be queried");
+    }
+
+    #[tokio::test]
+    async fn older_check_start_timestamp_loses_cache_guard() {
+        // dns_check stamps checked_at before querying. A check
+        // that started earlier but finishes later therefore
+        // carries the older timestamp and save_check_tx drops
+        // it instead of overwriting the newer cached result.
+        let fake = fake_mgmt(None, false).await;
+        let s = test_state(&fake).await;
+        let resp = create_domain(
+            State(s.clone()),
+            Extension(actor("u-admin", "admin@x.id", "admin")),
+            Json(CreateDomainBody {
+                name: "company.id".into(),
+            }),
+        )
+        .await
+        .unwrap();
+        let domain_id = body_json(resp).await["domain"]["id"]
+            .as_str()
+            .unwrap()
+            .to_string();
+        for (at, ready) in [
+            ("2026-12-16T10:00:00+00:00", true),
+            ("2026-12-16T09:00:00+00:00", false),
+        ] {
+            let mut tx = s.pool.begin_with("BEGIN IMMEDIATE").await.unwrap();
+            domains_db::save_check_tx(
+                &mut tx,
+                &domain_id,
+                at,
+                &format!("{{\"ready\":{ready},\"records\":[]}}"),
+            )
+            .await
+            .unwrap();
+            tx.commit().await.unwrap();
+        }
+        let listed = list_domains(
+            State(s.clone()),
+            Extension(actor("u-admin", "admin@x.id", "admin")),
+        )
+        .await
+        .unwrap();
+        let listed = body_json(listed).await;
+        assert_eq!(listed["domains"][0]["last_check"]["ready"], true);
+        assert_eq!(
+            listed["domains"][0]["last_checked_at"],
+            "2026-12-16T10:00:00+00:00"
+        );
     }
 
     #[tokio::test]

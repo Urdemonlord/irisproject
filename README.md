@@ -290,7 +290,10 @@ resolver.
 
 ```text
 GET  /api/v1/company/domains                       -> list with last DNS check (owner/admin)
-POST /api/v1/company/domains                       {name} -> 201 with records to publish,
+POST /api/v1/company/domains                       {name} -> 201 with records to publish
+                                                   (records_warning set instead when the
+                                                   zone file cannot be read yet; the domain
+                                                   exists, retry via dns-records),
                                                    400 invalid_domain, 409 domain_taken
 GET  /api/v1/company/domains/:id/dns-records       -> records to publish, fresh from Stalwart
 POST /api/v1/company/domains/:id/dns-check         -> per-record status, cached and audited

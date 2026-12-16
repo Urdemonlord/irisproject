@@ -210,7 +210,8 @@ fn parse_alias_list(v: &Value) -> Result<Vec<EmailAlias>, MailError> {
 
 /// True when a `notUpdated` refusal says the address is already in
 /// use: some entry's `description` (or `type`) mentions it being
-/// taken, case-insensitively ("taken" or "already"). Anything else
+/// taken, case-insensitively ("taken", "already", or the
+/// `primaryKeyViolation` type of a duplicate create). Anything else
 /// (permission, not found, invalid patch) is not a conflict.
 fn alias_refusal_is_taken(not_updated: &Value) -> bool {
     let Some(entries) = not_updated.as_object() else {
@@ -227,7 +228,9 @@ fn alias_refusal_is_taken(not_updated: &Value) -> bool {
         };
         texts.iter().any(|t| {
             let lower = t.to_lowercase();
-            lower.contains("taken") || lower.contains("already")
+            // primaryKeyViolation is how a duplicate create
+            // that loses a race is refused, with no description.
+            lower.contains("taken") || lower.contains("already") || lower == "primarykeyviolation"
         })
     })
 }
@@ -347,7 +350,12 @@ impl AdminClient {
         let r = self
             .call(json!([["x:Domain/get", {"ids": null, "properties": ["name", "catchAllAddress"]}, "g"]]))
             .await?;
-        let list = r[0]["list"].as_array().cloned().unwrap_or_default();
+        // A malformed list is a protocol error, not an empty
+        // server: resolve_domain returning None on garbage
+        // would try to create a domain that already exists.
+        let list = r[0]["list"]
+            .as_array()
+            .ok_or_else(|| MailError::Protocol("domain list is not an array".into()))?;
         Ok(list.iter().filter_map(domain_from_value).collect())
     }
 
@@ -576,16 +584,19 @@ impl AdminClient {
         let r = self
             .call(json!([["x:Domain/set", {"destroy": [domain_id]}, "d"]]))
             .await?;
-        if r[0]["notDestroyed"]
-            .as_object()
-            .is_some_and(|o| !o.is_empty())
-        {
-            return Err(MailError::Protocol(format!(
-                "domain not destroyed: {}",
-                r[0]["notDestroyed"]
-            )));
+        // Require the destroyed list to name the domain, as
+        // destroy_account does. An empty Set result confirms
+        // nothing; the caller must audit the orphan instead.
+        let destroyed = r[0]["destroyed"]
+            .as_array()
+            .is_some_and(|ids| ids.iter().any(|id| id.as_str() == Some(domain_id)));
+        if destroyed {
+            return Ok(());
         }
-        Ok(())
+        Err(MailError::Protocol(format!(
+            "domain not destroyed: {}",
+            r[0]["notDestroyed"]
+        )))
     }
 
     /// The domain's server-set `dnsZoneFile` (BIND zone format):
@@ -595,7 +606,12 @@ impl AdminClient {
         let r = self
             .call(json!([["x:Domain/get", {"ids": [domain_id], "properties": ["name", "dnsZoneFile"]}, "g"]]))
             .await?;
-        let domain = r[0]["list"].get(0).ok_or(MailError::NotFound)?;
+        // Malformed list is a protocol error (502), not 404:
+        // the mirror exists, the server answer is broken.
+        let list = r[0]["list"]
+            .as_array()
+            .ok_or_else(|| MailError::Protocol("domain list is not an array".into()))?;
+        let domain = list.first().ok_or(MailError::NotFound)?;
         domain["dnsZoneFile"]
             .as_str()
             .map(str::to_string)
@@ -1055,6 +1071,61 @@ mod tests {
             "acct-me": {"type": "notFound", "description": "no such account"}
         })));
         assert!(!alias_refusal_is_taken(&json!({})));
+        // Duplicate create losing a race: primaryKeyViolation
+        // with no description is still a conflict, so the
+        // caller re-resolves and adopts.
+        assert!(alias_refusal_is_taken(&json!({
+            "new": {"type": "primaryKeyViolation"}
+        })));
+    }
+
+    #[tokio::test]
+    async fn domain_destroy_needs_confirmation_and_malformed_list_is_protocol() {
+        let body = |result: Value| {
+            serde_json::to_string(&json!({"methodResponses": [["x:Domain/set", result, "d"]]}))
+                .unwrap()
+        };
+        // Empty Set result confirms nothing.
+        let base = fake_admin_server(200, body(json!({}))).await;
+        let client = AdminClient::new(base, "admin".into(), "secret".into());
+        assert!(matches!(
+            client.destroy_domain("d1").await,
+            Err(MailError::Protocol(_))
+        ));
+        let base = fake_admin_server(200, body(json!({"destroyed": ["d1"]}))).await;
+        let client = AdminClient::new(base, "admin".into(), "secret".into());
+        assert!(client.destroy_domain("d1").await.is_ok());
+        // Malformed domain list: protocol, not NotFound/empty.
+        let base = fake_admin_server(200, body(json!({}))).await;
+        let client = AdminClient::new(base, "admin".into(), "secret".into());
+        assert!(matches!(
+            client.domain_zone_file("d1").await,
+            Err(MailError::Protocol(_))
+        ));
+        let base = fake_admin_server(200, body(json!({"list": []}))).await;
+        let client = AdminClient::new(base, "admin".into(), "secret".into());
+        assert!(matches!(
+            client.domain_zone_file("d1").await,
+            Err(MailError::NotFound)
+        ));
+        let base = fake_admin_server(200, body(json!({}))).await;
+        let client = AdminClient::new(base, "admin".into(), "secret".into());
+        assert!(matches!(
+            client.list_domains().await,
+            Err(MailError::Protocol(_))
+        ));
+        // Duplicate domain create refused as primaryKeyViolation
+        // is Conflict, so the handler adopts instead of 502.
+        let base = fake_admin_server(
+            200,
+            body(json!({"notCreated": {"new": {"type": "primaryKeyViolation"}}})),
+        )
+        .await;
+        let client = AdminClient::new(base, "admin".into(), "secret".into());
+        assert!(matches!(
+            client.create_domain("company.id").await,
+            Err(MailError::Conflict(_))
+        ));
     }
 
     #[test]

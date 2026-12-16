@@ -3291,6 +3291,9 @@ type DnsRecordCheck = DnsRecord & { status: string; found: string[] }
 type CompanyDomain = { id: string; name: string; created_at: string; last_checked_at: string | null; last_check: { checked_at: string; ready: boolean; records: DnsRecordCheck[] } | null }
 let peopleSearch = ''
 let peopleOffset = 0
+// Records from a just-created domain, shown open after the
+// admin page reloads. Cleared when another domain is added.
+let openDomain: { id: string; records: DnsRecord[]; warning: string | null } | null = null
 const PEOPLE_PAGE_SIZE = 25
 type IntegrationAppFull = {
   id: string
@@ -3942,12 +3945,16 @@ async function renderAdmin() {
       const submit = domainForm.querySelector<HTMLButtonElement>('button[type="submit"]')
       if (submit) submit.disabled = true
       try {
-        await api('/api/v1/company/domains', {
+        const created = await api<{ domain: CompanyDomain; records: DnsRecord[]; records_warning: string | null }>('/api/v1/company/domains', {
           method: 'POST',
           body: JSON.stringify({ name: domainName.value.trim() }),
         })
-        toast('Domain added. Publish the records below, then run the DNS check.')
-        void renderAdmin()
+        openDomain = { id: created.domain.id, records: created.records, warning: created.records_warning }
+        toast(created.records_warning ?? 'Domain added. Publish the records below, then run the DNS check.')
+        // Navigated away while the POST ran: do not paint
+        // Admin over the new route. openDomain keeps the
+        // records for the next Admin visit.
+        if (myRender === renderSeq) void renderAdmin()
       } catch (err) { domainError.replaceChildren(h('span', {}, adminError(err))) }
       finally { if (submit) submit.disabled = false }
     }
@@ -3964,6 +3971,20 @@ async function renderAdmin() {
           ['Record', 'Host', 'Type', 'Value to publish', 'TTL', ...(checked ? ['Status', 'Found in DNS'] : []), ''],
           records.map((r) => {
             const check = r as DnsRecordCheck
+            // PTR is a reverse-DNS diagnostic, not a record to
+            // publish at the company DNS provider: it belongs
+            // to the IP owner. No publish value, no copy.
+            if (r.kind === 'ptr') {
+              return [
+                'PTR (info)',
+                r.host,
+                r.type,
+                `Reverse DNS should answer ${r.value}. Set it with the IP provider, not in company DNS.`,
+                String(r.ttl),
+                ...(checked ? [statusLabel(check.status), check.found.length ? check.found.join(' | ') : 'nothing'] : []),
+                '',
+              ]
+            }
             return [
               `${r.kind.toUpperCase().replace('_', '-')}${r.required ? '' : ' (info)'}`,
               r.host,
@@ -3980,7 +4001,13 @@ async function renderAdmin() {
             ]
           })))
       }
-      if (d.last_check) showRecords(d.last_check.records, true)
+      if (openDomain && openDomain.id === d.id) {
+        if (openDomain.warning) {
+          detail.replaceChildren(h('p', { className: 'muted' }, openDomain.warning))
+        } else if (openDomain.records.length) {
+          showRecords(openDomain.records, false)
+        }
+      } else if (d.last_check) showRecords(d.last_check.records, true)
       const summaryText = (ready: boolean, checkedAt: string) =>
         (ready ? 'DNS ready' : 'DNS not ready yet') + `, checked ${fmtDate(checkedAt)}`
       const summary = h('p', { className: 'muted' },
