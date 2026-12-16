@@ -109,6 +109,37 @@ pub(crate) const COMPANY_DOMAIN_DNS_CHECK: &str = "company.domain_dns_check";
 /// orphan domain named in the detail.
 pub(crate) const COMPANY_DOMAIN_ORPHAN: &str = "company.domain_orphan";
 
+/// A user enabled TOTP two-factor authentication. Detail never
+/// holds the secret, a code, or a recovery code.
+pub(crate) const SECURITY_TOTP_ENABLE: &str = "security.totp_enable";
+/// A user disabled their own TOTP with password and code.
+pub(crate) const SECURITY_TOTP_DISABLE: &str = "security.totp_disable";
+/// The owner reset another person's TOTP (lost authenticator).
+/// The actor is the owner; detail names the target email.
+pub(crate) const SECURITY_TOTP_RESET: &str = "security.totp_reset";
+
+/// A user started an IMAP import job into their own mailbox.
+/// Detail holds host, port and TLS mode only: never the source
+/// username, never the password (it is not stored anywhere).
+pub(crate) const IMPORT_START: &str = "import.start";
+/// An IMAP import job landed: completed, failed or cancelled,
+/// with its counters. No message content, no source credentials.
+pub(crate) const IMPORT_FINISH: &str = "import.finish";
+/// A user asked a running IMAP import job to cancel.
+pub(crate) const IMPORT_CANCEL: &str = "import.cancel";
+
+/// The owner downloaded an IRIS database backup. Detail holds the
+/// size and latest migration only; the file itself is never logged.
+pub(crate) const BACKUP_DOWNLOAD: &str = "backup.download";
+/// The owner ran a restore dry-run on an uploaded backup file.
+pub(crate) const BACKUP_RESTORE_DRY_RUN: &str = "backup.restore_dry_run";
+/// The owner confirmed a restore; it is staged and applies on the
+/// next restart. Detail names the pre-restore backup file kept
+/// beside the database.
+pub(crate) const BACKUP_RESTORE_STAGED: &str = "backup.restore_staged";
+/// The owner cancelled a staged restore before restarting.
+pub(crate) const BACKUP_RESTORE_CANCELLED: &str = "backup.restore_cancelled";
+
 /// Insert one audit event inside the caller's transaction. Unlike
 /// `record`, failure is returned so security-sensitive mutations
 /// (role change, owner bootstrap) roll back instead of committing
@@ -683,6 +714,7 @@ mod tests {
                 email: "alice@x.id".into(),
                 password: alice_pass(),
                 turnstile_token: None,
+                totp_code: None,
             }),
         )
         .await
@@ -721,6 +753,7 @@ mod tests {
                 email: "bob@x.id".into(),
                 password: wrong_pass(),
                 turnstile_token: None,
+                totp_code: None,
             }),
         )
         .await

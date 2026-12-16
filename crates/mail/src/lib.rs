@@ -12,6 +12,7 @@ use thiserror::Error;
 pub mod admin;
 pub mod dmarc;
 pub mod html;
+pub mod imap;
 
 #[derive(Debug, Error)]
 pub enum MailError {
@@ -45,6 +46,11 @@ pub enum MailError {
     /// discard; the caller must refuse instead.
     #[error("not a draft")]
     NotDraft,
+    /// The account is over its storage quota, so an import cannot
+    /// land. Distinct from a per-message refusal: retrying the
+    /// next message will fail the same way until space is freed.
+    #[error("mailbox over quota")]
+    OverQuota,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -768,6 +774,102 @@ impl JmapClient {
             .ok_or_else(|| {
                 MailError::Protocol(format!("folder not created: {}", r[0]["notCreated"]))
             })
+    }
+
+    /// Import one raw RFC822 message into a folder (RFC 8621
+    /// section 4.8 `Email/import`): upload the bytes as a blob,
+    /// then import the blob with the folder, keywords and the
+    /// original received date. Returns the new Email id.
+    ///
+    /// A `notCreated` answer is mapped by its error type:
+    /// `overQuota` is `OverQuota` (every later message would fail
+    /// the same way), anything else is `Rejected` (this message
+    /// cannot land, the next one still can). The blob upload is
+    /// the same endpoint attachments use; an orphaned blob after
+    /// a refused import is unaddressable without its id.
+    #[allow(clippy::too_many_arguments)]
+    pub async fn import_email(
+        &self,
+        user: &str,
+        pass: &str,
+        account: &str,
+        mailbox_id: &str,
+        keywords: &[&str],
+        received_at: Option<&str>,
+        raw: Vec<u8>,
+    ) -> Result<String, MailError> {
+        let blob = self
+            .upload(user, pass, account, "message/rfc822", raw)
+            .await?;
+        let mut keyword_map = serde_json::Map::new();
+        for keyword in keywords {
+            keyword_map.insert(keyword.to_string(), json!(true));
+        }
+        let mut import = json!({
+            "blobId": blob,
+            "mailboxIds": { mailbox_id: true },
+            "keywords": keyword_map,
+        });
+        if let Some(received_at) = received_at {
+            import["receivedAt"] = json!(received_at);
+        }
+        let r = self
+            .call(
+                user,
+                pass,
+                json!([["Email/import", {"accountId": account,
+                    "emails": {"n": import}}, "i"]]),
+            )
+            .await?;
+        if let Some(id) = r[0]["created"]["n"]["id"].as_str() {
+            return Ok(id.to_string());
+        }
+        match r[0]["notCreated"]["n"]["type"].as_str() {
+            Some("overQuota") => Err(MailError::OverQuota),
+            Some(kind) => Err(MailError::Rejected(format!("import refused: {kind}"))),
+            None => Err(MailError::Protocol(format!(
+                "import not created: {}",
+                r[0]["notCreated"]
+            ))),
+        }
+    }
+
+    /// Whether this account already holds a message with this
+    /// Message-ID (without angle brackets). The query filter is
+    /// the RFC 8621 `header` condition, a substring match, so
+    /// every hit is verified against the exact `messageId`
+    /// property before answering true. Import uses this to catch
+    /// mail that reached the mailbox without going through IRIS
+    /// import; the dedupe ledger covers the rest.
+    pub async fn has_message_id(
+        &self,
+        user: &str,
+        pass: &str,
+        account: &str,
+        message_id: &str,
+    ) -> Result<bool, MailError> {
+        let r = self
+            .call(
+                user,
+                pass,
+                json!([
+                    ["Email/query", {"accountId": account,
+                        "filter": {"header": ["Message-ID", message_id]},
+                        "limit": 20}, "q"],
+                    ["Email/get", {"accountId": account,
+                        "#ids": {"resultOf": "q", "name": "Email/query", "path": "/ids"},
+                        "properties": ["messageId"]}, "g"]
+                ]),
+            )
+            .await?;
+        let found = r[1]["list"].as_array().is_some_and(|list| {
+            list.iter().any(|email| {
+                email["messageId"]
+                    .as_array()
+                    .is_some_and(|ids| ids.iter().any(|id| id.as_str() == Some(message_id)))
+            })
+        });
+        Ok(found)
     }
 
     /// Renames a folder. The caller checks it is a custom folder.

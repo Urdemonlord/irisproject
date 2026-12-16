@@ -14,6 +14,14 @@ flate2 = "1.0"
 zip = "9"
 quick-xml = { workspace = true }
 iris-config = { path = "../config" }
-
-[dev-dependencies]
+# IMAP import client (Slice B). All four crates are already in the
+# workspace lockfile through reqwest's rustls stack (tokio 1.x,
+# tokio-rustls 0.26, rustls 0.23, webpki-roots 1.0); this only makes
+# the existing versions direct dependencies, no new crate enters the
+# tree. rustls is pinned to the ring provider reqwest already uses,
+# so no second crypto backend is built.
 tokio = { workspace = true }
+chrono = { workspace = true }
+tokio-rustls = "0.26"
+rustls = { version = "0.23", default-features = false, features = ["std", "tls12", "ring", "logging"] }
+webpki-roots = "1.0"

@@ -221,6 +221,127 @@ invite, issuing a reset link, disable, and enable only touch the
 IRIS mirror, so they still work without the credential, but the
 issued link cannot be accepted until it is configured.
 
+## Two-factor authentication
+
+Each person can turn on TOTP two-factor authentication for their
+own account in Organize, Security. Setup needs the account
+password, shows the secret once (base32 plus an `otpauth://`
+setup link for an authenticator app), and turns on only after a
+correct code confirms it. Confirming issues 10 recovery codes,
+shown once and stored only as hashes; each works once, at
+sign-in or to turn the factor off. Sign-in asks for the code
+after the password verifies: `POST /auth/login` answers
+401 `totp_required` with no code and 401 `totp_invalid` with a
+wrong, replayed or used-up one, and no session or app password
+is created before the code passes. Codes are single-use inside
+their validity window, and failed checks are rate limited per
+user. Turning the factor off needs the password and a current
+code. The owner can reset another person's factor in Admin,
+People (lost authenticator and recovery codes); that revokes
+their sessions and is audited (`security.totp_reset`), as are
+enabling and disabling. The TOTP secret is stored sealed with a
+key derived from the server secret, never in plaintext.
+
+```text
+GET  /api/v1/account/security                  -> {totp_enabled, totp_pending, recovery_codes_remaining, passkey_enabled}
+POST /api/v1/account/security/totp/enroll      {password} -> {secret, otpauth_url, expires_at} (once)
+POST /api/v1/account/security/totp/confirm     {code} -> {totp_enabled, recovery_codes} (once)
+POST /api/v1/account/security/totp/disable     {password, code}
+POST /api/v1/company/people/:id/totp-reset     (owner only, never on oneself)
+POST /auth/login                               {email, password, totp_code?}
+```
+
+Honest limits, read before relying on this. The factor gates
+IRIS sign-in only. Direct IMAP, POP3, SMTP or JMAP sign-in with
+the account password bypasses it, because IRIS does not set
+Stalwart's own TOTP (`otpUrl` on the Password credential):
+Stalwart then refuses every password sign-in over HTTP Basic and
+the mail protocols, since the code can only be entered on its
+OAuth sign-in page, and IRIS sign-in itself verifies the
+password and mints its per-session app password over Basic.
+Setting it would lock enrolled users out of IRIS. Closing this
+gap means moving IRIS sign-in to Stalwart OAuth, which is not
+done yet. Passkeys are not available yet for the same reason:
+a Stalwart passkey signs in only on the OAuth page. A password
+reset link does not remove the factor; the owner reset above is
+the recovery path when both the authenticator and the recovery
+codes are lost. Live behavior against a real Stalwart and a real
+authenticator app is not yet verified; tests use a fake mail
+server and RFC test vectors.
+
+## Import mail (IMAP)
+
+Each person can copy mail from Gmail or another IMAP server into
+their own mailbox, in Organize, Import mail. The import runs as
+a background job with per-folder progress and can be cancelled;
+cancelling stops after the current message. The source password
+is an app password (for Gmail: turn on 2-Step Verification, then
+create one at myaccount.google.com/apppasswords; the Google
+account password does not work). IRIS keeps that password only
+in memory while the job runs. It is never stored in the
+database, the audit trail or a log, and a server restart marks
+an active job `interrupted` instead of resuming it. Running
+import again continues where it stopped, because dedupe skips
+mail that is already here.
+
+Import is idempotent per destination mailbox. Messages dedupe
+on Message-ID, with a source identity fallback (host, folder,
+UIDVALIDITY, UID) for mail without one, and a JMAP header
+lookup catches mail that reached the mailbox without IRIS
+import. One copy wins: a message in several source folders
+(Gmail labels) lands in the first folder walked, canonical
+folders first (Inbox, Sent, Drafts, Archive, Trash), and later
+copies count as skipped duplicates. Special-use flags map Sent,
+Drafts, Archive and Trash; Junk lands in a custom Spam folder;
+other folders become custom folders with flattened names. The
+duplicate-everything views (All Mail, Starred) are skipped.
+Flags carry over as keywords (`$seen`, `$flagged`, `$draft`,
+`$answered`) and the original internal date becomes the
+received date. EXAMINE plus `BODY.PEEK[]` means the source
+mailbox is never marked read by being copied. Messages land
+through JMAP `Email/import` with the user's own credentials.
+
+Limits per job: 10,000 messages examined, 25 MB per message
+(bigger ones are skipped and counted), 500 MB imported, 100
+folders. A job that hits a limit stops with `limit_reached`
+set; run import again to continue. One active job per user,
+two across the install, five starts per user per hour.
+
+The source host is user-supplied, so the connection is guarded
+against SSRF: only ports 993 (implicit TLS) and 143 (STARTTLS),
+LOGIN only inside TLS, the host is resolved once, every
+resolved address must be public unicast (private, loopback,
+link-local, CGNAT, documentation and reserved ranges are
+refused, including IPv4-mapped and 6to4 forms), and TCP dials
+the validated address directly so DNS rebinding cannot swap it.
+TLS still verifies against the original host name.
+
+Import goes to a personal mailbox only. Shared mailboxes are
+refused (`import_shared_not_supported`): a shared mailbox is a
+Stalwart Group with no credential of its own, member grants can
+be revoked mid-job, and imported mail would land in a team
+inbox under one member's source credentials. That needs its
+own design and is not part of this slice.
+
+```text
+POST /api/v1/mailboxes/:mailbox_id/import/imap
+     {host, port, tls: "implicit"|"starttls", username, password}
+     -> 202 {job}, 400 import_host_blocked, 403 import_shared_not_supported,
+        409 import_already_running, 429 import_busy / import_too_many_starts
+GET  /api/v1/mailboxes/:mailbox_id/import/jobs        -> {jobs} with folder progress
+GET  /api/v1/mailboxes/:mailbox_id/import/jobs/:id    -> {job}
+POST /api/v1/mailboxes/:mailbox_id/import/jobs/:id/cancel
+```
+
+Job statuses: `queued`, `running`, `completed`, `failed`,
+`cancelled`, `interrupted`. Starts, finishes and cancels are
+audited (`import.start`, `import.finish`, `import.cancel`)
+with host and counters only, never credentials. Live behavior
+against Gmail, a real IMAP server and a real Stalwart
+`Email/import` is not yet verified; tests use a fake IMAP
+server over an in-memory pipe and a fake JMAP server, with no
+real network.
+
 ## Shared mailboxes
 
 Team addresses (`hello@`, `support@`, `billing@`) with no shared
@@ -501,6 +622,57 @@ IRIS_URL=https://mail.example.com IRIS_USER=... IRIS_PASS=... \
 ```
 
 Then work through `docs/07-PRODUCTION-READINESS.md` (TLS, backups, monitoring, policies).
+
+## Backup and restore
+
+Admin, Backup (below Domains) downloads one `.irisbak` file and
+restores from one. Only the company owner can use it, and every
+download, dry run, staged restore and cancel is audited.
+
+Scope, plainly: the file holds the IRIS database only. That is
+people, roles, mailbox links, shared mailbox access, domains,
+aliases, sessions, two-factor state and the audit trail. It does
+not hold mailbox content. Messages, folders and attachments live
+in Stalwart, and IRIS has no Stalwart mailbox export to call. A
+full recovery needs both:
+
+1. The IRIS backup file from Admin, Backup.
+2. A Stalwart data backup, taken with Stalwart's own tooling for
+   its data and blob stores, on the same schedule.
+
+Back up Stalwart first or at the same time, and test the pair in a
+restore drill on a throwaway install before you need it. Restoring
+only the IRIS database brings back accounts and access, but no
+mail. Restoring only Stalwart brings back mail, but no IRIS roles
+or links. Treat the `.irisbak` file like a password: it contains
+session token hashes and sealed two-factor secrets.
+
+The download is a consistent copy made with SQLite `VACUUM INTO`,
+plus a manifest with the IRIS version, applied migrations, size
+and SHA-256 checksum. Restore works in three steps:
+
+1. Pick the file and run the dry run. IRIS validates the checksum,
+   the SQLite integrity, the schema and the migration versions,
+   and reports counts. A file from a newer IRIS version is
+   refused. Nothing changes yet.
+2. Type `RESTORE` and confirm. IRIS re-validates the file, writes
+   an automatic backup of the current database next to it as
+   `iris.db.pre-restore-<timestamp>.irisbak`, and stages the
+   restore. A second confirm is refused while one restore is
+   staged; cancel the staged restore in Admin first.
+3. Restart IRIS. Before opening the database, the server
+   re-verifies the staged file and swaps it in by rename. The
+   replaced database and its WAL sidecars are kept beside it as
+   `iris.db.replaced-<timestamp>` files, never deleted. Delete
+   them yourself once the restored install looks right.
+
+The restore never swaps the database under the running process,
+so there is no moment where the old pool writes into the new
+file. If the staged file fails verification at startup, IRIS
+refuses to start and names the staged files to remove to boot on
+the current database. Uploads are capped at 256 MB; if a reverse
+proxy in front of IRIS has a smaller body limit, raise it for the
+restore endpoints or the upload fails before IRIS sees it.
 
 ## Contributing
 

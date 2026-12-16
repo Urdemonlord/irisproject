@@ -4,6 +4,8 @@ use ring::rand::{SecureRandom, SystemRandom};
 use sha2::{Digest, Sha256};
 use uuid::Uuid;
 
+pub mod totp;
+
 pub const SESSION_DAYS: i64 = 30;
 pub const COOKIE_NAME: &str = "iris_session";
 pub const CSRF_COOKIE: &str = "iris_csrf";
@@ -197,6 +199,28 @@ pub fn open_server(server_secret: &str, sealed: &str) -> Option<String> {
     open_with(&server_key(server_secret), sealed)
 }
 
+/// Key for sealing a user's TOTP secret: derived from the server
+/// secret alone, because sign-in must open it before any session
+/// exists. Distinct domain from `session_key` and `server_key`, so
+/// a value sealed for one purpose can never be opened as another.
+/// A database dump without the server secret cannot mint codes.
+fn totp_key(server_secret: &str) -> LessSafeKey {
+    let k = Sha256::digest(format!("iris-totp-v1:{server_secret}").as_bytes());
+    LessSafeKey::new(UnboundKey::new(&CHACHA20_POLY1305, &k).expect("32-byte key"))
+}
+
+/// Seal a TOTP secret for storage in `user_totp.secret_sealed`.
+/// The plaintext is the hex of the raw secret bytes.
+pub fn seal_totp(server_secret: &str, plaintext: &str) -> String {
+    seal_with(&totp_key(server_secret), plaintext)
+}
+
+/// Open a sealed TOTP secret. `None` on a wrong server secret or
+/// a tampered value; callers fail closed.
+pub fn open_totp(server_secret: &str, sealed: &str) -> Option<String> {
+    open_with(&totp_key(server_secret), sealed)
+}
+
 pub fn set_cookie(token: &str, secure: bool) -> String {
     format!(
         "{COOKIE_NAME}={token}; Path=/; HttpOnly; SameSite=Strict; Max-Age={}{}",
@@ -253,6 +277,18 @@ mod tests {
         let session_sealed = seal("srv", "tok", "app_secret");
         assert_eq!(open_server("srv", &session_sealed), None);
         assert_eq!(open("srv", "tok", &s), None);
+    }
+
+    #[test]
+    fn totp_seal_roundtrip_and_domain_separation() {
+        let s = seal_totp("srv", "00112233");
+        assert_eq!(open_totp("srv", &s).as_deref(), Some("00112233"));
+        assert_eq!(open_totp("other", &s), None);
+        assert_eq!(open_totp("srv", &s[..s.len() - 2]), None);
+        // Distinct domains: neither other sealing opens a TOTP value.
+        assert_eq!(open_server("srv", &s), None);
+        assert_eq!(open("srv", "tok", &s), None);
+        assert_eq!(open_totp("srv", &seal_server("srv", "00112233")), None);
     }
 
     #[test]

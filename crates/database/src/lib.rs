@@ -9,12 +9,14 @@ pub mod company;
 pub mod contacts;
 pub mod dmarc;
 pub mod domains;
+pub mod import;
 pub mod integration;
 pub mod mailbox;
 pub mod sending;
 pub mod session;
 pub mod shared;
 pub mod temp;
+pub mod two_factor;
 
 pub async fn init_pool(database_url: &str) -> Result<SqlitePool> {
     // WAL + busy timeout, applied to every pooled connection:
@@ -408,6 +410,17 @@ async fn run_migrations_with(pool: &SqlitePool, migrator: &sqlx::migrate::Migrat
     result?;
     restore?;
     Ok(())
+}
+
+/// Every migration this binary knows, as (version, checksum) pairs
+/// in version order. Backup validation uses it to refuse a database
+/// migrated by a newer binary, or one whose recorded migration
+/// checksums do not match the migrations shipped here.
+pub fn known_migrations() -> Vec<(i64, Vec<u8>)> {
+    sqlx::migrate!("../../migrations")
+        .iter()
+        .map(|m| (m.version, m.checksum.to_vec()))
+        .collect()
 }
 
 pub async fn health_check(pool: &SqlitePool) -> Result<()> {
