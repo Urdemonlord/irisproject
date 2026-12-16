@@ -84,6 +84,21 @@ pub(crate) const COMPANY_QUOTA_CHANGE: &str = "company.quota_change";
 /// compensating destroy also failed: an operator must remove the
 /// orphan account named in the detail.
 pub(crate) const COMPANY_ACCOUNT_ORPHAN: &str = "company.account_orphan";
+/// An owner/admin created a shared mailbox (Stalwart Group).
+pub(crate) const COMPANY_SHARED_CREATE: &str = "company.shared_create";
+/// A shared mailbox name or quota was changed.
+pub(crate) const COMPANY_SHARED_UPDATE: &str = "company.shared_update";
+/// A person was granted access to a shared mailbox.
+pub(crate) const COMPANY_SHARED_GRANT: &str = "company.shared_grant";
+/// A person's access to a shared mailbox was revoked.
+pub(crate) const COMPANY_SHARED_REVOKE: &str = "company.shared_revoke";
+/// IRIS access and Stalwart membership diverged (grant rollback or
+/// revoke sync failed): an operator must reconcile the named pair.
+/// IRIS stays denied after a revoke sync failure.
+pub(crate) const COMPANY_SHARED_SYNC_FAILED: &str = "company.shared_sync_failed";
+/// A member sent mail as a shared mailbox address. The actor is
+/// the member; detail names the shared mailbox, never recipients.
+pub(crate) const COMPANY_SHARED_SEND: &str = "company.shared_send";
 
 /// Insert one audit event inside the caller's transaction. Unlike
 /// `record`, failure is returned so security-sensitive mutations

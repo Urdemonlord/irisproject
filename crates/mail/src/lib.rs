@@ -2678,6 +2678,16 @@ mod tests {
                     "destroyed": ["old-draft"],
                     "state": "s",
                 }),
+                "Identity/get" => json!({
+                    "accountId": "acct",
+                    "list": [{"id": "id-hello", "email": "hello@x.id", "name": "Hello"}],
+                    "state": "s",
+                }),
+                "EmailSubmission/set" => json!({
+                    "accountId": "acct",
+                    "created": {"s": {"id": "sub-1"}},
+                    "state": "s",
+                }),
                 _ => json!({"accountId": "acct", "list": [], "state": "s"}),
             };
             responses.push(json!([name, result, "c"]));
@@ -2829,6 +2839,46 @@ mod tests {
         // the original is still there: an autosave can no longer destroy it.
         assert_eq!(recorded_calls(&fake, "Email/get").len(), 1);
         assert_eq!(recorded_calls(&fake, "Email/set").len(), 0);
+    }
+
+    #[tokio::test]
+    async fn send_as_shared_files_copy_in_group_sent() {
+        // Slice 3: a member sends as the shared address with their
+        // own credential and the GROUP account id. Filing follows
+        // accountId, so Drafts and the Sent copy land in the group
+        // account every member sees, never the member's own Sent.
+        let fake = fake_jmap(FakeMode::Draft { probe_draft: None }).await;
+        let client = JmapClient::new(fake.base_url.clone());
+        let mut c = test_compose();
+        c.from = "hello@x.id".into();
+        client
+            .send("member@x.id", "member-pass", "acct-group", &c, None)
+            .await
+            .expect("send as shared works");
+        // Every call scoped to the group account.
+        for name in [
+            "Mailbox/get",
+            "Identity/get",
+            "Email/set",
+            "EmailSubmission/set",
+        ] {
+            let calls = recorded_calls(&fake, name);
+            assert_eq!(calls.len(), 1, "{name}");
+            assert_eq!(calls[0]["accountId"], "acct-group", "{name}");
+        }
+        let set = &recorded_calls(&fake, "Email/set")[0];
+        assert_eq!(set["create"]["n"]["from"][0]["email"], "hello@x.id");
+        assert_eq!(set["create"]["n"]["mailboxIds"], json!({"f-drafts": true}));
+        let sub = &recorded_calls(&fake, "EmailSubmission/set")[0];
+        assert_eq!(sub["create"]["s"]["identityId"], "id-hello");
+        assert_eq!(
+            sub["onSuccessUpdateEmail"]["#s"]["mailboxIds/f-sent"],
+            json!(true)
+        );
+        assert_eq!(
+            sub["onSuccessUpdateEmail"]["#s"]["mailboxIds/f-drafts"],
+            json!(null)
+        );
     }
 
     #[tokio::test]
