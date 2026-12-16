@@ -36,7 +36,10 @@ commitment to ship it.
   member), quotas, and delivery status in one place (`#/admin`).
   Owner and admin can open it; only the owner changes roles; the
   last active owner cannot be demoted or disabled. The first owner
-  is bootstrapped once from `IRIS_ADMIN_EMAILS` at sign-in.
+  is bootstrapped once from `IRIS_ADMIN_EMAILS` at sign-in. Company
+  users are created from People with one-time invite links (72h),
+  password-reset links (1h), per-person quota, and disable/enable;
+  admins create and manage members only.
 - **Temporary inboxes** — anonymous, receive-only, 1-hour addresses;
   10 creates/hour per IP, 3 active per browser. Extendable by 1 hour,
   up to 5 times and 24 hours total life, or deleted early from the

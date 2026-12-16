@@ -3204,6 +3204,76 @@ function renderNotFound() {
     h('a', { href: '#/temp', className: 'link' }, 'Get a temporary inbox →')))
 }
 
+// ---------- Invite / password-reset accept ----------
+
+/** Public page behind an invite or reset link. The token rides in
+ * the hash fragment, so it never reaches a server log. No session
+ * is needed: the token is the credential. */
+function renderAccept(purpose: 'invite' | 'password_reset', token: string) {
+  const isInvite = purpose === 'invite'
+  setPage({
+    title: isInvite ? 'Set your password' : 'Reset your password',
+    description: 'Set your IRIS company mailbox password.',
+    path: isInvite ? '/#/invite' : '/#/reset-password',
+    noindex: true,
+  })
+  const status = h('div', { className: 'form-error', role: 'alert' })
+  const password = h('input', { type: 'password', id: 'accept-password', autocomplete: 'new-password' }) as HTMLInputElement
+  const confirm = h('input', { type: 'password', id: 'accept-confirm', autocomplete: 'new-password' }) as HTMLInputElement
+  const submit = h('button', { type: 'submit', className: 'btn btn-ink btn-block' },
+    h('span', { className: 'btn-label' }, isInvite ? 'Set password' : 'Reset password')) as HTMLButtonElement
+  const form = h('form', { className: 'login-form', noValidate: true },
+    field('accept-password', 'New password (at least 10 characters)', 'lock', password).wrap,
+    field('accept-confirm', 'Repeat password', 'lock', confirm).wrap,
+    status, submit)
+  form.addEventListener('submit', async (e) => {
+    e.preventDefault()
+    status.replaceChildren()
+    if (password.value.length < 10) {
+      status.replaceChildren(icon('alert'), h('span', {}, 'Use at least 10 characters.'))
+      password.focus()
+      return
+    }
+    if (password.value !== confirm.value) {
+      status.replaceChildren(icon('alert'), h('span', {}, 'The passwords do not match.'))
+      confirm.focus()
+      return
+    }
+    const restore = busy(submit, 'Saving…')
+    try {
+      const path = isInvite ? '/api/v1/auth/invite/accept' : '/api/v1/auth/password-reset/accept'
+      await api(path, { method: 'POST', body: JSON.stringify({ token, password: password.value }) })
+      // Drop the token from the address bar before moving on.
+      // Clear any cached account and move the hash without firing
+      // hashchange: setting location.hash would queue route(),
+      // which reuses the previous account and replaces this
+      // sign-in page with its mailbox.
+      account = null
+      history.replaceState(null, '', `${location.pathname}#/`)
+      toast(isInvite ? 'Password set. Sign in with your company email.' : 'Password reset. Sign in again.')
+      renderLogin()
+    } catch (err) {
+      const code = (err as HttpError).code
+      const text = code === 'invalid_token'
+        ? 'This link is invalid, expired, or already used. Ask your admin for a new one.'
+        : code === 'weak_password'
+          ? 'Use at least 10 characters.'
+          : code === 'too_many_attempts'
+            ? 'Too many attempts. Wait a minute and try again.'
+            : 'Something went wrong. Try again.'
+      status.replaceChildren(icon('alert'), h('span', {}, text))
+      restore()
+    }
+  })
+  simplePage('auth-main', h('section', { className: 'auth-card center' },
+    h('h1', {}, isInvite ? 'Set your password' : 'Reset your password'),
+    h('p', { className: 'muted' }, isInvite
+      ? 'Your company mailbox is ready. Choose a password to finish setting it up.'
+      : 'Choose a new password. Your other sessions will be signed out.'),
+    form))
+  password.focus({ preventScroll: true })
+}
+
 // ---------- Admin dashboard ----------
 type AdminUser = {
   id: string; email: string; display_name: string; role: string; status: string; created_at: string
@@ -3310,7 +3380,7 @@ async function renderAdmin() {
     cannot_disable_self: 'You cannot disable your own account.',
     last_owner: 'That is the last active owner. Make another person owner first.',
     invalid_role: 'That role is not valid. Choose owner, admin or member.',
-    forbidden: 'Only the owner can change company roles.',
+    forbidden: 'Your role does not allow that. Admins can only create and manage members.',
     role_changed: 'That role just changed. Reload the page to see the latest state.',
     key_not_active: 'That key is already revoked.',
     temp_inbox_not_active: 'That inbox is already gone.',
@@ -3325,6 +3395,13 @@ async function renderAdmin() {
     app_has_active_keys: 'That app still has active keys. Revoke them first, then delete the app.',
     invalid_limits: 'Expiry must be 1 to 365 days and the daily limit 1 to 10000.',
     invalid_scopes: 'Those scopes are not allowed for this app.',
+    address_taken: 'That address is already in use.',
+    unknown_domain: 'That domain is not on this mail server yet.',
+    company_unavailable: 'Company provisioning is not configured on this server.',
+    user_not_pending: 'That person is not waiting for an invite.',
+    invalid_quota: 'Quota must be between 1 byte and 10 TB.',
+    no_mailbox: 'That person has no mailbox to set a quota on.',
+    invalid_request: 'Check the name, email and quota, then try again.',
   }[(err as HttpError).code] ?? 'Something went wrong. Try again.')
   /** Confirm, run one admin action, toast the outcome, reload the page. */
   const adminAction = async (confirm: [string, string, string], path: string, done: string) => {
@@ -3339,17 +3416,81 @@ async function renderAdmin() {
     const t24 = s.delivery.transactional_last_24h
     const tempActive = s.temp_inboxes.by_status.active?.count ?? 0
     const isOwner = account?.role === 'owner'
+    // One-time invite/reset link box, shared by create, reissue and
+    // reset. The token is shown once here; the server stores a hash.
+    const linkBox = h('div', { className: 'admin-secret', hidden: true })
+    const showLink = (label: string, link: string, expiresAt: string) => {
+      const input = h('input', { type: 'text', readonly: true, value: link, autocomplete: 'off', spellcheck: false, 'aria-label': label }) as HTMLInputElement
+      input.onclick = () => input.select()
+      linkBox.hidden = false
+      linkBox.replaceChildren(
+        h('p', {}, `${label} Copy it now and send it to the person. It expires ${fmtDate(expiresAt)} and works once.`),
+        h('div', { className: 'admin-secret-row' }, input,
+          btn('btn btn-ghost btn-sm', 'Copy', undefined, { onclick: async () => { try { await navigator.clipboard.writeText(link); toast('Link copied.') } catch { toast('Copy failed. Select the link and copy it by hand.') } } })),
+        btn('btn btn-ghost btn-sm', 'Done', undefined, { onclick: () => { void renderAdmin() } }))
+      linkBox.scrollIntoView({ behavior: 'smooth', block: 'center' })
+    }
+    const inviteLink = (token: string) => `${location.origin}${location.pathname}#/invite?token=${encodeURIComponent(token)}`
+    const resetLink = (token: string) => `${location.origin}${location.pathname}#/reset-password?token=${encodeURIComponent(token)}`
+    // Single-flight per person: overlapping issuance can display
+    // a link the later request already invalidated.
+    const issuingLinks = new Set<string>()
+    const issueLink = async (u: AdminUser, kind: 'invite' | 'reset') => {
+      if (issuingLinks.has(u.id)) return
+      issuingLinks.add(u.id)
+      try {
+        if (kind === 'invite') {
+          const r = await api<{ invite_token: string; invite_expires_at: string }>(`/api/v1/company/people/${encodeURIComponent(u.id)}/invite`, { method: 'POST' })
+          showLink(`New invite link for ${u.email}.`, inviteLink(r.invite_token), r.invite_expires_at)
+        } else {
+          if (!(await confirmDialog(`Reset password for ${u.email}?`, 'A one-hour reset link is created. Their current password keeps working until they use it.', 'Create reset link'))) return
+          const r = await api<{ reset_token: string; reset_expires_at: string }>(`/api/v1/company/people/${encodeURIComponent(u.id)}/password-reset`, { method: 'POST' })
+          showLink(`Password reset link for ${u.email}.`, resetLink(r.reset_token), r.reset_expires_at)
+        }
+      } catch (err) { toast(adminError(err)) } finally { issuingLinks.delete(u.id) }
+    }
+    const editQuota = async (u: AdminUser) => {
+      // mailboxes[0] is the primary (oldest) mailbox, the one the
+      // quota endpoint writes to; the server orders it first.
+      const currentGb = u.mailboxes.length ? u.mailboxes[0].quota_bytes / 1073741824 : 1
+      await promptDialog({
+        title: `Quota for ${u.email}`,
+        label: 'Mailbox quota (GB)',
+        value: String(Math.round(currentGb * 100) / 100),
+        confirm: 'Save quota',
+        submit: async (v) => {
+          const gb = Number(v)
+          if (!Number.isFinite(gb) || gb <= 0 || gb > 10240) return 'Enter a quota between 0 and 10240 GB.'
+          try {
+            await api(`/api/v1/company/people/${encodeURIComponent(u.id)}/quota`, {
+              method: 'PATCH',
+              body: JSON.stringify({ quota_bytes: Math.round(gb * 1073741824) }),
+            })
+            toast(`Quota updated for ${u.email}`)
+            void renderAdmin()
+            return null
+          } catch (err) { return adminError(err) }
+        },
+      })
+    }
     const userRows = people.people.map((u) => {
       const actions = u.email === email
         ? h('span', { className: 'muted' }, 'This is you')
         : h('span', { className: 'admin-actions' },
-          u.status === 'active'
-            ? btn('btn btn-ghost btn-sm', 'Disable', undefined, { onclick: () => void adminAction(
-              [`Disable ${u.email}?`, 'The account cannot sign in until you enable it again.', 'Disable user'],
-              `/api/v1/admin/users/${u.id}/disable`, `${u.email} disabled`) })
-            : btn('btn btn-ghost btn-sm', 'Enable', undefined, { onclick: () => void adminAction(
-              [`Enable ${u.email}?`, 'The account can sign in again.', 'Enable user'],
-              `/api/v1/admin/users/${u.id}/enable`, `${u.email} enabled`) }),
+          ...(u.status === 'pending'
+            ? [btn('btn btn-ghost btn-sm', 'Invite link', undefined, { onclick: () => void issueLink(u, 'invite') })]
+            : []),
+          ...(u.status === 'active'
+            ? [btn('btn btn-ghost btn-sm', 'Reset password', undefined, { onclick: () => void issueLink(u, 'reset') }),
+              btn('btn btn-ghost btn-sm', 'Disable', undefined, { onclick: () => void adminAction(
+                [`Disable ${u.email}?`, 'The account cannot sign in to IRIS until you enable it again.', 'Disable user'],
+                `/api/v1/company/people/${encodeURIComponent(u.id)}/disable`, `${u.email} disabled`) })]
+            : u.status === 'disabled'
+              ? [btn('btn btn-ghost btn-sm', 'Enable', undefined, { onclick: () => void adminAction(
+                [`Enable ${u.email}?`, 'The account can sign in again.', 'Enable user'],
+                `/api/v1/company/people/${encodeURIComponent(u.id)}/enable`, `${u.email} enabled`) })]
+              : []),
+          btn('btn btn-ghost btn-sm', 'Quota', undefined, { onclick: () => void editQuota(u) }),
           btn('btn btn-ghost btn-sm', 'Revoke sessions', undefined, { onclick: () => void adminAction(
             [`Revoke sessions for ${u.email}?`, 'The account is signed out everywhere at once.', 'Revoke sessions'],
             `/api/v1/admin/users/${u.id}/revoke-sessions`, `Sessions revoked for ${u.email}`) }))
@@ -3606,6 +3747,43 @@ async function renderAdmin() {
       h('div', { className: 'field' }, h('label', {}, 'Action'), auditAction),
       h('div', { className: 'field' }, h('label', {}, 'User'), auditUser),
       btn('btn btn-secondary btn-sm', 'Filter', undefined, { onclick: () => { void loadAudit(true) } }))
+    // Create-person form. Admins create members only; the role
+    // select only offers what the server will accept for this actor.
+    const personName = h('input', { id: 'person-name', type: 'text', autocomplete: 'off', placeholder: 'Full name' }) as HTMLInputElement
+    const personEmail = h('input', { id: 'person-email', type: 'email', autocomplete: 'off', spellcheck: false, placeholder: 'name@company.id' }) as HTMLInputElement
+    const personRole = h('select', { id: 'person-role', className: 'org-select' },
+      ...(isOwner ? ['member', 'admin', 'owner'] : ['member']).map((r) => h('option', { value: r }, r))) as HTMLSelectElement
+    const personQuota = h('input', { id: 'person-quota', type: 'number', min: '0.1', max: '10240', step: 'any', value: '1', autocomplete: 'off' }) as HTMLInputElement
+    const personError = h('div', { className: 'form-error', role: 'alert' })
+    const personForm = h('form', { className: 'org-form' },
+      h('div', { className: 'field' }, h('label', { htmlFor: 'person-name' }, 'Name'), personName),
+      h('div', { className: 'field' }, h('label', { htmlFor: 'person-email' }, 'Email'), personEmail),
+      h('div', { className: 'field' }, h('label', { htmlFor: 'person-role' }, 'Role'), personRole),
+      h('div', { className: 'field' }, h('label', { htmlFor: 'person-quota' }, 'Quota (GB)'), personQuota),
+      personError,
+      h('button', { type: 'submit', className: 'btn btn-primary' }, h('span', { className: 'btn-label' }, 'Create person')))
+    personForm.onsubmit = async (e) => {
+      e.preventDefault()
+      personError.replaceChildren()
+      const gb = Number(personQuota.value)
+      if (!personName.value.trim() || !personEmail.value.trim() || !Number.isFinite(gb) || gb <= 0 || gb > 10240) {
+        personError.replaceChildren(h('span', {}, 'Fill in name, email and a quota between 0 and 10240 GB.'))
+        return
+      }
+      try {
+        const created = await api<{ email: string; invite_token: string; invite_expires_at: string }>('/api/v1/company/people', {
+          method: 'POST',
+          body: JSON.stringify({
+            display_name: personName.value.trim(),
+            email: personEmail.value.trim(),
+            role: personRole.value,
+            quota_bytes: Math.round(gb * 1073741824),
+          }),
+        })
+        personForm.hidden = true
+        showLink(`Invite link for ${created.email}.`, inviteLink(created.invite_token), created.invite_expires_at)
+      } catch (err) { personError.replaceChildren(h('span', {}, adminError(err))) }
+    }
     const peopleControls = createPeopleSearchControls(peopleSearch,
       (query) => { peopleSearch = query; peopleOffset = 0; void renderAdmin() },
       () => { peopleSearch = ''; peopleOffset = 0; void renderAdmin() })
@@ -3628,7 +3806,9 @@ async function renderAdmin() {
         stat('User sends, 24h', String(s.delivery.user_sends_last_24h)),
         stat('Active temp inboxes', String(tempActive))),
       section('People', `${people.total} matching people. ` +
-        (isOwner ? 'You are the owner, so you can change roles. The last active owner cannot be demoted or disabled.' : 'Only the owner can change roles.'),
+        (isOwner ? 'You are the owner, so you can change roles. The last active owner cannot be demoted or disabled.' : 'Admins can create and manage members. Only the owner can change roles.'),
+        personForm,
+        linkBox,
         peopleControls,
         ...(userRows.length
           ? [table(['Email', 'Name', 'Role', 'Status', 'Mailboxes', 'Sessions', 'Last seen', 'Joined', 'Actions'], userRows)]
@@ -3724,6 +3904,11 @@ function route() {
     const saved = savedTemp()
     if (saved) { renderTempInbox(saved).catch(() => {}); return }
     return renderTempStart()
+  }
+  if (r.startsWith('/invite') || r.startsWith('/reset-password')) {
+    const purpose = r.startsWith('/invite') ? 'invite' : 'password_reset'
+    const token = new URLSearchParams(r.split('?')[1] ?? '').get('token') ?? ''
+    return renderAccept(purpose, token)
   }
   if (r === '/signed-out') return renderSignedOut()
   if (r === '/docs/integrations') return renderIntegrationDocs()

@@ -144,6 +144,8 @@ pub async fn search_users(
 }
 
 /// Mailboxes for exactly one People page (one query, no N+1).
+/// Ordered oldest first with the id tiebreak, so the first row per
+/// user is the primary mailbox the quota endpoint writes to.
 pub async fn list_mailboxes_for_users(
     pool: &SqlitePool,
     user_ids: &[String],
@@ -154,7 +156,7 @@ pub async fn list_mailboxes_for_users(
     let marks = vec!["?"; user_ids.len()].join(",");
     let sql = format!(
         "SELECT user_id,email_address,quota_bytes,status FROM permanent_mailboxes \
-         WHERE user_id IN ({marks}) ORDER BY created_at"
+         WHERE user_id IN ({marks}) ORDER BY created_at, id"
     );
     let mut query = sqlx::query_as(&sql);
     for id in user_ids {

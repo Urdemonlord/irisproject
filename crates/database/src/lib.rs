@@ -5,6 +5,7 @@ use std::time::Duration;
 
 pub mod admin;
 pub mod cleanup;
+pub mod company;
 pub mod contacts;
 pub mod dmarc;
 pub mod integration;

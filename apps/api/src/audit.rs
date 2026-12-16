@@ -68,6 +68,22 @@ pub(crate) const SIGNATURE_SAVE: &str = "signature.save";
 pub(crate) const COMPANY_ROLE_CHANGE: &str = "company.role_change";
 /// The first owner was bootstrapped from `IRIS_ADMIN_EMAILS`.
 pub(crate) const COMPANY_OWNER_BOOTSTRAP: &str = "company.owner_bootstrap";
+/// An owner/admin created a company user (invite issued).
+pub(crate) const COMPANY_USER_CREATE: &str = "company.user_create";
+/// An invite link was reissued for a pending user.
+pub(crate) const COMPANY_INVITE_REISSUE: &str = "company.invite_reissue";
+/// A password-reset link was issued by an owner/admin.
+pub(crate) const COMPANY_PASSWORD_RESET_ISSUE: &str = "company.password_reset_issue";
+/// A user accepted an invite and set their first password.
+pub(crate) const COMPANY_INVITE_ACCEPT: &str = "company.invite_accept";
+/// A user accepted a password reset; old sessions were revoked.
+pub(crate) const COMPANY_PASSWORD_RESET_ACCEPT: &str = "company.password_reset_accept";
+/// A person's mailbox quota was changed.
+pub(crate) const COMPANY_QUOTA_CHANGE: &str = "company.quota_change";
+/// A Stalwart account was created but its mirror failed and the
+/// compensating destroy also failed: an operator must remove the
+/// orphan account named in the detail.
+pub(crate) const COMPANY_ACCOUNT_ORPHAN: &str = "company.account_orphan";
 
 /// Insert one audit event inside the caller's transaction. Unlike
 /// `record`, failure is returned so security-sensitive mutations

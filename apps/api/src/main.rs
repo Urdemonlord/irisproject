@@ -32,6 +32,7 @@ mod aliases;
 mod apply;
 mod audit;
 mod cleanup;
+mod company;
 mod compose;
 mod contacts;
 mod dmarc;
@@ -318,10 +319,33 @@ async fn main() {
     let protected = Router::new()
         .route("/api/v1/session", get(session))
         .route("/api/v1/admin/summary", get(admin::summary))
-        .route("/api/v1/company/people", get(admin::company_people))
+        .route(
+            "/api/v1/company/people",
+            get(admin::company_people).post(company::create_person),
+        )
         .route(
             "/api/v1/company/people/:user_id/role",
             axum::routing::patch(admin::set_company_role),
+        )
+        .route(
+            "/api/v1/company/people/:user_id/invite",
+            post(company::reissue_invite),
+        )
+        .route(
+            "/api/v1/company/people/:user_id/password-reset",
+            post(company::issue_password_reset),
+        )
+        .route(
+            "/api/v1/company/people/:user_id/quota",
+            axum::routing::patch(company::set_quota),
+        )
+        .route(
+            "/api/v1/company/people/:user_id/disable",
+            post(company::disable_person),
+        )
+        .route(
+            "/api/v1/company/people/:user_id/enable",
+            post(company::enable_person),
         )
         .route("/api/v1/admin/audit", get(audit::list))
         .route("/api/v1/admin/users/:id/disable", post(admin::disable_user))
@@ -487,6 +511,11 @@ async fn main() {
         .route("/ready", get(ready))
         .route("/auth/csrf", get(csrf))
         .route("/auth/login", post(login))
+        .route("/api/v1/auth/invite/accept", post(company::accept_invite))
+        .route(
+            "/api/v1/auth/password-reset/accept",
+            post(company::accept_password_reset),
+        )
         .merge(password_reset_routes())
         .route(
             "/api/v1/integrations/email",
