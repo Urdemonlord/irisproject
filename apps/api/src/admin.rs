@@ -2024,6 +2024,7 @@ mod tests {
                     &expiry,
                     "app-secret",
                     "cred-test",
+                    &crate::two_factor::LoginProof::none(),
                 )
                 .await
                 .unwrap()
@@ -2201,6 +2202,7 @@ mod tests {
                 &expiry,
                 "secret",
                 "cred",
+                &crate::two_factor::LoginProof::none(),
             )
             .await
             .unwrap();
@@ -2219,6 +2221,7 @@ mod tests {
                 &expiry,
                 "secret",
                 "cred",
+                &crate::two_factor::LoginProof::none(),
             )
             .await
             .unwrap();

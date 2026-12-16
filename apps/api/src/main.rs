@@ -11,12 +11,11 @@ use axum::{
 };
 use iris_auth as auth;
 use iris_config::limits::{
-    DEFAULT_LIST_LIMIT, MAIL_WATCH_KEEPALIVE_SECS, MAX_ATTACHMENT_BYTES, MAX_BACKUP_UPLOAD_BYTES,
-    MAX_COMPOSE_JSON_BYTES, MAX_FAILED_LOGINS, MAX_FAILED_LOGINS_PER_IP,
-    MAX_FAILED_LOGINS_PER_IP_PER_MINUTE, MAX_HTML_BODY_BYTES, MAX_LIST_LIMIT,
-    MAX_PASSWORD_RESET_BODY_BYTES, MAX_PREVIEW_BYTES, MAX_RAW_BYTES, MAX_READS_PER_WINDOW,
-    MAX_SEARCH_QUERY_CHARS, MAX_TRANSACTIONAL_EMAIL_BODY_BYTES, MAX_TURNSTILE_ATTEMPTS_PER_IP,
-    READ_WINDOW_MINUTES,
+    DEFAULT_LIST_LIMIT, MAIL_WATCH_KEEPALIVE_SECS, MAX_ATTACHMENT_BYTES, MAX_COMPOSE_JSON_BYTES,
+    MAX_FAILED_LOGINS, MAX_FAILED_LOGINS_PER_IP, MAX_FAILED_LOGINS_PER_IP_PER_MINUTE,
+    MAX_HTML_BODY_BYTES, MAX_LIST_LIMIT, MAX_PASSWORD_RESET_BODY_BYTES, MAX_PREVIEW_BYTES,
+    MAX_RAW_BYTES, MAX_READS_PER_WINDOW, MAX_SEARCH_QUERY_CHARS,
+    MAX_TRANSACTIONAL_EMAIL_BODY_BYTES, MAX_TURNSTILE_ATTEMPTS_PER_IP, READ_WINDOW_MINUTES,
 };
 use iris_config::Config;
 use iris_mail::{
@@ -425,15 +424,18 @@ async fn main() {
             "/api/v1/company/domains/:domain_id/dns-check",
             post(domains::dns_check),
         )
+        // No DefaultBodyLimit on the restore uploads: the handlers
+        // take the raw Body, run the owner gate before reading it,
+        // then stream it to a temp file under their own byte cap.
         .route("/api/v1/company/backup/status", get(backup::status))
         .route("/api/v1/company/backup/download", post(backup::download))
         .route(
             "/api/v1/company/backup/restore/dry-run",
-            post(backup::dry_run).layer(DefaultBodyLimit::max(MAX_BACKUP_UPLOAD_BYTES)),
+            post(backup::dry_run),
         )
         .route(
             "/api/v1/company/backup/restore/confirm",
-            post(backup::confirm).layer(DefaultBodyLimit::max(MAX_BACKUP_UPLOAD_BYTES)),
+            post(backup::confirm),
         )
         .route(
             "/api/v1/company/backup/restore/pending",
@@ -1017,7 +1019,7 @@ async fn login(
     // Second factor, after the password verified and before any
     // app password exists: a refused or missing code leaves no
     // live mail credential behind.
-    let login_factor =
+    let login_proof =
         two_factor::check_login_factor(&s, &email, &ip, b.totp_code.as_deref()).await?;
 
     // Per-session app password: the user's real password is used once here and never kept.
@@ -1041,6 +1043,7 @@ async fn login(
         &session_expiry,
         &app_secret,
         &cred_id,
+        &login_proof,
     )
     .await
     {
@@ -1085,7 +1088,7 @@ async fn login(
         audit::LOGIN_SUCCESS,
         Some("user"),
         Some(&user_id),
-        match login_factor {
+        match login_proof.factor() {
             two_factor::LoginFactor::None => json!({}),
             two_factor::LoginFactor::Totp => json!({"second_factor": "totp"}),
             two_factor::LoginFactor::RecoveryCode => {

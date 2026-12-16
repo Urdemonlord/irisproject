@@ -17,6 +17,9 @@ export type BackupStatus = {
     latest_migration: number | null
     backup_created_at: string | null
     pre_restore_backup: string | null
+    restart_required: boolean
+    writes_since_staged_will_be_lost: boolean
+    warning: string
   } | null
 }
 
@@ -44,7 +47,14 @@ export const RESTORE_CONFIRM_WORD = 'RESTORE'
 export const BACKUP_SCOPE_WARNING =
   'This backup holds the IRIS database only: people, roles, mailbox links, shared access, domains and audit history. ' +
   'It does not hold mailbox content. Messages live in Stalwart, so a full recovery also needs a Stalwart data backup. ' +
-  'Treat the backup file like a password.'
+  'Treat the backup file like a password: it also holds queued outgoing mail in plaintext.'
+
+/** Shown while a restore is staged. The staged database replaces
+ * the live one at restart, so writes in between are discarded. */
+export const PENDING_RESTORE_WARNING =
+  'A restore is staged and applies on the next IRIS restart. ' +
+  'Every change made in IRIS from the moment the restore was confirmed until that restart will be lost. ' +
+  'Restart soon, or cancel the staged restore.'
 
 /** Friendly text for the backup error codes the server answers. */
 export function backupErrorText(code: string): string {
@@ -65,6 +75,10 @@ export function backupErrorText(code: string): string {
         'The database inside that file failed its integrity check. Refusing to use it.',
       backup_schema_invalid:
         'That database is not an IRIS database, or it is missing required tables.',
+      backup_foreign_object:
+        'That database contains objects IRIS never creates, such as a trigger or a view. Refusing to restore it.',
+      backup_no_active_owner:
+        'That backup has no active owner. Restoring it would lock everyone out of Admin, so it is refused.',
       backup_migration_too_new:
         'That backup was made by a newer IRIS version. Upgrade IRIS first, then restore.',
       backup_migration_unknown:

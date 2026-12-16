@@ -53,6 +53,24 @@ pub async fn load_active_totp_by_email(
     .await
 }
 
+/// The active enrollment for a user inside an open write
+/// transaction. The login flow rechecks this under
+/// `BEGIN IMMEDIATE` before inserting the session, so an
+/// enrollment confirmed (or removed) while a sign-in was in
+/// flight cannot be raced past.
+pub async fn load_active_totp_tx(
+    tx: &mut SqliteTx<'_>,
+    user_id: &str,
+) -> Result<Option<TotpRow>, SqlxError> {
+    sqlx::query_as(
+        "SELECT user_id, secret_sealed, status, pending_expires_at, last_used_step, confirmed_at \
+         FROM user_totp WHERE user_id = ? AND status = 'active'",
+    )
+    .bind(user_id)
+    .fetch_optional(&mut **tx)
+    .await
+}
+
 /// Start (or restart) a pending enrollment. Replacing a pending
 /// row rotates the secret: the previously shown secret dies at
 /// once. An active row is never overwritten here; the caller

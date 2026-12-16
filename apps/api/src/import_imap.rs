@@ -51,7 +51,7 @@ use iris_config::limits::{
 };
 use iris_database::import as import_db;
 use iris_mail::imap::{
-    self, FolderTarget, ImapClient, ImapError, MessageMeta, RemoteFolder, TlsMode,
+    self, CancelSignal, FolderTarget, ImapClient, ImapError, MessageMeta, RemoteFolder, TlsMode,
 };
 use iris_mail::{Folder, MailError, CUSTOM_ROLE};
 use serde::Deserialize;
@@ -231,6 +231,7 @@ pub(crate) async fn start(
         tls,
         username,
         password: body.password.into_bytes(),
+        download_limit_bytes: MAX_IMPORT_TOTAL_BYTES,
     };
     tokio::spawn(run_job(
         run,
@@ -320,6 +321,11 @@ struct JobRun {
     tls: TlsMode,
     username: String,
     password: Vec<u8>,
+    /// Total bytes this job may download from the source server,
+    /// every socket byte counted. Production sets
+    /// MAX_IMPORT_TOTAL_BYTES; tests set a small cap so the
+    /// limit path runs without moving 500 MB.
+    download_limit_bytes: u64,
 }
 
 fn imap_error_code(err: &ImapError) -> &'static str {
@@ -329,6 +335,12 @@ fn imap_error_code(err: &ImapError) -> &'static str {
         ImapError::Unavailable(_) => "import_unreachable",
         ImapError::Protocol(_) => "import_protocol_error",
         ImapError::TooLarge => "import_message_too_large",
+        // Neither lands as a failed job: cancel and the download
+        // cap are mapped to their own outcomes before this code
+        // is used. The arms keep the match honest if a new call
+        // site forgets.
+        ImapError::DownloadLimit => "import_limit_reached",
+        ImapError::Cancelled => "import_cancelled",
     }
 }
 
@@ -377,6 +389,25 @@ struct Outcome {
     status: &'static str,
     error_code: Option<&'static str>,
     limit_reached: bool,
+}
+
+fn cancelled_outcome(limit_reached: bool) -> Outcome {
+    Outcome {
+        status: "cancelled",
+        error_code: None,
+        limit_reached,
+    }
+}
+
+/// The download cap is spent. Like the message and imported-byte
+/// caps, this is a clean stop the user resumes by running import
+/// again, not a failure.
+fn download_limit_outcome() -> Outcome {
+    Outcome {
+        status: "completed",
+        error_code: None,
+        limit_reached: true,
+    }
 }
 
 async fn run_job<S, F, Fut>(mut run: JobRun, connect: F)
@@ -491,8 +522,40 @@ where
         Ok(client) => client,
         Err(err) => return failed(imap_error_code(&err)),
     };
+    // Charge every byte read from the socket against the job
+    // cap, greeting and LOGIN included, and let the client see
+    // a cancel while it is blocked reading a slow or hostile
+    // server. The poller is the only bridge between the cancel
+    // row in the database and the socket; it dies with the walk.
+    client.set_download_limit(run.download_limit_bytes);
+    let cancel_signal = Arc::new(CancelSignal::new());
+    client.set_cancel_signal(cancel_signal.clone());
+    let poller = {
+        let pool = s.pool.clone();
+        let job_id = run.job_id.clone();
+        let signal = cancel_signal.clone();
+        tokio::spawn(async move {
+            loop {
+                if import_db::cancel_requested(&pool, &job_id)
+                    .await
+                    .unwrap_or(false)
+                {
+                    signal.cancel();
+                    return;
+                }
+                tokio::time::sleep(std::time::Duration::from_millis(250)).await;
+            }
+        })
+    };
     let outcome = walk_folders(run, &mut client, &dest_folders, counters).await;
-    client.logout().await;
+    poller.abort();
+    // LOGOUT only on a clean, in-sync finish. After cancel, the
+    // download cap or a protocol error the connection may be
+    // desynced and the server may never answer; dropping it
+    // frees the job slot now instead of at the read timeout.
+    if outcome.status == "completed" && !outcome.limit_reached {
+        client.logout().await;
+    }
     outcome
 }
 
@@ -518,6 +581,8 @@ async fn walk_folders<S: AsyncRead + AsyncWrite + Unpin>(
     };
     let remote_folders = match client.list_folders().await {
         Ok(folders) => folders,
+        Err(ImapError::Cancelled) => return cancelled_outcome(false),
+        Err(ImapError::DownloadLimit) => return download_limit_outcome(),
         Err(err) => return failed(imap_error_code(&err)),
     };
     // Map, record skipped views, sort canonical first, cap.
@@ -557,6 +622,12 @@ async fn walk_folders<S: AsyncRead + AsyncWrite + Unpin>(
     // has a real total before bodies start moving.
     let mut walk: Vec<WalkFolder> = Vec::new();
     for (remote, target) in mapped {
+        if import_db::cancel_requested(&s.pool, &run.job_id)
+            .await
+            .unwrap_or(false)
+        {
+            return cancelled_outcome(limit_reached);
+        }
         let _ = import_db::create_folder(
             &s.pool,
             &run.job_id,
@@ -588,8 +659,12 @@ async fn walk_folders<S: AsyncRead + AsyncWrite + Unpin>(
                     uid_validity: info.uid_validity,
                 });
             }
+            Err(ImapError::Cancelled) => return cancelled_outcome(limit_reached),
+            Err(ImapError::DownloadLimit) => return download_limit_outcome(),
             Err(ImapError::Protocol(_)) => {
-                // One unopenable folder does not fail the job.
+                // One unopenable folder does not fail the job. A
+                // folder claiming an impossible EXISTS lands here
+                // too: marked failed, never walked.
                 let _ = import_db::update_folder(
                     &s.pool,
                     &run.job_id,
@@ -701,20 +776,55 @@ async fn walk_one_folder<S: AsyncRead + AsyncWrite + Unpin>(
     // that actually imports, so a folder whose mail is all
     // duplicates does not create an empty custom folder.
     let mut dest_id: Option<String> = None;
-    if let Err(err) = client.examine(&folder.remote.raw_name).await {
-        return Err(imap_error_code(&err));
+    match client.examine(&folder.remote.raw_name).await {
+        Ok(_) => {}
+        Err(ImapError::Cancelled) => return Ok(FolderEnd::Cancelled),
+        Err(ImapError::DownloadLimit) => return Ok(FolderEnd::LimitReached),
+        Err(err) => return Err(imap_error_code(&err)),
     }
     save("running", folder_counters, None).await;
     let mut seq = 1u32;
     while seq <= folder.exists {
-        let end = (seq + IMPORT_HEADER_BATCH - 1).min(folder.exists);
+        // Cancel is evaluated every batch, not only inside the
+        // per-message loop: an empty batch must not be able to
+        // keep the job (and its slot) walking.
+        if import_db::cancel_requested(&s.pool, &run.job_id)
+            .await
+            .unwrap_or(false)
+        {
+            save("running", folder_counters, None).await;
+            return Ok(FolderEnd::Cancelled);
+        }
+        let end = seq
+            .saturating_add(IMPORT_HEADER_BATCH - 1)
+            .min(folder.exists);
         let metas = match client.fetch_headers(seq, end).await {
             Ok(metas) => metas,
+            Err(ImapError::Cancelled) => {
+                save("running", folder_counters, None).await;
+                return Ok(FolderEnd::Cancelled);
+            }
+            Err(ImapError::DownloadLimit) => {
+                save("running", folder_counters, None).await;
+                return Ok(FolderEnd::LimitReached);
+            }
             Err(err) => {
                 save("failed", folder_counters, Some(imap_error_code(&err))).await;
                 return Err(imap_error_code(&err));
             }
         };
+        if metas.is_empty() {
+            // EXISTS promised messages in this range and FETCH
+            // returned none. Advancing to the next batch would
+            // walk toward the claimed count batch by batch,
+            // holding the job slot for as long as the server
+            // cares to keep answering empty; claiming the folder
+            // done would silently drop mail. It is a protocol
+            // error: the job fails clean and a rerun resumes by
+            // dedupe if the server recovers.
+            save("failed", folder_counters, Some("import_protocol_error")).await;
+            return Err("import_protocol_error");
+        }
         for meta in &metas {
             if import_db::cancel_requested(&s.pool, &run.job_id)
                 .await
@@ -742,6 +852,10 @@ async fn walk_one_folder<S: AsyncRead + AsyncWrite + Unpin>(
                     save("running", folder_counters, None).await;
                     return Ok(FolderEnd::LimitReached);
                 }
+                Ok(MessageEnd::Cancelled) => {
+                    save("running", folder_counters, None).await;
+                    return Ok(FolderEnd::Cancelled);
+                }
                 Err(code) => {
                     save("failed", folder_counters, Some(code)).await;
                     return Err(code);
@@ -762,6 +876,7 @@ enum MessageEnd {
     SkippedTooLarge,
     Failed,
     LimitReached,
+    Cancelled,
 }
 
 /// Import one message, or skip it with a counted reason. Job
@@ -801,6 +916,8 @@ async fn import_one<S: AsyncRead + AsyncWrite + Unpin>(
             counters.skipped_too_large += 1;
             return Err("import_message_too_large");
         }
+        Err(ImapError::DownloadLimit) => return Ok(MessageEnd::LimitReached),
+        Err(ImapError::Cancelled) => return Ok(MessageEnd::Cancelled),
         Err(err) => return Err(imap_error_code(&err)),
     };
     // Header fetch can miss a Message-ID the raw message has.
@@ -1418,6 +1535,15 @@ mod tests {
         folders: Vec<FakeFolder>,
         password: String,
     ) -> import_db::ImportJobRow {
+        run_fake_job_with_limit(state, folders, password, MAX_IMPORT_TOTAL_BYTES).await
+    }
+
+    async fn run_fake_job_with_limit(
+        state: &Arc<AppState>,
+        folders: Vec<FakeFolder>,
+        password: String,
+        download_limit_bytes: u64,
+    ) -> import_db::ImportJobRow {
         let job_id = uuid::Uuid::new_v4().to_string();
         import_db::create_job(
             &state.pool,
@@ -1449,6 +1575,7 @@ mod tests {
             tls: TlsMode::Implicit,
             username: "me@gmail.example".into(),
             password: password.into_bytes(),
+            download_limit_bytes,
         };
         run_job(
             run,
@@ -1568,6 +1695,7 @@ mod tests {
             tls: TlsMode::Implicit,
             username: "me@gmail.example".into(),
             password: app_pass().into_bytes(),
+            download_limit_bytes: MAX_IMPORT_TOTAL_BYTES,
         };
         let folders = source_folders();
         run_job(run, move |_h, _p, _t, username, password| async move {
@@ -1656,6 +1784,184 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(jobs, 0, "refused starts create no job");
+    }
+
+    #[derive(Clone, Copy)]
+    enum HostileMode {
+        /// EXAMINE claims u32::MAX messages, FETCH returns none.
+        HugeExistsEmptyFetch,
+        /// EXAMINE claims thousands, FETCH returns none.
+        EmptyFetch,
+        /// LIST answers untagged lines forever, never tagged.
+        EndlessUntagged,
+        /// FETCH header entry never closes its parenthesis.
+        MalformedFetch,
+    }
+
+    /// Hostile fake IMAP server: one INBOX, then the mode's
+    /// broken or endless answer. Every mode used to hold the
+    /// job slot (or a worker thread) without bound.
+    async fn hostile_imap_server(mut stream: DuplexStream, mode: HostileMode) {
+        if stream.write_all(b"* OK hostile ready\r\n").await.is_err() {
+            return;
+        }
+        let mut buf = Vec::new();
+        let mut chunk = [0u8; 8192];
+        loop {
+            let Ok(n) = stream.read(&mut chunk).await else {
+                return;
+            };
+            if n == 0 {
+                return;
+            }
+            buf.extend_from_slice(&chunk[..n]);
+            while let Some(pos) = buf.iter().position(|b| *b == b'\n') {
+                let line: Vec<u8> = buf.drain(..=pos).collect();
+                let line = String::from_utf8_lossy(&line).trim().to_string();
+                let (tag, command) = line.split_once(' ').unwrap_or(("", ""));
+                if command.starts_with("LIST") && matches!(mode, HostileMode::EndlessUntagged) {
+                    // Never send the tagged completion.
+                    loop {
+                        if stream.write_all(b"* OK spam\r\n").await.is_err() {
+                            return;
+                        }
+                    }
+                }
+                let reply = if command.starts_with("LOGIN") {
+                    format!("{tag} OK logged in\r\n")
+                } else if command.starts_with("LIST") {
+                    format!("* LIST (\\HasNoChildren) \"/\" \"INBOX\"\r\n{tag} OK list done\r\n")
+                } else if command.starts_with("EXAMINE") {
+                    let exists = match mode {
+                        HostileMode::HugeExistsEmptyFetch => u32::MAX,
+                        _ => 5_000,
+                    };
+                    format!(
+                        "* {exists} EXISTS\r\n* OK [UIDVALIDITY 777] uids\r\n\
+                         {tag} OK examine done\r\n"
+                    )
+                } else if command.starts_with("FETCH") && command.contains("HEADER.FIELDS") {
+                    match mode {
+                        HostileMode::MalformedFetch => {
+                            format!("* 1 FETCH (UID 11 RFC822.SIZE 10\r\n{tag} OK fetch done\r\n")
+                        }
+                        _ => format!("{tag} OK fetch done\r\n"),
+                    }
+                } else if command.starts_with("LOGOUT") {
+                    format!("* BYE bye\r\n{tag} OK logout done\r\n")
+                } else {
+                    format!("{tag} BAD unknown\r\n")
+                };
+                if stream.write_all(reply.as_bytes()).await.is_err() {
+                    return;
+                }
+            }
+        }
+    }
+
+    async fn run_hostile_job(state: &Arc<AppState>, mode: HostileMode) -> import_db::ImportJobRow {
+        let job_id = uuid::Uuid::new_v4().to_string();
+        import_db::create_job(
+            &state.pool,
+            &job_id,
+            "u1",
+            "mb1",
+            "imap.example.com",
+            993,
+            "implicit",
+            "me@gmail.example",
+            &auth::now(),
+        )
+        .await
+        .unwrap();
+        let run = JobRun {
+            state: state.clone(),
+            job_id: job_id.clone(),
+            user_id: "u1".into(),
+            actor_email: "me@x.id".into(),
+            ip: "127.0.0.1".into(),
+            mailbox_id: "mb1".into(),
+            account_id: "acct-me".into(),
+            creds: Creds {
+                user: "me@x.id".into(),
+                pass: ["sec", "ret"].concat(),
+            },
+            host: "imap.example.com".into(),
+            port: 993,
+            tls: TlsMode::Implicit,
+            username: "me@gmail.example".into(),
+            password: app_pass().into_bytes(),
+            download_limit_bytes: MAX_IMPORT_TOTAL_BYTES,
+        };
+        // A hostile server must not hold the job: every mode
+        // lands a finished row well inside this bound.
+        tokio::time::timeout(
+            std::time::Duration::from_secs(15),
+            run_job(run, move |_h, _p, _t, username, password| async move {
+                let (client_side, server_side) = tokio::io::duplex(256 * 1024);
+                tokio::spawn(hostile_imap_server(server_side, mode));
+                let mut client = ImapClient::new(client_side);
+                client.read_greeting().await?;
+                client.login(&username, &password).await?;
+                Ok(client)
+            }),
+        )
+        .await
+        .expect("hostile job must terminate");
+        import_db::load_job(&state.pool, &job_id)
+            .await
+            .unwrap()
+            .unwrap()
+    }
+
+    #[tokio::test]
+    async fn hostile_huge_exists_empty_fetch_does_not_lock_job() {
+        let (jmap_url, _fake) = fake_jmap(None).await;
+        let state = app_state(pool().await, jmap_url);
+        let job = run_hostile_job(&state, HostileMode::HugeExistsEmptyFetch).await;
+        // The impossible count is refused at EXAMINE: folder
+        // failed, job completes, nothing walks toward u32::MAX.
+        assert_eq!(job.status, "completed", "job: {job:?}");
+        assert_eq!(job.imported, 0);
+        let folders = import_db::list_folders(&state.pool, &job.id).await.unwrap();
+        assert_eq!(folders.len(), 1);
+        assert_eq!(folders[0].status, "failed");
+    }
+
+    #[tokio::test]
+    async fn hostile_empty_header_batch_fails_clean() {
+        let (jmap_url, _fake) = fake_jmap(None).await;
+        let state = app_state(pool().await, jmap_url);
+        let job = run_hostile_job(&state, HostileMode::EmptyFetch).await;
+        assert_eq!(job.status, "failed", "job: {job:?}");
+        assert_eq!(job.error_code.as_deref(), Some("import_protocol_error"));
+        assert_eq!(job.imported, 0);
+    }
+
+    #[tokio::test]
+    async fn hostile_endless_untagged_and_malformed_fetch_fail_clean() {
+        for mode in [HostileMode::EndlessUntagged, HostileMode::MalformedFetch] {
+            let (jmap_url, _fake) = fake_jmap(None).await;
+            let state = app_state(pool().await, jmap_url);
+            let job = run_hostile_job(&state, mode).await;
+            assert_eq!(job.status, "failed", "job: {job:?}");
+            assert_eq!(job.error_code.as_deref(), Some("import_protocol_error"));
+            assert_eq!(job.imported, 0);
+        }
+    }
+
+    #[tokio::test]
+    async fn download_cap_counts_protocol_and_headers_not_only_imported() {
+        let (jmap_url, _fake) = fake_jmap(None).await;
+        let state = app_state(pool().await, jmap_url);
+        // 300 bytes cannot cover greeting, LOGIN, LIST, EXAMINE
+        // and the first header batch, let alone a body. The job
+        // must stop on downloaded bytes while imported bytes are
+        // still under the cap.
+        let job = run_fake_job_with_limit(&state, source_folders(), app_pass(), 300).await;
+        assert_eq!(job.status, "completed", "job: {job:?}");
+        assert_ne!(job.limit_reached, 0, "job: {job:?}");
+        assert!(job.bytes_imported < 300, "job: {job:?}");
     }
 
     #[tokio::test]

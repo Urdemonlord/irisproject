@@ -1,6 +1,7 @@
 import { describe, expect, it } from 'vitest'
 import {
   BACKUP_SCOPE_WARNING,
+  PENDING_RESTORE_WARNING,
   RESTORE_CONFIRM_WORD,
   backupErrorText,
   restoreReportLines,
@@ -30,6 +31,12 @@ describe('backup scope warning', () => {
     expect(BACKUP_SCOPE_WARNING).toContain('does not hold mailbox content')
     expect(BACKUP_SCOPE_WARNING).toContain('Stalwart')
     expect(BACKUP_SCOPE_WARNING).not.toContain('—')
+    expect(BACKUP_SCOPE_WARNING).toContain('queued outgoing mail in plaintext')
+  })
+
+  it('warns that writes after confirm are lost at restart', () => {
+    expect(PENDING_RESTORE_WARNING).toContain('will be lost')
+    expect(PENDING_RESTORE_WARNING).not.toContain('—')
   })
 })
 
@@ -41,6 +48,8 @@ describe('backup error text', () => {
     expect(backupErrorText('restore_confirm_required')).toContain(
       RESTORE_CONFIRM_WORD,
     )
+    expect(backupErrorText('backup_foreign_object')).toContain('trigger')
+    expect(backupErrorText('backup_no_active_owner')).toContain('no active owner')
     expect(backupErrorText('nope')).toBe('Something went wrong. Try again.')
   })
 })
