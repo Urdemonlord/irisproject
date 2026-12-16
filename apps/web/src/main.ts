@@ -3286,6 +3286,9 @@ type AdminUser = {
 type CompanyPeople = { total: number; truncated: boolean; limit: number; offset: number; next_offset: number | null; people: AdminUser[] }
 type SharedMember = { user_id: string; email: string; display_name: string; role: string; status: string; access_role: string }
 type SharedMailbox = { id: string; email_address: string; display_name: string; status: string; quota_bytes: number; members: SharedMember[] }
+type DnsRecord = { kind: string; host: string; type: string; value: string; ttl: number; required: boolean }
+type DnsRecordCheck = DnsRecord & { status: string; found: string[] }
+type CompanyDomain = { id: string; name: string; created_at: string; last_checked_at: string | null; last_check: { checked_at: string; ready: boolean; records: DnsRecordCheck[] } | null }
 let peopleSearch = ''
 let peopleOffset = 0
 const PEOPLE_PAGE_SIZE = 25
@@ -3401,7 +3404,9 @@ async function renderAdmin() {
     invalid_limits: 'Expiry must be 1 to 365 days and the daily limit 1 to 10000.',
     invalid_scopes: 'Those scopes are not allowed for this app.',
     address_taken: 'That address is already in use.',
-    unknown_domain: 'That domain is not on this mail server yet.',
+    unknown_domain: 'That domain is not on this mail server yet. Add it in Domains below first.',
+    invalid_domain: 'That is not a valid public domain name. Use a name like company.id.',
+    domain_taken: 'That domain is already added.',
     company_unavailable: 'Company provisioning is not configured on this server.',
     user_not_pending: 'That person is not waiting for an invite.',
     invalid_quota: 'Quota must be between 1 byte and 10 TB.',
@@ -3417,10 +3422,11 @@ async function renderAdmin() {
   try {
     const peopleParams = new URLSearchParams({ limit: String(PEOPLE_PAGE_SIZE), offset: String(peopleOffset) })
     if (peopleSearch) peopleParams.set('q', peopleSearch)
-    const [s, people, shared, pickerPeople] = await Promise.all([
+    const [s, people, shared, domains, pickerPeople] = await Promise.all([
       api<AdminSummary>('/api/v1/admin/summary'),
       api<CompanyPeople>(`/api/v1/company/people?${peopleParams.toString()}`),
       api<{ shared_mailboxes: SharedMailbox[] }>('/api/v1/company/shared-mailboxes'),
+      api<{ domains: CompanyDomain[] }>('/api/v1/company/domains'),
       // Every page, not just the first 100: the picker must be
       // able to add anyone in the company.
       fetchAllPeoplePages((offset) => api<CompanyPeople>(`/api/v1/company/people?limit=${PICKER_PAGE_SIZE}&offset=${offset}`)),
@@ -3916,6 +3922,100 @@ async function renderAdmin() {
         h('span', { className: 'admin-actions' }, pick, addBtn, editBtn),
       ]
     })
+
+    // Domains (Slice 4): add a company domain, publish the
+    // records Stalwart computed, check public DNS. IRIS never
+    // writes the company DNS; it only reads and reports.
+    const domainName = h('input', { id: 'domain-name', type: 'text', autocomplete: 'off', spellcheck: false, placeholder: 'company.id' }) as HTMLInputElement
+    const domainError = h('div', { className: 'form-error', role: 'alert' })
+    const domainForm = h('form', { className: 'org-form' },
+      h('div', { className: 'field' }, h('label', { htmlFor: 'domain-name' }, 'Domain'), domainName),
+      domainError,
+      h('button', { type: 'submit', className: 'btn btn-primary' }, h('span', { className: 'btn-label' }, 'Add domain')))
+    domainForm.onsubmit = async (e) => {
+      e.preventDefault()
+      domainError.replaceChildren()
+      if (!domainName.value.trim()) {
+        domainError.replaceChildren(h('span', {}, 'Enter a domain like company.id.'))
+        return
+      }
+      const submit = domainForm.querySelector<HTMLButtonElement>('button[type="submit"]')
+      if (submit) submit.disabled = true
+      try {
+        await api('/api/v1/company/domains', {
+          method: 'POST',
+          body: JSON.stringify({ name: domainName.value.trim() }),
+        })
+        toast('Domain added. Publish the records below, then run the DNS check.')
+        void renderAdmin()
+      } catch (err) { domainError.replaceChildren(h('span', {}, adminError(err))) }
+      finally { if (submit) submit.disabled = false }
+    }
+    const statusLabel = (status: string) => ({
+      ok: 'Correct',
+      wrong: 'Wrong value',
+      missing: 'Not found',
+      error: 'Check failed',
+    }[status] ?? status)
+    const domainBlocks = domains.domains.map((d) => {
+      const detail = h('div', {})
+      const showRecords = (records: DnsRecordCheck[] | DnsRecord[], checked: boolean) => {
+        detail.replaceChildren(table(
+          ['Record', 'Host', 'Type', 'Value to publish', 'TTL', ...(checked ? ['Status', 'Found in DNS'] : []), ''],
+          records.map((r) => {
+            const check = r as DnsRecordCheck
+            return [
+              `${r.kind.toUpperCase().replace('_', '-')}${r.required ? '' : ' (info)'}`,
+              r.host,
+              r.type,
+              r.value,
+              String(r.ttl),
+              ...(checked ? [statusLabel(check.status), check.found.length ? check.found.join(' | ') : 'nothing'] : []),
+              btn('btn btn-ghost btn-sm', 'Copy value', undefined, {
+                onclick: async () => {
+                  try { await navigator.clipboard.writeText(r.value); toast('Record value copied.') }
+                  catch { toast('Copy failed. Select the value and copy it by hand.') }
+                },
+              }),
+            ]
+          })))
+      }
+      if (d.last_check) showRecords(d.last_check.records, true)
+      const summaryText = (ready: boolean, checkedAt: string) =>
+        (ready ? 'DNS ready' : 'DNS not ready yet') + `, checked ${fmtDate(checkedAt)}`
+      const summary = h('p', { className: 'muted' },
+        d.last_check ? summaryText(d.last_check.ready, d.last_check.checked_at) : 'DNS not checked yet')
+      const recordsBtn = btn('btn btn-secondary btn-sm', 'Show records to publish', undefined, {
+        onclick: async (e: Event) => {
+          const button = e.currentTarget as HTMLButtonElement
+          button.disabled = true
+          try {
+            const r = await api<{ records: DnsRecord[] }>(`/api/v1/company/domains/${encodeURIComponent(d.id)}/dns-records`)
+            showRecords(r.records, false)
+          } catch (err) { toast(adminError(err)) }
+          finally { button.disabled = false }
+        },
+      })
+      const checkBtn = btn('btn btn-secondary btn-sm', 'Check DNS now', undefined, {
+        onclick: async (e: Event) => {
+          const button = e.currentTarget as HTMLButtonElement
+          button.disabled = true
+          try {
+            const r = await api<{ check: { checked_at: string; ready: boolean; records: DnsRecordCheck[] } }>(
+              `/api/v1/company/domains/${encodeURIComponent(d.id)}/dns-check`, { method: 'POST' })
+            showRecords(r.check.records, true)
+            summary.textContent = summaryText(r.check.ready, r.check.checked_at)
+            toast(r.check.ready ? `${d.name} DNS is ready.` : `${d.name} DNS is not ready yet. See the record status below.`)
+          } catch (err) { toast(adminError(err)) }
+          finally { button.disabled = false }
+        },
+      })
+      return h('div', {},
+        h('h3', {}, d.name),
+        summary,
+        h('span', { className: 'admin-actions' }, recordsBtn, checkBtn),
+        detail)
+    })
     body.replaceChildren(title, intro,
       h('div', { className: 'admin-stats' },
         stat('People', String(s.users.total)),
@@ -3939,6 +4039,9 @@ async function renderAdmin() {
         ...(sharedRows.length
           ? [table(['Shared mailbox', 'Quota', 'Members', 'Add member'], sharedRows)]
           : [h('p', { className: 'muted' }, 'No shared mailboxes yet.')])),
+      section('Domains', 'Company domains on this mail server. Add a domain, publish the records at your DNS provider, then check DNS. IRIS only reads public DNS, it never changes your DNS. Publish DKIM records before people send mail from a new domain.',
+        domainForm,
+        ...(domainBlocks.length ? domainBlocks : [h('p', { className: 'muted' }, 'No domains yet.')])),
       section('Quotas', 'Limits in force for every user. Mailbox quotas are per mailbox, in the users table above.',
         table(['Limit', 'Value'], [
           ['Sends', `${s.quotas.sends_per_hour} per hour`],

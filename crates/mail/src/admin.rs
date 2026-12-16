@@ -67,6 +67,25 @@
 //! * Quota and destroy reuse the user paths: quota counts to the
 //!   group account, never to a member. Live behavior is
 //!   UNVERIFIED; tests use a fake server.
+//!
+//! Company domains (Slice 4) use the Domain object
+//! (stalw.art/docs/ref/object/domain, checked 16 Dec 2026):
+//! * Create is `x:Domain/set` with `{"name": <domain>}` only
+//!   (`sysDomainCreate`). `name` is the one required field;
+//!   defaults give automatic DKIM management (server generates
+//!   and rotates keys) and manual DNS management (IRIS never
+//!   writes the company DNS). The new id returns as
+//!   `created.<key>.id`.
+//! * The expected DNS records come from the domain's server-set
+//!   `dnsZoneFile` Text field, read with `x:Domain/get`
+//!   (`sysDomainGet`): BIND zone format holding MX, SPF, DKIM
+//!   public keys, DMARC, MTA-STS, TLS-RPT, and CAA. IRIS parses
+//!   it and never composes records itself, so DKIM selectors and
+//!   public keys always match what Stalwart signs with. The
+//!   private key never leaves Stalwart.
+//! * Destroy is `destroy: [<id>]` (`sysDomainDestroy`), used
+//!   only as compensation when the IRIS mirror insert fails.
+//! * Live behavior is UNVERIFIED; tests use a fake server.
 
 use crate::{MailError, USING_STALWART};
 use serde::{Deserialize, Serialize};
@@ -530,8 +549,61 @@ impl AdminClient {
         Ok(())
     }
 
-    /// Sets a domain's catch-all target (`None` disables it, so unknown
-    /// recipients are rejected again).
+    /// Creates a domain with server defaults (automatic DKIM,
+    /// manual DNS) and returns its server id. A refusal saying
+    /// the name is taken is `MailError::Conflict`.
+    pub async fn create_domain(&self, name: &str) -> Result<String, MailError> {
+        let r = self
+            .call(json!([["x:Domain/set", {"create": {"new": {"name": name}}}, "c"]]))
+            .await?;
+        if let Some(id) = r[0]["created"]["new"]["id"].as_str() {
+            return Ok(id.to_string());
+        }
+        let not_created = &r[0]["notCreated"];
+        if alias_refusal_is_taken(not_created) {
+            return Err(MailError::Conflict(format!(
+                "domain not created: {not_created}"
+            )));
+        }
+        Err(MailError::Protocol(format!(
+            "domain not created: {not_created}"
+        )))
+    }
+
+    /// Destroys a domain. Compensation path only: Slice 4 has no
+    /// delete-domain endpoint.
+    pub async fn destroy_domain(&self, domain_id: &str) -> Result<(), MailError> {
+        let r = self
+            .call(json!([["x:Domain/set", {"destroy": [domain_id]}, "d"]]))
+            .await?;
+        if r[0]["notDestroyed"]
+            .as_object()
+            .is_some_and(|o| !o.is_empty())
+        {
+            return Err(MailError::Protocol(format!(
+                "domain not destroyed: {}",
+                r[0]["notDestroyed"]
+            )));
+        }
+        Ok(())
+    }
+
+    /// The domain's server-set `dnsZoneFile` (BIND zone format):
+    /// the exact records Stalwart expects in public DNS, DKIM
+    /// public keys included. `NotFound` when the domain is gone.
+    pub async fn domain_zone_file(&self, domain_id: &str) -> Result<String, MailError> {
+        let r = self
+            .call(json!([["x:Domain/get", {"ids": [domain_id], "properties": ["name", "dnsZoneFile"]}, "g"]]))
+            .await?;
+        let domain = r[0]["list"].get(0).ok_or(MailError::NotFound)?;
+        domain["dnsZoneFile"]
+            .as_str()
+            .map(str::to_string)
+            .ok_or_else(|| MailError::Protocol("domain has no dnsZoneFile".into()))
+    }
+
+    /// Sets a domain's catch-all target (`None` disables it, so
+    /// unknown recipients are rejected again).
     pub async fn set_catch_all(
         &self,
         domain_id: &str,

@@ -99,6 +99,15 @@ pub(crate) const COMPANY_SHARED_SYNC_FAILED: &str = "company.shared_sync_failed"
 /// A member sent mail as a shared mailbox address. The actor is
 /// the member; detail names the shared mailbox, never recipients.
 pub(crate) const COMPANY_SHARED_SEND: &str = "company.shared_send";
+/// An owner/admin added a company domain (created in Stalwart or
+/// adopted from an existing Stalwart domain).
+pub(crate) const COMPANY_DOMAIN_CREATE: &str = "company.domain_create";
+/// An owner/admin ran a public DNS health check for a domain.
+pub(crate) const COMPANY_DOMAIN_DNS_CHECK: &str = "company.domain_dns_check";
+/// A Stalwart domain was created but its mirror failed and the
+/// compensating destroy also failed: an operator must remove the
+/// orphan domain named in the detail.
+pub(crate) const COMPANY_DOMAIN_ORPHAN: &str = "company.domain_orphan";
 
 /// Insert one audit event inside the caller's transaction. Unlike
 /// `record`, failure is returned so security-sensitive mutations
@@ -540,6 +549,7 @@ mod tests {
             organize_lock: tokio::sync::Mutex::new(()),
             jmap: iris_mail::JmapClient::new(jmap_url.clone()),
             http: reqwest::Client::new(),
+            dns: crate::domains::default_resolver(),
             relay: None,
             registry: tokio::sync::RwLock::new(crate::integration_apps::default_registry()),
             html_bodies: crate::html_body::HtmlBodyStore::new(),

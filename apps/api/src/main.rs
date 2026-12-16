@@ -36,6 +36,7 @@ mod company;
 mod compose;
 mod contacts;
 mod dmarc;
+mod domains;
 mod email_address;
 mod filters;
 mod heartbeat;
@@ -69,6 +70,10 @@ pub(crate) struct AppState {
     /// the process, like `JmapClient`'s own; a fresh client per login
     /// would throw away connection reuse on every attempt.
     http: reqwest::Client,
+    /// Public DNS reads for the domain wizard health check. One
+    /// fixed DNS-over-HTTPS resolver in production; tests inject
+    /// a fake so no test touches the network.
+    dns: std::sync::Arc<dyn domains::DnsResolver>,
     /// Shared mailbox watchers for the live event stream: one watcher
     /// task per subscribed mailbox, started on first subscribe and
     /// stopped when the last tab disconnects (see `notify`).
@@ -262,6 +267,7 @@ async fn main() {
             .timeout(std::time::Duration::from_secs(10))
             .build()
             .expect("reqwest client"),
+        dns: domains::default_resolver(),
         mail_watch: notify::MailWatch::from_limits(),
         relay: {
             // One provider per configured key, in try order: Resend
@@ -363,6 +369,18 @@ async fn main() {
         .route(
             "/api/v1/company/shared-mailboxes/:mailbox_id/members/:user_id",
             axum::routing::delete(shared::remove_member),
+        )
+        .route(
+            "/api/v1/company/domains",
+            get(domains::list_domains).post(domains::create_domain),
+        )
+        .route(
+            "/api/v1/company/domains/:domain_id/dns-records",
+            get(domains::dns_records),
+        )
+        .route(
+            "/api/v1/company/domains/:domain_id/dns-check",
+            post(domains::dns_check),
         )
         .route("/api/v1/admin/audit", get(audit::list))
         .route("/api/v1/admin/users/:id/disable", post(admin::disable_user))
@@ -1934,6 +1952,7 @@ mod password_reset_webhook_tests {
             organize_lock: tokio::sync::Mutex::new(()),
             jmap: JmapClient::new("http://127.0.0.1:9".into()),
             http: reqwest::Client::new(),
+            dns: crate::domains::default_resolver(),
             relay: relay.map(|client| RelayChain::new(vec![Relay::Resend(client)])),
             registry: tokio::sync::RwLock::new(integration_apps::default_registry()),
             html_bodies: html_body::HtmlBodyStore::new(),
@@ -2947,6 +2966,7 @@ mod read_limit_tests {
             organize_lock: tokio::sync::Mutex::new(()),
             jmap: JmapClient::new("http://127.0.0.1:9".into()),
             http: reqwest::Client::new(),
+            dns: crate::domains::default_resolver(),
             relay: None,
             registry: tokio::sync::RwLock::new(integration_apps::default_registry()),
             html_bodies: html_body::HtmlBodyStore::new(),
@@ -3455,6 +3475,7 @@ mod handler_integration_tests {
             organize_lock: tokio::sync::Mutex::new(()),
             jmap: JmapClient::new(jmap.base_url.clone()),
             http: reqwest::Client::new(),
+            dns: crate::domains::default_resolver(),
             relay: relay.map(|client| RelayChain::new(vec![Relay::Resend(client)])),
             registry: tokio::sync::RwLock::new(integration_apps::default_registry()),
             html_bodies: html_body::HtmlBodyStore::new(),

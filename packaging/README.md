@@ -244,6 +244,10 @@ works as webmail + local mail, not as a public mail server. See
   once. If the audit trail shows `company.shared_sync_failed`,
   remove that user's group membership in Stalwart by hand; direct
   IMAP/JMAP group access may linger until you do.
+- Domains: add the company domain in Admin, Domains, publish the
+  records shown there at the DNS provider, then run the DNS check.
+  Publish DKIM records before anyone sends mail from a new domain.
+  IRIS only reads public DNS; it never changes your DNS.
 - Temp inbox: anyone can open `https://mail.<domain>/#/temp` and get an
   address on `inbox.<domain>` for one hour, extendable to 24 hours.
 - Health: `iris-health` checks every piece and exits non-zero on failure.

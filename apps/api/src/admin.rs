@@ -706,6 +706,7 @@ mod tests {
             organize_lock: tokio::sync::Mutex::new(()),
             jmap: iris_mail::JmapClient::new("http://127.0.0.1:9".into()),
             http: reqwest::Client::new(),
+            dns: crate::domains::default_resolver(),
             relay: None,
             registry: tokio::sync::RwLock::new(crate::integration_apps::default_registry()),
             html_bodies: crate::html_body::HtmlBodyStore::new(),

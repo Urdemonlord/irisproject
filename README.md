@@ -263,6 +263,39 @@ group after it. The check fails closed: if it cannot be confirmed
 (query error, missing mailbox row) the send is deferred or failed,
 never sent.
 
+## Domains and DNS health
+
+Company domains are managed in Admin, Domains. Adding a domain
+creates it in Stalwart with server defaults (automatic DKIM key
+generation and rotation, manual DNS), or adopts the domain when
+Stalwart already knows it, for example the first domain from
+install time. IRIS then shows the records to publish, read fresh
+from the domain's server-set `dnsZoneFile` on Stalwart: MX, SPF,
+DKIM, and DMARC are required; MTA-STS, TLS-RPT, CAA, and the MX
+host PTR are information only. The DKIM private key never leaves
+Stalwart. Publish the DKIM records before people send mail from a
+new domain: with automatic DKIM, Stalwart signs at once, and
+receivers cannot verify until the records are in DNS.
+
+IRIS never writes the company DNS. The DNS check only reads
+public DNS through one fixed DNS-over-HTTPS resolver and reports
+each record as correct, wrong value, not found, or check failed.
+A resolver failure is reported as check failed, never as a wrong
+record. Adding a domain and running a check are audited
+(`company.domain_create`, `company.domain_dns_check`). There is
+no delete-domain endpoint yet. Live Stalwart domain creation and
+the exact `dnsZoneFile` rendering are not yet verified against a
+real server; tests use a fake management server and a fake
+resolver.
+
+```text
+GET  /api/v1/company/domains                       -> list with last DNS check (owner/admin)
+POST /api/v1/company/domains                       {name} -> 201 with records to publish,
+                                                   400 invalid_domain, 409 domain_taken
+GET  /api/v1/company/domains/:id/dns-records       -> records to publish, fresh from Stalwart
+POST /api/v1/company/domains/:id/dns-check         -> per-record status, cached and audited
+```
+
 ## Configuration
 
 Every variable in [`.env.example`](.env.example) is read by the code
@@ -279,7 +312,7 @@ Every variable in [`.env.example`](.env.example) is read by the code
 | `TURNSTILE_HOSTNAMES` | (empty) | Comma-separated frontend hostnames a Turnstile token must have been minted on (e.g. `mail.example.com`); while the secret is set, an empty list rejects every login. Loopback hostnames (`localhost`, `127.0.0.1`, `::1`) are rejected at startup in production (allowed outside production, for localhost testing) |
 | `STALWART_API_URL` | `http://localhost:8092` | JMAP API, loopback only |
 | `STALWART_MANAGEMENT_URL` | `http://127.0.0.1:8080` | Stalwart management (JMAP) API, loopback only — the alias and catch-all endpoints talk here, never to `STALWART_API_URL` |
-| `STALWART_ADMIN_USER`, `STALWART_ADMIN_PASSWORD` | (empty) | Stalwart admin credential for the management API (alias and catch-all changes, company user provisioning). The account must hold `sysAccountGet`, `sysAccountCreate`, `sysAccountUpdate`, `sysAccountDestroy`, `sysDomainGet` and `sysDomainUpdate`, and every permission of the accounts it changes (a System Administrator role account). While either is empty, alias and catch-all answer 503 `aliases_unavailable` and company create, quota, and link accept answer 503 `company_unavailable` |
+| `STALWART_ADMIN_USER`, `STALWART_ADMIN_PASSWORD` | (empty) | Stalwart admin credential for the management API (alias and catch-all changes, company user provisioning). The account must hold `sysAccountGet`, `sysAccountCreate`, `sysAccountUpdate`, `sysAccountDestroy`, `sysDomainGet`, `sysDomainCreate`, `sysDomainDestroy` and `sysDomainUpdate`, and every permission of the accounts it changes (a System Administrator role account). While either is empty, alias and catch-all answer 503 `aliases_unavailable` and company create, quota, link accept, and domain add, records, and DNS check answer 503 `company_unavailable` |
 | `TEMP_INBOX_DOMAIN` | `inbox.example.com` | Domain for temporary addresses; needs a catch-all mailbox |
 | `TEMP_INBOX_DEFAULT_EXPIRY_HOURS` | `1` | Temp inbox lifetime |
 | `TEMP_INBOX_MAIL_USER`, `TEMP_INBOX_MAIL_PASSWORD` | (empty) | Catch-all mailbox credentials |
