@@ -45,7 +45,7 @@ use std::net::SocketAddr;
 
 const INVITE_TTL_HOURS: i64 = 72;
 const RESET_TTL_HOURS: i64 = 1;
-const DEFAULT_QUOTA_BYTES: i64 = 1073741824;
+pub(crate) const DEFAULT_QUOTA_BYTES: i64 = 1073741824;
 const MAX_QUOTA_BYTES: i64 = 10 * 1024 * 1024 * 1024 * 1024;
 /// Failed accept attempts per IP per minute, mirroring the login
 /// burst cap (5/min/IP).
@@ -58,7 +58,7 @@ const MAX_ACCEPT_FAILURES_PER_MINUTE: i64 = 5;
 /// window an owner or admin reissues a fresh link.
 const RECOVERY_WINDOW_HOURS: i64 = 24;
 
-fn admin_client(s: &AppState) -> Result<AdminClient, ApiError> {
+pub(crate) fn admin_client(s: &AppState) -> Result<AdminClient, ApiError> {
     if !s.config.stalwart_admin_configured() {
         return Err(ApiError(
             StatusCode::SERVICE_UNAVAILABLE,
@@ -75,7 +75,7 @@ fn admin_client(s: &AppState) -> Result<AdminClient, ApiError> {
 /// Fresh actor role/status from the database. The session snapshot
 /// is already fresh per request; this closes the demotion race
 /// between session load and a mutation that spans a Stalwart call.
-async fn actor_now(s: &AppState, u: &CurrentUser) -> Result<String, ApiError> {
+pub(crate) async fn actor_now(s: &AppState, u: &CurrentUser) -> Result<String, ApiError> {
     let row = admin_db::load_user_status(&s.pool, &u.user_id).await?;
     match row {
         Some((_, status, role)) if status == "active" && (role == "owner" || role == "admin") => {
@@ -86,7 +86,7 @@ async fn actor_now(s: &AppState, u: &CurrentUser) -> Result<String, ApiError> {
 }
 
 /// Admins act on members only; the owner acts on anyone.
-fn may_act_on(actor_role: &str, target_role: &str) -> bool {
+pub(crate) fn may_act_on(actor_role: &str, target_role: &str) -> bool {
     actor_role == "owner" || target_role == "member"
 }
 
@@ -118,7 +118,7 @@ async fn load_target(
 /// demotion, disable, or target promotion landing after the
 /// handler gate cannot ride a stale snapshot into the mutation.
 /// Returns the target's fresh (status, role).
-async fn actor_in_tx(
+pub(crate) async fn actor_in_tx(
     tx: &mut iris_database::session::SqliteTx<'_>,
     u: &CurrentUser,
     target_id: &str,
@@ -141,7 +141,7 @@ async fn actor_in_tx(
     Ok((target.1, target.2))
 }
 
-fn valid_quota(quota_bytes: i64) -> bool {
+pub(crate) fn valid_quota(quota_bytes: i64) -> bool {
     (1..=MAX_QUOTA_BYTES).contains(&quota_bytes)
 }
 

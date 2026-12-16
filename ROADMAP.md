@@ -39,7 +39,11 @@ commitment to ship it.
   is bootstrapped once from `IRIS_ADMIN_EMAILS` at sign-in. Company
   users are created from People with one-time invite links (72h),
   password-reset links (1h), per-person quota, and disable/enable;
-  admins create and manage members only.
+  admins create and manage members only. Shared mailboxes
+  (Stalwart Group accounts, no shared password) are managed in
+  Admin too: members open them with their own login, send as the
+  shared address into the shared Sent, and revocation denies the
+  next IRIS request.
 - **Temporary inboxes** — anonymous, receive-only, 1-hour addresses;
   10 creates/hour per IP, 3 active per browser. Extendable by 1 hour,
   up to 5 times and 24 hours total life, or deleted early from the

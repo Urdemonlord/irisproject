@@ -372,6 +372,26 @@ pub(crate) async fn send(
     // A deduped double-submit queued nothing new, so it audits
     // nothing: the first submit already recorded this send.
     if !queued.deduped {
+        // Send-as-shared is audited with the member as actor, so
+        // the team can always tell who sent as the group address.
+        if mb.is_shared() {
+            crate::audit::record(
+                &s.pool,
+                Some(&u.user_id),
+                &u.email,
+                crate::audit::COMPANY_SHARED_SEND,
+                Some("mailbox"),
+                Some(&mailbox_id),
+                json!({
+                    "mailbox_id": mailbox_id,
+                    "shared_email": mb.email,
+                    "recipients": c.to.len() + c.cc.len() + c.bcc.len(),
+                    "pending_id": queued.id,
+                }),
+                Some(&u.ip),
+            )
+            .await;
+        }
         crate::audit::record(
             &s.pool,
             Some(&u.user_id),
