@@ -49,6 +49,11 @@ pub struct PendingSend {
     pub mailbox_id: String,
     pub account_id: String,
     pub email: String,
+    /// Whose credential dispatches this send (Slice 3). Equals
+    /// `email` for personal/linked mailboxes; for a shared mailbox
+    /// `email` is the shared From address and this is the sending
+    /// member's own login. `None` on pre-020 rows means `email`.
+    pub auth_email: Option<String>,
     pub payload: String,
     pub credential_sealed: String,
     pub send_at: String,
@@ -107,14 +112,15 @@ pub enum CancelOutcome {
 /// the request; the row is `pending` with zero attempts.
 pub async fn insert_pending_send(pool: &SqlitePool, send: &PendingSend) -> Result<(), SqlxError> {
     sqlx::query(
-        "INSERT INTO pending_sends (id,user_id,mailbox_id,account_id,email,payload,credential_sealed,send_at,retry_until,next_try_at,attempts,status,error,created_at) \
-         VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
+        "INSERT INTO pending_sends (id,user_id,mailbox_id,account_id,email,auth_email,payload,credential_sealed,send_at,retry_until,next_try_at,attempts,status,error,created_at) \
+         VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
     )
     .bind(&send.id)
     .bind(&send.user_id)
     .bind(&send.mailbox_id)
     .bind(&send.account_id)
     .bind(&send.email)
+    .bind(&send.auth_email)
     .bind(&send.payload)
     .bind(&send.credential_sealed)
     .bind(&send.send_at)
@@ -235,7 +241,7 @@ pub async fn load_pending_send(
     id: &str,
 ) -> Result<Option<PendingSend>, SqlxError> {
     sqlx::query_as(
-        "SELECT id,user_id,mailbox_id,account_id,email,payload,credential_sealed,send_at,retry_until,next_try_at,attempts,status,error,created_at FROM pending_sends WHERE id=?",
+        "SELECT id,user_id,mailbox_id,account_id,email,auth_email,payload,credential_sealed,send_at,retry_until,next_try_at,attempts,status,error,created_at FROM pending_sends WHERE id=?",
     )
     .bind(id)
     .fetch_optional(pool)
@@ -365,7 +371,7 @@ pub async fn find_duplicate_pending_send(
     since: &str,
 ) -> Result<Option<PendingSend>, SqlxError> {
     sqlx::query_as(
-        "SELECT id,user_id,mailbox_id,account_id,email,payload,credential_sealed,send_at,retry_until,next_try_at,attempts,status,error,created_at FROM pending_sends WHERE user_id=? AND mailbox_id=? AND payload=? AND status='pending' AND created_at>=? ORDER BY created_at DESC LIMIT 1",
+        "SELECT id,user_id,mailbox_id,account_id,email,auth_email,payload,credential_sealed,send_at,retry_until,next_try_at,attempts,status,error,created_at FROM pending_sends WHERE user_id=? AND mailbox_id=? AND payload=? AND status='pending' AND created_at>=? ORDER BY created_at DESC LIMIT 1",
     )
     .bind(user_id)
     .bind(mailbox_id)
@@ -385,14 +391,15 @@ pub async fn insert_pending_send_tx(
     send: &PendingSend,
 ) -> Result<(), SqlxError> {
     sqlx::query(
-        "INSERT INTO pending_sends (id,user_id,mailbox_id,account_id,email,payload,credential_sealed,send_at,retry_until,next_try_at,attempts,status,error,created_at) \
-         VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
+        "INSERT INTO pending_sends (id,user_id,mailbox_id,account_id,email,auth_email,payload,credential_sealed,send_at,retry_until,next_try_at,attempts,status,error,created_at) \
+         VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
     )
     .bind(&send.id)
     .bind(&send.user_id)
     .bind(&send.mailbox_id)
     .bind(&send.account_id)
     .bind(&send.email)
+    .bind(&send.auth_email)
     .bind(&send.payload)
     .bind(&send.credential_sealed)
     .bind(&send.send_at)
@@ -609,6 +616,7 @@ mod tests {
             mailbox_id: "mb1".to_string(),
             account_id: "acc1".to_string(),
             email: "me@x.id".to_string(),
+            auth_email: None,
             payload: "{}".to_string(),
             credential_sealed: "sealed".to_string(),
             send_at: "2026-01-01T00:00:10+00:00".to_string(),

@@ -237,6 +237,13 @@ works as webmail + local mail, not as a public mail server. See
   While either variable is empty, creating people answers 503
   `company_unavailable`. Accounts made in the Stalwart admin UI or over JMAP
   also work: IRIS logs in with any Stalwart account on your domain.
+- Shared mailboxes: create team addresses (`support@`, `billing@`)
+  in Admin, Shared mailboxes, then add members. There is no shared
+  password; members open the mailbox with their own login and send
+  as the shared address. Removing a member denies IRIS access at
+  once. If the audit trail shows `company.shared_sync_failed`,
+  remove that user's group membership in Stalwart by hand; direct
+  IMAP/JMAP group access may linger until you do.
 - Temp inbox: anyone can open `https://mail.<domain>/#/temp` and get an
   address on `inbox.<domain>` for one hour, extendable to 24 hours.
 - Health: `iris-health` checks every piece and exits non-zero on failure.
