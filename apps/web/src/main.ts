@@ -3,6 +3,22 @@ import { INTEGRATION_DOCS_HTML } from './docs-integrations'
 import { createPeopleSearchControls, peopleSearchError } from './people-search'
 import { fetchAllPeoplePages, PICKER_PAGE_SIZE } from './people-picker'
 import { applySessionIfCurrent, type SessionInfo } from './account-session'
+import {
+  BACKUP_SCOPE_WARNING,
+  RESTORE_CONFIRM_WORD,
+  backupErrorText,
+  restoreReportLines,
+  type BackupStatus,
+  type RestoreReport,
+} from './backup'
+import {
+  GMAIL_PRESET,
+  importErrorText,
+  importJobActive,
+  importProgressPercent,
+  importStatusLine,
+  type ImportJob,
+} from './import-imap'
 
 type Summary = { id: string; from: string; to: string[]; subject: string; preview: string; received_at: string; is_read: boolean; is_draft?: boolean; has_attachment?: boolean; is_starred?: boolean; labels?: string[]; thread_id?: string | null }
 type Attachment = { part_id: string; blob_id: string; name: string; content_type: string; size: number; disposition?: string | null }
@@ -100,6 +116,8 @@ const senderName = (from: string) => from.replace(/\s*<[^>]*>$/, '').replace(/^"
 
 const errorText: Record<string, string> = {
   invalid_credentials: 'Email or password is incorrect.',
+  totp_required: 'Enter the code from your authenticator app, or one recovery code.',
+  totp_invalid: 'That code is not correct. Check the time on your authenticator and try again.',
   too_many_attempts: 'Too many attempts. Try again in 15 minutes.',
   too_many_reads: 'Too many reads. Wait a moment and try again.',
   mail_server_unavailable: 'Mail server is unavailable. Try again shortly.',
@@ -226,6 +244,13 @@ function renderLogin() {
   }
   const emailF = field('email', 'Email', 'mail', email)
   const pwF = field('password', 'Password', 'lock', password, showPw)
+  // Second factor: hidden until the server answers totp_required
+  // after the password checks out. Accepts a 6-digit authenticator
+  // code or one recovery code in the same field.
+  const totpCode = h('input', { type: 'text', name: 'totp-code', id: 'totp-code', autocomplete: 'one-time-code', inputMode: 'numeric', spellcheck: false, placeholder: '123456' }) as HTMLInputElement
+  const totpF = field('totp-code', 'Authentication code', 'shield', totpCode)
+  totpF.wrap.hidden = true
+  let totpRequired = false
 
   const catWrap = h('div', { className: 'mascot-wrap' }, catSitSVG(false))
   trackEyes(email, catWrap)
@@ -276,7 +301,7 @@ function renderLogin() {
     h('div', { className: 'login-route', 'aria-hidden': 'true' }, h('div', { className: 'route-line' }), h('div', { className: 'route-nodes' }, h('span', { className: 'route-node-sq' }), h('span', { className: 'route-node-sq' }), h('span', { className: 'route-node-rd' })), catWrap),
     h('div', { className: 'login-footer' }, h('span', {}, 'MX → Auth → Inbox'), h('span', {}, location.hostname)))
   const form = h('form', { className: 'login-form', noValidate: true },
-    emailF.wrap, pwF.wrap, ...(SITE.turnstileSiteKey ? [turnstileBox] : []), status, submit,
+    emailF.wrap, pwF.wrap, totpF.wrap, ...(SITE.turnstileSiteKey ? [turnstileBox] : []), status, submit,
     h('p', { className: 'login-foot' }, 'Need a throwaway? ', h('a', { href: '#/temp', className: 'link' }, 'Temporary inbox →')))
   const right = h('main', { className: 'login-right' },
     h('div', { className: 'login-panel' }, h('h1', {}, 'Sign in'), form),
@@ -285,6 +310,7 @@ function renderLogin() {
   const clearStatus = () => status.replaceChildren()
   email.addEventListener('input', () => { emailF.set(''); clearStatus() })
   password.addEventListener('input', () => { pwF.set(''); clearStatus() })
+  totpCode.addEventListener('input', () => { totpF.set(''); clearStatus() })
   password.addEventListener('focus', () => catWrap.replaceChildren(catSitSVG(true)))
   password.addEventListener('blur', () => catWrap.replaceChildren(catSitSVG(false)))
 
@@ -292,9 +318,10 @@ function renderLogin() {
     const e = email.value.trim()
     const eMsg = !e ? 'Enter your email address.' : !/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(e) ? 'That doesn’t look like an email address.' : ''
     const pMsg = password.value ? '' : 'Enter your password.'
-    emailF.set(eMsg); pwF.set(pMsg)
-    ;(eMsg ? email : pMsg ? password : null)?.focus()
-    return !eMsg && !pMsg
+    const cMsg = totpRequired && !totpCode.value.trim() ? 'Enter the code from your authenticator app, or one recovery code.' : ''
+    emailF.set(eMsg); pwF.set(pMsg); totpF.set(cMsg)
+    ;(eMsg ? email : pMsg ? password : cMsg ? totpCode : null)?.focus()
+    return !eMsg && !pMsg && !cMsg
   }
 
   form.addEventListener('submit', async (e) => {
@@ -310,7 +337,7 @@ function renderLogin() {
     }
     const restore = busy(submit, 'Signing in…')
     try {
-      await api('/auth/login', { method: 'POST', body: JSON.stringify({ email: email.value.trim(), password: password.value, turnstile_token: turnstileToken ?? undefined }) })
+      await api('/auth/login', { method: 'POST', body: JSON.stringify({ email: email.value.trim(), password: password.value, turnstile_token: turnstileToken ?? undefined, totp_code: totpRequired ? totpCode.value.trim() : undefined }) })
       // The token was spent by the request: reset so the widget mints
       // a fresh one (single-use tokens cannot be replayed).
       resetTurnstile()
@@ -322,6 +349,14 @@ function renderLogin() {
       // No-op when the widget is off.
       resetTurnstile()
       if (code === 'invalid_credentials') { [email, password].forEach((i) => i.setAttribute('aria-invalid', 'true')); password.select() }
+      if (code === 'totp_required') {
+        // Password was right. Reveal the code field and ask for it;
+        // the password stays filled for the retry.
+        totpRequired = true
+        totpF.wrap.hidden = false
+        totpCode.focus()
+      }
+      if (code === 'totp_invalid') { totpCode.setAttribute('aria-invalid', 'true'); totpCode.select() }
       status.replaceChildren(icon('alert'), h('span', {}, errorText[code] ?? 'Sign-in failed. Please try again.'))
       restore()
     }
@@ -2743,6 +2778,232 @@ async function renderOrganize() {
     return run
   }
 
+
+  // Security: TOTP two-factor for this account. The secret and the
+  // recovery codes are shown once by the server and never again.
+  // Passkeys are not available yet; the row below says so plainly
+  // instead of hiding the gap.
+  type SecurityState = { totp_enabled: boolean; totp_pending: boolean; recovery_codes_remaining: number; passkey_enabled: boolean }
+  const securityBody = h('div', { className: 'org-security' })
+  const securityError = h('div', { className: 'form-error', role: 'alert' })
+  const securityErrors: Record<string, string> = {
+    invalid_credentials: 'That password is not correct.',
+    totp_invalid: 'That code is not correct. Check the time on your authenticator and try again.',
+    totp_already_enabled: 'Two-factor authentication is already on.',
+    totp_not_enabled: 'Two-factor authentication is not on.',
+    totp_not_pending: 'Start setup again, then confirm with a fresh code.',
+    totp_enroll_expired: 'That setup expired. Start setup again to get a new secret.',
+    too_many_attempts: 'Too many attempts. Try again in 15 minutes.',
+    invalid_request: 'Enter your password, then try again.',
+  }
+  const securityFail = (err: unknown) => {
+    if ((err as HttpError).status === 401 && (err as HttpError).code === 'unauthorized') { account = null; void renderLogin(); return }
+    securityError.replaceChildren(icon('alert'), h('span', {}, securityErrors[(err as HttpError).code] ?? 'Something went wrong. Try again.'))
+  }
+  const copyRow = (label: string, value: string) => {
+    const input = h('input', { className: 'input', type: 'text', readonly: true, value, autocomplete: 'off', spellcheck: false, 'aria-label': label }) as HTMLInputElement
+    input.onclick = () => input.select()
+    return h('div', { className: 'org-form-row' }, input,
+      btn('btn btn-ghost btn-sm', 'Copy', 'copy', { onclick: async () => { try { await navigator.clipboard.writeText(value); toast('Copied.') } catch { toast('Copy failed. Select the text and copy it by hand.') } } }))
+  }
+  const drawSecurity = (state: SecurityState) => {
+    securityError.replaceChildren()
+    const passkeyRow = h('p', { className: 'muted' }, 'Passkeys are not available yet. Use an authenticator app for now.')
+    if (state.totp_enabled) {
+      const password = h('input', { className: 'input', type: 'password', autocomplete: 'current-password', 'aria-label': 'Your password' }) as HTMLInputElement
+      const code = h('input', { className: 'input', type: 'text', autocomplete: 'one-time-code', inputMode: 'numeric', spellcheck: false, placeholder: '123456', 'aria-label': 'Authentication code' }) as HTMLInputElement
+      const off = btn('btn btn-secondary btn-sm', 'Turn off two-factor', 'shield') as HTMLButtonElement
+      off.onclick = async () => {
+        if (!(await confirmDialog('Turn off two-factor authentication?', 'Sign-in will need only your password again. Your recovery codes stop working.', 'Turn off'))) return
+        const restore = busy(off, 'Turning off...')
+        try {
+          await api('/api/v1/account/security/totp/disable', { method: 'POST', body: JSON.stringify({ password: password.value, code: code.value.trim() }) })
+          toast('Two-factor authentication is off')
+          await loadSecurity()
+    await loadImportJobs()
+        } catch (err) { restore(); securityFail(err) }
+      }
+      securityBody.replaceChildren(
+        h('p', {}, `Two-factor authentication is on. ${state.recovery_codes_remaining} recovery codes left.`),
+        h('p', { className: 'muted' }, 'To turn it off, enter your password and a current code. A recovery code works here too.'),
+        h('div', { className: 'org-form-row' }, password, code, off),
+        passkeyRow, securityError)
+      return
+    }
+    const password = h('input', { className: 'input', type: 'password', autocomplete: 'current-password', 'aria-label': 'Your password' }) as HTMLInputElement
+    const setup = btn('btn btn-primary btn-sm', 'Set up two-factor', 'shield') as HTMLButtonElement
+    const setupBox = h('div', { className: 'org-security-setup' })
+    setup.onclick = async () => {
+      const restore = busy(setup, 'Starting...')
+      try {
+        const r = await api<{ secret: string; otpauth_url: string; expires_at: string }>('/api/v1/account/security/totp/enroll', { method: 'POST', body: JSON.stringify({ password: password.value }) })
+        restore()
+        password.value = ''
+        const code = h('input', { className: 'input', type: 'text', autocomplete: 'one-time-code', inputMode: 'numeric', spellcheck: false, placeholder: '123456', 'aria-label': 'Authentication code' }) as HTMLInputElement
+        const confirmBtn = btn('btn btn-primary btn-sm', 'Confirm and turn on', 'check') as HTMLButtonElement
+        confirmBtn.onclick = async () => {
+          const restoreConfirm = busy(confirmBtn, 'Confirming...')
+          try {
+            const done = await api<{ recovery_codes: string[] }>('/api/v1/account/security/totp/confirm', { method: 'POST', body: JSON.stringify({ code: code.value.trim() }) })
+            setupBox.replaceChildren(
+              h('p', {}, 'Two-factor authentication is on. Save these recovery codes now. Each code works once. They are not shown again.'),
+              h('ul', { className: 'org-list' }, ...done.recovery_codes.map((c) => h('li', { className: 'org-row' }, h('span', { className: 'org-name' }, c)))),
+              btn('btn btn-secondary btn-sm', 'I saved them', undefined, { onclick: () => { void loadSecurity() } }))
+            toast('Two-factor authentication is on')
+          } catch (err) { restoreConfirm(); securityFail(err) }
+        }
+        setupBox.replaceChildren(
+          h('p', {}, 'Add this secret to your authenticator app. It is shown once. Setup expires in 10 minutes.'),
+          copyRow('Two-factor secret', r.secret),
+          h('p', { className: 'muted' }, 'Or paste this setup link into the app:'),
+          copyRow('Two-factor setup link', r.otpauth_url),
+          h('p', { className: 'muted' }, 'Then enter the 6-digit code the app shows.'),
+          h('div', { className: 'org-form-row' }, code, confirmBtn))
+        code.focus()
+      } catch (err) { restore(); securityFail(err) }
+    }
+    securityBody.replaceChildren(
+      h('p', {}, 'Two-factor authentication is off. Turn it on to ask for a code from an authenticator app at sign-in, after your password.'),
+      h('p', { className: 'muted' }, 'Enter your password to start setup. You also get recovery codes for a lost phone.'),
+      h('div', { className: 'org-form-row' }, password, setup),
+      setupBox, passkeyRow, securityError)
+  }
+  const loadSecurity = async () => {
+    try {
+      drawSecurity(await api<SecurityState>('/api/v1/account/security'))
+    } catch (err) {
+      if ((err as HttpError).status === 401) { account = null; return renderLogin() }
+      securityBody.replaceChildren(errorState('Security settings could not load.', () => { void loadSecurity() }))
+    }
+  }
+  const securitySection = section('Security', 'Protect sign-in to this account with a second factor.', securityBody)
+
+
+  // Import mail: copy a source IMAP mailbox into this mailbox.
+  // The app password is sent once to start the job and is never
+  // stored by IRIS; the field clears as soon as the job starts.
+  const importBody = h('div', { className: 'org-import' })
+  const importError = h('div', { className: 'form-error', role: 'alert' })
+  const importJobsBox = h('div', { className: 'org-import-jobs' })
+  const importFail = (err: unknown) => {
+    if ((err as HttpError).status === 401 && (err as HttpError).code === 'unauthorized') { account = null; void renderLogin(); return }
+    importError.replaceChildren(icon('alert'), h('span', {}, importErrorText((err as HttpError).code)))
+  }
+  const provider = select('imp-provider', [['gmail', 'Gmail'], ['other', 'Other IMAP server']])
+  const impHost = h('input', { id: 'imp-host', type: 'text', autocomplete: 'off', spellcheck: false, placeholder: 'imap.example.com' }) as HTMLInputElement
+  const impPort = h('input', { id: 'imp-port', type: 'number', autocomplete: 'off', min: '1', max: '65535' }) as HTMLInputElement
+  const impTls = select('imp-tls', [['implicit', 'SSL/TLS (port 993)'], ['starttls', 'STARTTLS (port 143)']])
+  const impUser = h('input', { id: 'imp-user', type: 'text', autocomplete: 'off', spellcheck: false, placeholder: 'you@gmail.com' }) as HTMLInputElement
+  const impPass = h('input', { id: 'imp-pass', type: 'password', autocomplete: 'off', placeholder: 'App password' }) as HTMLInputElement
+  const gmailGuide = h('div', { className: 'org-import-guide' },
+    h('p', {}, 'Gmail needs an app password. Your Google password will not work.'),
+    h('ol', {},
+      h('li', {}, 'Turn on 2-Step Verification in your Google Account.'),
+      h('li', {}, 'Open myaccount.google.com/apppasswords and create an app password named IRIS.'),
+      h('li', {}, 'Paste the 16 character password here. Spaces do not matter.'),
+      h('li', {}, 'You can delete the app password in Google after the import.')),
+    h('p', { className: 'muted' }, 'All Mail and Starred are skipped, because their mail also lives in real folders. A message in several labels is copied once, into the first folder that holds it.'))
+  const drawProvider = () => {
+    const gmail = provider.value === 'gmail'
+    gmailGuide.hidden = !gmail
+    if (gmail) {
+      impHost.value = GMAIL_PRESET.host
+      impPort.value = String(GMAIL_PRESET.port)
+      impTls.value = GMAIL_PRESET.tls
+    }
+    impHost.disabled = gmail
+    impPort.disabled = gmail
+    impTls.disabled = gmail
+  }
+  provider.onchange = drawProvider
+  const importStart = h('button', { type: 'submit', className: 'btn btn-primary' }, icon('download'), h('span', { className: 'btn-label' }, 'Start import')) as HTMLButtonElement
+  const importForm = h('form', { className: 'org-form' },
+    h('div', { className: 'field' }, h('label', { htmlFor: 'imp-provider' }, 'Source'), provider),
+    h('div', { className: 'field org-grow' }, h('label', { htmlFor: 'imp-host' }, 'IMAP host'), impHost),
+    h('div', { className: 'field' }, h('label', { htmlFor: 'imp-port' }, 'Port'), impPort),
+    h('div', { className: 'field' }, h('label', { htmlFor: 'imp-tls' }, 'Security'), impTls),
+    h('div', { className: 'field org-grow' }, h('label', { htmlFor: 'imp-user' }, 'Username'), impUser),
+    h('div', { className: 'field org-grow' }, h('label', { htmlFor: 'imp-pass' }, 'App password'), impPass),
+    h('div', { className: 'org-submit' }, importStart),
+    importError)
+  let importPoll: number | undefined
+  const drawImportJobs = (jobs: ImportJob[]) => {
+    if (!jobs.length) {
+      importJobsBox.replaceChildren(h('p', { className: 'muted' }, 'No imports yet.'))
+      return
+    }
+    importJobsBox.replaceChildren(...jobs.map((job) => {
+      const bar = h('div', { className: 'org-import-bar', role: 'progressbar', 'aria-valuemin': '0', 'aria-valuemax': '100', 'aria-valuenow': String(importProgressPercent(job)), 'aria-label': 'Import progress' },
+        h('div', { className: 'org-import-fill' }))
+      ;(bar.firstChild as HTMLElement).style.width = `${importProgressPercent(job)}%`
+      const folderRows = job.folders.map((f) => h('li', { className: 'org-row' },
+        icon('folder', 'icon icon-sm'),
+        h('span', { className: 'org-name' },
+          f.status === 'skipped'
+            ? `${f.source_name} (skipped view)`
+            : `${f.source_name} to ${f.target_name}: ${f.imported} imported, ${f.skipped} skipped, ${f.failed} failed of ${f.total}`)))
+      const cancel = importJobActive(job) && !job.cancel_requested
+        ? btn('btn btn-ghost btn-sm', 'Cancel import', 'close', { onclick: async () => {
+            try {
+              await api(`${base}/import/jobs/${encodeURIComponent(job.id)}/cancel`, { method: 'POST', body: '{}' })
+              toast('Cancelling import')
+              await loadImportJobs()
+            } catch (err) { importFail(err) }
+          } })
+        : null
+      return h('div', { className: 'org-import-job' },
+        h('p', {}, `${job.username} at ${job.host}. ${importStatusLine(job)}`),
+        bar,
+        ...(folderRows.length ? [h('ul', { className: 'org-list' }, ...folderRows)] : []),
+        ...(cancel ? [cancel] : []))
+    }))
+  }
+  const loadImportJobs = async () => {
+    try {
+      const { jobs } = await api<{ jobs: ImportJob[] }>(`${base}/import/jobs`)
+      drawImportJobs(jobs)
+      window.clearInterval(importPoll)
+      if (jobs.some(importJobActive)) {
+        importPoll = window.setInterval(() => {
+          if (!importJobsBox.isConnected) { window.clearInterval(importPoll); return }
+          void loadImportJobs()
+        }, 3000)
+      }
+    } catch (err) {
+      if ((err as HttpError).status === 401) { account = null; return renderLogin() }
+      importJobsBox.replaceChildren(errorState('Import history could not load.', () => { void loadImportJobs() }))
+    }
+  }
+  importForm.onsubmit = async (e) => {
+    e.preventDefault()
+    importError.replaceChildren()
+    const restore = busy(importStart, 'Starting...')
+    try {
+      await api(`${base}/import/imap`, {
+        method: 'POST',
+        body: JSON.stringify({
+          host: impHost.value.trim(),
+          port: Number(impPort.value),
+          tls: impTls.value,
+          username: impUser.value.trim(),
+          password: impPass.value,
+        }),
+      })
+      impPass.value = ''
+      restore()
+      toast('Import started')
+      await loadImportJobs()
+    } catch (err) {
+      restore()
+      importFail(err)
+    }
+  }
+  drawProvider()
+  importBody.replaceChildren(
+    h('p', { className: 'muted' }, 'Copy mail from Gmail or another IMAP server into this mailbox. Import runs in the background, skips mail that is already here, and never changes flags on the source. Your app password is used only while the import runs. IRIS does not store it. Import goes to your own mailbox only, not a shared mailbox.'),
+    importForm, gmailGuide, importJobsBox)
+  const importSection = section('Import mail', 'Bring an old mailbox into IRIS.', importBody)
+
   const sigSection = section('Signature', 'Added automatically to new messages. You can still edit or delete it in the composer.',
     sigBox, h('div', { className: 'org-submit' }, sigSave, sigStatus))
 
@@ -2756,7 +3017,7 @@ async function renderOrganize() {
     section('Filters', 'Filters run on the mail server as new mail arrives, even when IRIS is closed. Moves run last; the first matching move wins.', filterList, form),
     section('Contacts', 'People you email often. They show up as suggestions when you type in To, Cc or Bcc.', contactList, contactForm),
     aliasSection, catchAllSection,
-    sigSection)), mobileNav('organize', account?.is_admin === true))
+    sigSection, securitySection, importSection)), mobileNav('organize', account?.is_admin === true))
   folderList.replaceChildren(skeleton(2))
   try {
     const [, f, ct, sg] = await Promise.all([loadOrg(base), api<{ filters: FilterRule[] }>(`${base}/filters`), api<{ contacts: Contact[] }>('/api/v1/contacts?limit=100'),
@@ -2769,6 +3030,7 @@ async function renderOrganize() {
     await loadAliases()
     await loadDomains()
     await loadCatchAll()
+    await loadSecurity()
   } catch (err) {
     if ((err as HttpError).status === 401) { account = null; return renderLogin() }
     folderList.replaceChildren(errorState(orgError(err), () => { void renderOrganize() }))
@@ -3281,7 +3543,7 @@ function renderAccept(purpose: 'invite' | 'password_reset', token: string) {
 type AdminUser = {
   id: string; email: string; display_name: string; role: string; status: string; created_at: string
   mailboxes: { email_address: string; quota_bytes: number; status: string }[]
-  active_sessions: number; last_seen_at: string | null
+  active_sessions: number; last_seen_at: string | null; totp_enabled?: boolean
 }
 type CompanyPeople = { total: number; truncated: boolean; limit: number; offset: number; next_offset: number | null; people: AdminUser[] }
 type SharedMember = { user_id: string; email: string; display_name: string; role: string; status: string; access_role: string }
@@ -3389,6 +3651,8 @@ async function renderAdmin() {
     user_not_active: 'That user is already disabled.',
     user_not_disabled: 'That user is already active.',
     cannot_disable_self: 'You cannot disable your own account.',
+    totp_not_enabled: 'That person does not have two-factor authentication on.',
+    cannot_reset_own_totp: 'You cannot reset your own two-factor authentication here. Use Security in Organize.',
     last_owner: 'That is the last active owner. Make another person owner first.',
     invalid_role: 'That role is not valid. Choose owner, admin or member.',
     forbidden: 'Your role does not allow that. Admins can only create and manage members.',
@@ -3511,6 +3775,11 @@ async function renderAdmin() {
                 [`Enable ${u.email}?`, 'The account can sign in again.', 'Enable user'],
                 `/api/v1/company/people/${encodeURIComponent(u.id)}/enable`, `${u.email} enabled`) })]
               : []),
+          ...(isOwner && u.totp_enabled
+            ? [btn('btn btn-ghost btn-sm', 'Reset 2FA', undefined, { onclick: () => void adminAction(
+              [`Reset two-factor for ${u.email}?`, 'Their authenticator and recovery codes stop working. They are signed out everywhere and sign in with the password alone until they set it up again.', 'Reset 2FA'],
+              `/api/v1/company/people/${encodeURIComponent(u.id)}/totp-reset`, `Two-factor reset for ${u.email}`) })]
+            : []),
           btn('btn btn-ghost btn-sm', 'Quota', undefined, { onclick: () => void editQuota(u) }),
           btn('btn btn-ghost btn-sm', 'Revoke sessions', undefined, { onclick: () => void adminAction(
             [`Revoke sessions for ${u.email}?`, 'The account is signed out everywhere at once.', 'Revoke sessions'],
@@ -4043,6 +4312,149 @@ async function renderAdmin() {
         h('span', { className: 'admin-actions' }, recordsBtn, checkBtn),
         detail)
     })
+    // Backup (Slice C): owner-only download of the IRIS database
+    // and staged restore. The scope warning is part of the section
+    // text so it cannot be missed: mailbox content is in Stalwart,
+    // not in this file.
+    const backupBody = h('div', {})
+    const backupSection = section('Backup', BACKUP_SCOPE_WARNING, backupBody)
+    if (!isOwner) {
+      backupBody.append(h('p', { className: 'muted' }, 'Only the company owner can download a backup or restore one.'))
+    } else {
+      const backupError = h('div', { className: 'form-error', role: 'alert' })
+      const pendingBox = h('div', {})
+      const reportBox = h('div', {})
+      let backupFile: File | null = null
+      let reportOk = false
+      const csrfHeaders = async (): Promise<Record<string, string>> => {
+        if (!csrfCookie()) await fetch('/auth/csrf', { credentials: 'same-origin' }).catch(() => {})
+        return { 'x-csrf-token': csrfCookie() ?? '' }
+      }
+      const backupFetch = async (path: string, init: RequestInit = {}) => {
+        const res = await fetch(path, {
+          credentials: 'same-origin',
+          ...init,
+          headers: { ...(await csrfHeaders()), ...(init.headers as Record<string, string>) },
+        })
+        if (!res.ok) {
+          const body = await res.json().catch(() => ({})) as { error?: string }
+          throw new HttpError(res.status, body.error ?? 'request_failed')
+        }
+        return res
+      }
+      const showBackupError = (err: unknown) => {
+        backupError.replaceChildren(h('span', {}, backupErrorText((err as HttpError).code ?? '')))
+      }
+      const downloadBtn = btn('btn btn-primary btn-sm', 'Download IRIS database backup', undefined, {
+        onclick: async (e: Event) => {
+          const button = e.currentTarget as HTMLButtonElement
+          button.disabled = true
+          backupError.replaceChildren()
+          try {
+            const res = await backupFetch('/api/v1/company/backup/download', { method: 'POST' })
+            const blob = await res.blob()
+            const disposition = res.headers.get('content-disposition') ?? ''
+            const name = disposition.match(/filename="([^"]+)"/)?.[1] ?? 'iris-backup.irisbak'
+            const url = URL.createObjectURL(blob)
+            const link = h('a', { href: url, download: name })
+            document.body.append(link)
+            link.click()
+            link.remove()
+            URL.revokeObjectURL(url)
+            toast('Backup downloaded. Store it like a password, and back up Stalwart separately.')
+          } catch (err) { showBackupError(err) }
+          finally { button.disabled = false }
+        },
+      })
+      const fileInput = h('input', { type: 'file', accept: '.irisbak,application/octet-stream', 'aria-label': 'Backup file to restore' }) as HTMLInputElement
+      const confirmInput = h('input', { type: 'text', autocomplete: 'off', spellcheck: false, placeholder: RESTORE_CONFIRM_WORD, 'aria-label': `Type ${RESTORE_CONFIRM_WORD} to confirm` }) as HTMLInputElement
+      const confirmBtn = btn('btn btn-primary btn-sm', 'Stage restore for next restart', undefined, {
+        onclick: async (e: Event) => {
+          if (!backupFile || !reportOk) return
+          const button = e.currentTarget as HTMLButtonElement
+          button.disabled = true
+          backupError.replaceChildren()
+          try {
+            const res = await backupFetch('/api/v1/company/backup/restore/confirm', {
+              method: 'POST',
+              headers: { 'content-type': 'application/octet-stream', 'x-iris-restore-confirm': confirmInput.value.trim() },
+              body: await backupFile.arrayBuffer(),
+            })
+            const body = await res.json() as { pre_restore_backup: string }
+            toast(`Restore staged. Restart IRIS to apply it. Current database backed up as ${body.pre_restore_backup}.`)
+            if (myRender === renderSeq) void renderAdmin()
+          } catch (err) { showBackupError(err); button.disabled = false }
+        },
+      }) as HTMLButtonElement
+      confirmBtn.disabled = true
+      const refreshConfirm = () => {
+        confirmBtn.disabled = !(reportOk && confirmInput.value.trim() === RESTORE_CONFIRM_WORD)
+      }
+      confirmInput.oninput = refreshConfirm
+      fileInput.onchange = () => {
+        backupFile = fileInput.files?.[0] ?? null
+        reportOk = false
+        reportBox.replaceChildren()
+        refreshConfirm()
+      }
+      const dryRunBtn = btn('btn btn-secondary btn-sm', 'Check backup file (dry run)', undefined, {
+        onclick: async (e: Event) => {
+          if (!backupFile) {
+            backupError.replaceChildren(h('span', {}, 'Pick a .irisbak backup file first.'))
+            return
+          }
+          const button = e.currentTarget as HTMLButtonElement
+          button.disabled = true
+          backupError.replaceChildren()
+          reportOk = false
+          refreshConfirm()
+          try {
+            const res = await backupFetch('/api/v1/company/backup/restore/dry-run', {
+              method: 'POST',
+              headers: { 'content-type': 'application/octet-stream' },
+              body: await backupFile.arrayBuffer(),
+            })
+            const report = await res.json() as RestoreReport
+            reportOk = report.ok === true
+            reportBox.replaceChildren(
+              h('h3', {}, 'Dry-run report'),
+              ...restoreReportLines(report).map((line) => h('p', { className: 'muted' }, line)),
+              h('p', {}, `To stage this restore, type ${RESTORE_CONFIRM_WORD} below. IRIS backs up the current database first. The restore applies on the next restart, not at once.`))
+            refreshConfirm()
+          } catch (err) { showBackupError(err) }
+          finally { button.disabled = false }
+        },
+      })
+      backupBody.append(
+        pendingBox,
+        h('div', { className: 'admin-actions' }, downloadBtn),
+        h('h3', {}, 'Restore from a backup file'),
+        h('p', { className: 'muted' }, 'Pick a backup file, run the dry run, read the report, then confirm. Nothing changes until IRIS restarts.'),
+        h('div', { className: 'field' }, h('label', {}, 'Backup file'), fileInput),
+        h('div', { className: 'admin-actions' }, dryRunBtn),
+        reportBox,
+        h('div', { className: 'field' }, h('label', {}, `Type ${RESTORE_CONFIRM_WORD} to confirm`), confirmInput),
+        h('div', { className: 'admin-actions' }, confirmBtn),
+        backupError)
+      void (async () => {
+        try {
+          const status = await api<BackupStatus>('/api/v1/company/backup/status')
+          if (myRender !== renderSeq || !status.pending_restore) return
+          const pending = status.pending_restore
+          pendingBox.replaceChildren(
+            h('p', {}, `A restore is staged${pending.staged_by ? ` by ${pending.staged_by}` : ''}${pending.staged_at ? ` at ${fmtDate(pending.staged_at)}` : ''}. It applies on the next IRIS restart.`),
+            btn('btn btn-ghost btn-sm', 'Cancel staged restore', undefined, {
+              onclick: async () => {
+                try {
+                  await api('/api/v1/company/backup/restore/pending', { method: 'DELETE' })
+                  toast('Staged restore cancelled.')
+                  if (myRender === renderSeq) void renderAdmin()
+                } catch (err) { showBackupError(err) }
+              },
+            }))
+        } catch (err) { if (myRender === renderSeq) showBackupError(err) }
+      })()
+    }
     body.replaceChildren(title, intro,
       section('People', `${people.total} matching people. ` +
         (isOwner ? 'You are the owner, so you can change roles. The last active owner cannot be demoted or disabled.' : 'Admins can create and manage members. Only the owner can change roles.'),
@@ -4062,6 +4474,7 @@ async function renderAdmin() {
       section('Domains', 'Company domains on this mail server. Add a domain, publish the records at your DNS provider, then check DNS. IRIS only reads public DNS, it never changes your DNS. Publish DKIM records before people send mail from a new domain.',
         domainForm,
         ...(domainBlocks.length ? domainBlocks : [h('p', { className: 'muted' }, 'No domains yet.')])),
+      backupSection,
       h('div', { className: 'admin-stats' },
         stat('People', String(s.users.total)),
         stat('Active people', String(s.users.active)),

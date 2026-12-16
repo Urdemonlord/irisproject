@@ -11,11 +11,12 @@ use axum::{
 };
 use iris_auth as auth;
 use iris_config::limits::{
-    DEFAULT_LIST_LIMIT, MAIL_WATCH_KEEPALIVE_SECS, MAX_ATTACHMENT_BYTES, MAX_COMPOSE_JSON_BYTES,
-    MAX_FAILED_LOGINS, MAX_FAILED_LOGINS_PER_IP, MAX_FAILED_LOGINS_PER_IP_PER_MINUTE,
-    MAX_HTML_BODY_BYTES, MAX_LIST_LIMIT, MAX_PASSWORD_RESET_BODY_BYTES, MAX_PREVIEW_BYTES,
-    MAX_RAW_BYTES, MAX_READS_PER_WINDOW, MAX_SEARCH_QUERY_CHARS,
-    MAX_TRANSACTIONAL_EMAIL_BODY_BYTES, MAX_TURNSTILE_ATTEMPTS_PER_IP, READ_WINDOW_MINUTES,
+    DEFAULT_LIST_LIMIT, MAIL_WATCH_KEEPALIVE_SECS, MAX_ATTACHMENT_BYTES, MAX_BACKUP_UPLOAD_BYTES,
+    MAX_COMPOSE_JSON_BYTES, MAX_FAILED_LOGINS, MAX_FAILED_LOGINS_PER_IP,
+    MAX_FAILED_LOGINS_PER_IP_PER_MINUTE, MAX_HTML_BODY_BYTES, MAX_LIST_LIMIT,
+    MAX_PASSWORD_RESET_BODY_BYTES, MAX_PREVIEW_BYTES, MAX_RAW_BYTES, MAX_READS_PER_WINDOW,
+    MAX_SEARCH_QUERY_CHARS, MAX_TRANSACTIONAL_EMAIL_BODY_BYTES, MAX_TURNSTILE_ATTEMPTS_PER_IP,
+    READ_WINDOW_MINUTES,
 };
 use iris_config::Config;
 use iris_mail::{
@@ -31,6 +32,7 @@ mod admin;
 mod aliases;
 mod apply;
 mod audit;
+mod backup;
 mod cleanup;
 mod company;
 mod compose;
@@ -41,6 +43,7 @@ mod email_address;
 mod filters;
 mod heartbeat;
 mod html_body;
+mod import_imap;
 mod integration_apps;
 mod integration_keys;
 mod linked_mailboxes;
@@ -53,6 +56,7 @@ mod single_instance;
 mod temp;
 mod transactional_email;
 mod turnstile;
+mod two_factor;
 
 pub(crate) struct AppState {
     pool: SqlitePool,
@@ -194,6 +198,9 @@ impl From<MailError> for ApiError {
             MailError::Auth => ApiError(StatusCode::UNAUTHORIZED, "unauthorized"),
             MailError::NotFound => ApiError(StatusCode::NOT_FOUND, "not_found"),
             MailError::NotDraft => ApiError(StatusCode::BAD_REQUEST, "not_a_draft"),
+            MailError::OverQuota => {
+                ApiError(StatusCode::INSUFFICIENT_STORAGE, "mailbox_over_quota")
+            }
             MailError::Rejected(_) => ApiError(StatusCode::UNPROCESSABLE_ENTITY, "send_rejected"),
             MailError::Conflict(_) => ApiError(StatusCode::CONFLICT, "alias_taken"),
             MailError::NotEmpty => ApiError(StatusCode::CONFLICT, "folder_not_empty"),
@@ -234,6 +241,42 @@ async fn main() {
     {
         panic!("SESSION_SECRET must be a random value of at least 32 chars in production");
     }
+    let mut args = std::env::args().skip(1);
+    let first_arg = args.next();
+    // CLI modes run beside a live server, so they take neither the
+    // single-instance lock nor a staged restore: a restore staged
+    // from Admin applies only when the server itself restarts.
+    let cli_mode = matches!(
+        first_arg.as_deref(),
+        Some("integration-key") | Some("cleanup-once")
+    );
+    // Single-instance lock, taken before the pool opens: a second
+    // process must refuse to start (the pending-sends reset assumes
+    // one process), and a staged restore must swap the database
+    // file while no other process holds it. The flock on
+    // `<db>.lock` is held in `_single_instance` for the whole
+    // process; the kernel releases it on exit, so no stale lock.
+    let _single_instance = if cli_mode {
+        None
+    } else {
+        match single_instance::acquire_single_instance_lock(&config.database_url) {
+            Ok(lock) => Some(lock),
+            Err(e) => {
+                eprintln!("refusing to start: {e}");
+                std::process::exit(1);
+            }
+        }
+    };
+    if !cli_mode {
+        match backup::apply_staged_restore(&config.database_url).await {
+            Ok(true) => tracing::warn!("staged restore applied before opening the database"),
+            Ok(false) => {}
+            Err(e) => {
+                eprintln!("refusing to start: {e}");
+                std::process::exit(1);
+            }
+        }
+    }
     let pool = iris_database::init_pool(&config.database_url)
         .await
         .expect("database");
@@ -245,8 +288,6 @@ async fn main() {
         integration_apps::seed_registry(&pool, std::env::var("IRIS_INTEGRATION_APPS").ok())
             .await
             .expect("integration apps registry");
-    let mut args = std::env::args().skip(1);
-    let first_arg = args.next();
     if first_arg.as_deref() == Some("integration-key") {
         let command: Vec<String> = args.collect();
         match integration_keys::run(&pool, &command).await {
@@ -302,29 +343,31 @@ async fn main() {
             }
         }
     }
-    // Single-instance enforcement (Pakem 001 slice 5, B4): the
-    // pending-sends reset assumes one process serves this API, so
-    // a second process must refuse to start before the sweeper
-    // runs. The lock is an flock on `<db>.lock`, held in
-    // `_single_instance` for the whole process; the kernel
-    // releases it when this process exits, so a crash can never
-    // leave a stale lock behind. This sits after the CLI
-    // early-returns on purpose: the retention timer runs
-    // `cleanup-once` while the server is up, and that mode must
-    // not take the lock.
-    let _single_instance = match single_instance::acquire_single_instance_lock(&config.database_url)
-    {
-        Ok(lock) => lock,
-        Err(e) => {
-            eprintln!("refusing to start: {e}");
-            std::process::exit(1);
-        }
-    };
+    // Import jobs from a previous process cannot resume: their
+    // source passwords lived only in that process's memory.
+    import_imap::mark_interrupted(&state).await;
     tokio::spawn(cleanup::run(state.clone()));
     tokio::spawn(pending_sends::run(state.clone()));
 
     let protected = Router::new()
         .route("/api/v1/session", get(session))
+        .route("/api/v1/account/security", get(two_factor::security_status))
+        .route(
+            "/api/v1/account/security/totp/enroll",
+            post(two_factor::enroll),
+        )
+        .route(
+            "/api/v1/account/security/totp/confirm",
+            post(two_factor::confirm),
+        )
+        .route(
+            "/api/v1/account/security/totp/disable",
+            post(two_factor::disable),
+        )
+        .route(
+            "/api/v1/company/people/:user_id/totp-reset",
+            post(two_factor::owner_reset),
+        )
         .route("/api/v1/admin/summary", get(admin::summary))
         .route(
             "/api/v1/company/people",
@@ -382,6 +425,20 @@ async fn main() {
             "/api/v1/company/domains/:domain_id/dns-check",
             post(domains::dns_check),
         )
+        .route("/api/v1/company/backup/status", get(backup::status))
+        .route("/api/v1/company/backup/download", post(backup::download))
+        .route(
+            "/api/v1/company/backup/restore/dry-run",
+            post(backup::dry_run).layer(DefaultBodyLimit::max(MAX_BACKUP_UPLOAD_BYTES)),
+        )
+        .route(
+            "/api/v1/company/backup/restore/confirm",
+            post(backup::confirm).layer(DefaultBodyLimit::max(MAX_BACKUP_UPLOAD_BYTES)),
+        )
+        .route(
+            "/api/v1/company/backup/restore/pending",
+            delete(backup::cancel_pending),
+        )
         .route("/api/v1/admin/audit", get(audit::list))
         .route("/api/v1/admin/users/:id/disable", post(admin::disable_user))
         .route("/api/v1/admin/users/:id/enable", post(admin::enable_user))
@@ -430,6 +487,22 @@ async fn main() {
         .route(
             "/api/v1/domains/:domain/catch-all",
             get(aliases::get_catch_all).put(aliases::set_catch_all),
+        )
+        .route(
+            "/api/v1/mailboxes/:mailbox_id/import/imap",
+            post(import_imap::start),
+        )
+        .route(
+            "/api/v1/mailboxes/:mailbox_id/import/jobs",
+            get(import_imap::list_jobs),
+        )
+        .route(
+            "/api/v1/mailboxes/:mailbox_id/import/jobs/:job_id",
+            get(import_imap::get_job),
+        )
+        .route(
+            "/api/v1/mailboxes/:mailbox_id/import/jobs/:job_id/cancel",
+            post(import_imap::cancel_job),
         )
         .route("/api/v1/mailboxes/:mailbox_id/messages", get(list_messages))
         .route("/api/v1/mailboxes/:mailbox_id/events", get(mailbox_events))
@@ -804,6 +877,13 @@ struct LoginBody {
     /// server only requires it while `TURNSTILE_SECRET_KEY` is set.
     #[serde(default)]
     turnstile_token: Option<String>,
+    /// Second-factor code (TOTP or recovery code). Absent on the
+    /// first attempt; the server answers `totp_required` after the
+    /// password verifies when the account has TOTP enabled, and
+    /// the client retries with the code. Ignored for accounts
+    /// without TOTP. See `two_factor::check_login_factor`.
+    #[serde(default)]
+    totp_code: Option<String>,
 }
 
 /// Peer IP; trust X-Real-IP only when the peer is the local reverse proxy.
@@ -934,6 +1014,12 @@ async fn login(
         Err(e) => return Err(e.into()),
     };
 
+    // Second factor, after the password verified and before any
+    // app password exists: a refused or missing code leaves no
+    // live mail credential behind.
+    let login_factor =
+        two_factor::check_login_factor(&s, &email, &ip, b.totp_code.as_deref()).await?;
+
     // Per-session app password: the user's real password is used once here and never kept.
     let session_expiry = auth::expiry_at();
     let (cred_id, app_secret) = s
@@ -999,7 +1085,13 @@ async fn login(
         audit::LOGIN_SUCCESS,
         Some("user"),
         Some(&user_id),
-        json!({}),
+        match login_factor {
+            two_factor::LoginFactor::None => json!({}),
+            two_factor::LoginFactor::Totp => json!({"second_factor": "totp"}),
+            two_factor::LoginFactor::RecoveryCode => {
+                json!({"second_factor": "recovery_code"})
+            }
+        },
         Some(&ip),
     )
     .await;
@@ -4812,6 +4904,7 @@ mod handler_integration_tests {
                 email: "alice@example.com".into(),
                 password: ["sec", "ret"].concat(),
                 turnstile_token: token.map(str::to_string),
+                totp_code: None,
             }),
         )
         .await

@@ -118,6 +118,11 @@ async fn people_list(
     let ids: Vec<String> = user_rows.iter().map(|r| r.id.clone()).collect();
     let mailbox_rows = admin_db::list_mailboxes_for_users(&s.pool, &ids).await?;
     let session_rows = admin_db::list_active_sessions_for_users(&s.pool, &now, &ids).await?;
+    let totp_enabled: std::collections::HashSet<String> =
+        iris_database::two_factor::list_totp_enabled_for_users(&s.pool, &ids)
+            .await?
+            .into_iter()
+            .collect();
     let mut mailboxes_by_user: HashMap<String, Vec<(String, i64, String)>> = HashMap::new();
     for row in mailbox_rows {
         mailboxes_by_user.entry(row.user_id).or_default().push((
@@ -151,6 +156,7 @@ async fn people_list(
                 })).collect::<Vec<_>>(),
                 "active_sessions": active_sessions,
                 "last_seen_at": last_seen_at,
+                "totp_enabled": totp_enabled.contains(&row.id),
             })
         })
         .collect();

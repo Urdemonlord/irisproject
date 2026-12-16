@@ -129,6 +129,18 @@ pub const MAX_FAILED_LOGINS_PER_IP: i64 = 50;
 /// Only failures count, as before: a successful login proves possession
 /// of the credential and must never lock out a shared-NAT user.
 pub const MAX_FAILED_LOGINS_PER_IP_PER_MINUTE: i64 = 5;
+/// Max failed second-factor code checks per user per 15 minutes
+/// (TOTP and recovery codes at sign-in, enroll confirm, and
+/// disable share one bucket). A 6-digit code has a million values
+/// and three live steps; five guesses per quarter hour keeps a
+/// stolen password from becoming a code oracle. Sign-in code
+/// failures also count in the login buckets above.
+pub const MAX_FAILED_TOTP_CODES: i64 = 5;
+/// Minutes a pending TOTP enroll stays confirmable. The secret is
+/// shown once at enroll; after this the user enrolls again and a
+/// fresh secret replaces the pending one.
+pub const TOTP_ENROLL_TTL_MINUTES: i64 = 10;
+
 /// Max failed Turnstile verifications per client IP per 15 minutes.
 /// Separate from the login buckets: a failed verification never
 /// reaches JMAP, so it never increments them, and without its own cap
@@ -216,10 +228,65 @@ pub const MAX_CONTACT_SEARCH_CHARS: usize = 100;
 
 /// Max mail aliases one user can own across all their mailboxes.
 pub const MAX_ALIASES_PER_USER: i64 = 20;
+
+// --- IMAP import (Slice B) -------------------------------------------------
+// One background job copies mail from a user-supplied IMAP server into
+// the user's own personal mailbox. Every cap below bounds one job, so a
+// hostile or broken source server cannot make IRIS download, buffer or
+// store without bound. A job that hits a cap stops cleanly with
+// `limit_reached` set; running import again resumes past the messages
+// already copied, because dedupe skips them.
+
+/// Max messages one import job examines (imported, skipped and failed
+/// all count). Past this the job stops and says the limit was reached.
+pub const MAX_IMPORT_MESSAGES_PER_JOB: u64 = 10_000;
+/// Max size of one imported message. Bigger messages are skipped and
+/// counted, never buffered. Matches MAX_ATTACHMENT_BYTES: a message
+/// whose attachments IRIS would refuse to download is not imported.
+pub const MAX_IMPORT_MESSAGE_BYTES: u64 = 25_000_000;
+/// Max total imported bytes in one job. Past this the job stops and
+/// says the limit was reached.
+pub const MAX_IMPORT_TOTAL_BYTES: u64 = 500_000_000;
+/// Max source folders one job walks. Extra folders are skipped and
+/// counted in the job error detail, never walked.
+pub const MAX_IMPORT_FOLDERS: usize = 100;
+/// Max import jobs running at once across all users, checked at
+/// job start. Each job holds one outbound connection and streams
+/// messages through memory, so this bounds load on a small
+/// install. It is a load bound, not a security boundary: two
+/// starts racing the check can exceed it briefly. One user gets
+/// at most one active job, hard-enforced by a partial unique
+/// index (migration 023).
+pub const MAX_CONCURRENT_IMPORT_JOBS: i64 = 2;
+/// Max import jobs one user can start per hour. Starting a job makes
+/// IRIS connect to a user-chosen server, so starts are rate limited
+/// even though each job is capped on its own.
+pub const MAX_IMPORT_STARTS_PER_HOUR: i64 = 5;
+/// Seconds to wait for the TCP connect and TLS handshake to the
+/// source server before the job fails as unreachable.
+pub const IMPORT_CONNECT_TIMEOUT_SECS: u64 = 15;
+/// Seconds to wait for one IMAP command response (a message fetch
+/// included) before the job fails as a lost connection.
+pub const IMPORT_READ_TIMEOUT_SECS: u64 = 120;
+/// Messages whose headers one FETCH asks for at a time while walking
+/// a folder. Header batches keep dedupe checks cheap: a duplicate is
+/// skipped without downloading its body.
+pub const IMPORT_HEADER_BATCH: u32 = 100;
 /// Default page size for contact listing.
 pub const DEFAULT_CONTACTS_LIMIT: u32 = 50;
 /// Max page size a client may request for contact listing.
 pub const MAX_CONTACTS_LIMIT: u32 = 100;
+
+// --- Backup and restore (Slice C) ------------------------------------------
+// The owner downloads one container file holding a consistent copy of
+// the IRIS SQLite database plus a manifest, and uploads the same file
+// to restore. The cap bounds the upload body buffered in memory; the
+// IRIS database holds account and company metadata, not mailbox
+// content, so it stays far below this on a small install.
+
+/// Max size of one uploaded backup container. Bigger uploads are
+/// refused with 413 before any validation runs.
+pub const MAX_BACKUP_UPLOAD_BYTES: usize = 256_000_000;
 
 // --- Labels, custom folders and filters ------------------------------------
 
@@ -275,6 +342,8 @@ mod tests {
         assert_eq!(MAX_FAILED_LOGINS_PER_IP, 50);
         assert_eq!(MAX_FAILED_LOGINS_PER_IP_PER_MINUTE, 5);
         assert_eq!(MAX_TURNSTILE_ATTEMPTS_PER_IP, 20);
+        assert_eq!(MAX_FAILED_TOTP_CODES, 5);
+        assert_eq!(TOTP_ENROLL_TTL_MINUTES, 10);
         assert_eq!(MAIL_WATCH_POLL_SECS, 15);
         assert_eq!(MAIL_WATCH_KEEPALIVE_SECS, 30);
         assert_eq!(MAX_READS_PER_WINDOW, 600);
@@ -288,5 +357,15 @@ mod tests {
         assert_eq!(HTML_BODY_TOKEN_TTL_SECS, 120);
         assert_eq!(MAX_PENDING_HTML_BODIES, 512);
         assert_eq!(MAX_ALIASES_PER_USER, 20);
+        assert_eq!(MAX_IMPORT_MESSAGES_PER_JOB, 10_000);
+        assert_eq!(MAX_IMPORT_MESSAGE_BYTES, 25_000_000);
+        assert_eq!(MAX_IMPORT_TOTAL_BYTES, 500_000_000);
+        assert_eq!(MAX_IMPORT_FOLDERS, 100);
+        assert_eq!(MAX_CONCURRENT_IMPORT_JOBS, 2);
+        assert_eq!(MAX_IMPORT_STARTS_PER_HOUR, 5);
+        assert_eq!(IMPORT_CONNECT_TIMEOUT_SECS, 15);
+        assert_eq!(IMPORT_READ_TIMEOUT_SECS, 120);
+        assert_eq!(IMPORT_HEADER_BATCH, 100);
+        assert_eq!(MAX_BACKUP_UPLOAD_BYTES, 256_000_000);
     }
 }

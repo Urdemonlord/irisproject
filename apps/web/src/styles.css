@@ -890,3 +890,12 @@ dialog.confirm h2 { font-family: var(--iris-font-display); font-weight: 800; fon
 }
 
 .admin-role-select { min-width: 7.5rem; }
+
+/* ---------- IMAP import (Organize) ---------- */
+.org-import { display: flex; flex-direction: column; gap: var(--iris-space-3); width: 100%; }
+.org-import-guide { width: 100%; font-size: var(--iris-text-sm); }
+.org-import-guide ol { margin: var(--iris-space-2) 0; padding-left: var(--iris-space-5); display: flex; flex-direction: column; gap: var(--iris-space-1); }
+.org-import-jobs { display: flex; flex-direction: column; gap: var(--iris-space-4); width: 100%; }
+.org-import-job { display: flex; flex-direction: column; gap: var(--iris-space-2); align-items: flex-start; width: 100%; }
+.org-import-bar { width: 100%; height: 10px; border: 1.5px solid var(--iris-ink); border-radius: var(--iris-radius-1); background: var(--iris-cream); overflow: hidden; }
+.org-import-fill { height: 100%; background: var(--iris-ink); transition: width 0.3s ease; }

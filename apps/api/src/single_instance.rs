@@ -60,15 +60,14 @@ impl fmt::Display for SingleInstanceError {
     }
 }
 
-/// The lock file for a `sqlite:` database URL: the database path
-/// with `.lock` appended, in the same directory.
+/// The database file path for a `sqlite:` database URL.
 ///
 /// Accepted forms: `sqlite:iris.db`, `sqlite://rel/path.db`,
 /// `sqlite:///abs/path.db?mode=rwc` (query and fragment are
-/// ignored). An in-memory database has no file to lock, so it is
-/// refused: single-instance enforcement needs a file-backed
-/// `DATABASE_URL`.
-pub fn lock_path_for_database_url(database_url: &str) -> Result<PathBuf, SingleInstanceError> {
+/// ignored). An in-memory database has no file, so it is refused.
+/// Backup staging and the single-instance lock both derive their
+/// sibling file paths from this, never from client input.
+pub fn database_path_for_url(database_url: &str) -> Result<PathBuf, SingleInstanceError> {
     let rest = database_url.strip_prefix("sqlite:").ok_or_else(|| {
         SingleInstanceError::Unusable(format!(
             "unsupported database URL (expected sqlite:...): {database_url}"
@@ -78,10 +77,16 @@ pub fn lock_path_for_database_url(database_url: &str) -> Result<PathBuf, SingleI
     let path_part = rest.split(['?', '#']).next().unwrap_or("");
     if path_part.is_empty() || path_part == ":memory:" {
         return Err(SingleInstanceError::Unusable(
-            "in-memory database has no lock file; single-instance enforcement needs a file-backed DATABASE_URL".to_string(),
+            "in-memory database has no file; a file-backed DATABASE_URL is required".to_string(),
         ));
     }
-    let mut lock = PathBuf::from(path_part).into_os_string();
+    Ok(PathBuf::from(path_part))
+}
+
+/// The lock file for a `sqlite:` database URL: the database path
+/// with `.lock` appended, in the same directory.
+pub fn lock_path_for_database_url(database_url: &str) -> Result<PathBuf, SingleInstanceError> {
+    let mut lock = database_path_for_url(database_url)?.into_os_string();
     lock.push(".lock");
     Ok(PathBuf::from(lock))
 }
