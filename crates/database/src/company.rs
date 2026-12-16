@@ -154,6 +154,9 @@ pub struct InviteRow {
     pub purpose: String,
     pub expires_at: String,
     pub used_at: Option<String>,
+    pub created_by: Option<String>,
+    pub password_written_at: Option<String>,
+    pub completed_at: Option<String>,
     pub email: String,
     pub role: String,
     pub status: String,
@@ -168,7 +171,7 @@ pub async fn load_invite_by_hash(
     token_hash: &str,
 ) -> Result<Option<InviteRow>, SqlxError> {
     sqlx::query_as(
-        "SELECT i.id, i.user_id, i.purpose, i.expires_at, i.used_at, \
+        "SELECT i.id, i.user_id, i.purpose, i.expires_at, i.used_at, i.created_by, i.password_written_at, i.completed_at, \
                 u.email, u.role, u.status, \
                 m.id AS mailbox_id, m.mail_server_account_id \
          FROM account_invites i \
@@ -200,6 +203,46 @@ pub async fn consume_token_tx(
     .bind(id)
     .bind(now)
     .execute(&mut **tx)
+    .await?;
+    Ok(done.rows_affected() > 0)
+}
+
+/// Kill every live token of a user, in the caller's transaction.
+/// A role change calls this so a link issued under the old role
+/// cannot be accepted under the new one.
+pub async fn invalidate_live_tokens_tx(
+    tx: &mut SqliteTx<'_>,
+    user_id: &str,
+    now: &str,
+) -> Result<u64, SqlxError> {
+    let done = sqlx::query(
+        "UPDATE account_invites SET used_at = ? \
+         WHERE user_id = ? AND used_at IS NULL",
+    )
+    .bind(now)
+    .bind(user_id)
+    .execute(&mut **tx)
+    .await?;
+    Ok(done.rows_affected())
+}
+
+/// Record that the Stalwart password write succeeded for a claimed
+/// token. From here a retry finishes the IRIS side only and never
+/// writes another password.
+pub async fn mark_password_written(
+    pool: &SqlitePool,
+    id: &str,
+    claim_at: &str,
+    now: &str,
+) -> Result<bool, SqlxError> {
+    let done = sqlx::query(
+        "UPDATE account_invites SET password_written_at = ? \
+         WHERE id = ? AND used_at = ? AND password_written_at IS NULL",
+    )
+    .bind(now)
+    .bind(id)
+    .bind(claim_at)
+    .execute(pool)
     .await?;
     Ok(done.rows_affected() > 0)
 }

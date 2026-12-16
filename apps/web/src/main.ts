@@ -3244,9 +3244,13 @@ function renderAccept(purpose: 'invite' | 'password_reset', token: string) {
       const path = isInvite ? '/api/v1/auth/invite/accept' : '/api/v1/auth/password-reset/accept'
       await api(path, { method: 'POST', body: JSON.stringify({ token, password: password.value }) })
       // Drop the token from the address bar before moving on.
-      history.replaceState(null, '', location.pathname)
+      // Clear any cached account and move the hash without firing
+      // hashchange: setting location.hash would queue route(),
+      // which reuses the previous account and replaces this
+      // sign-in page with its mailbox.
+      account = null
+      history.replaceState(null, '', `${location.pathname}#/`)
       toast(isInvite ? 'Password set. Sign in with your company email.' : 'Password reset. Sign in again.')
-      location.hash = '#/'
       renderLogin()
     } catch (err) {
       const code = (err as HttpError).code
@@ -3428,7 +3432,12 @@ async function renderAdmin() {
     }
     const inviteLink = (token: string) => `${location.origin}${location.pathname}#/invite?token=${encodeURIComponent(token)}`
     const resetLink = (token: string) => `${location.origin}${location.pathname}#/reset-password?token=${encodeURIComponent(token)}`
+    // Single-flight per person: overlapping issuance can display
+    // a link the later request already invalidated.
+    const issuingLinks = new Set<string>()
     const issueLink = async (u: AdminUser, kind: 'invite' | 'reset') => {
+      if (issuingLinks.has(u.id)) return
+      issuingLinks.add(u.id)
       try {
         if (kind === 'invite') {
           const r = await api<{ invite_token: string; invite_expires_at: string }>(`/api/v1/company/people/${encodeURIComponent(u.id)}/invite`, { method: 'POST' })
@@ -3438,7 +3447,7 @@ async function renderAdmin() {
           const r = await api<{ reset_token: string; reset_expires_at: string }>(`/api/v1/company/people/${encodeURIComponent(u.id)}/password-reset`, { method: 'POST' })
           showLink(`Password reset link for ${u.email}.`, resetLink(r.reset_token), r.reset_expires_at)
         }
-      } catch (err) { toast(adminError(err)) }
+      } catch (err) { toast(adminError(err)) } finally { issuingLinks.delete(u.id) }
     }
     const editQuota = async (u: AdminUser) => {
       // mailboxes[0] is the primary (oldest) mailbox, the one the
@@ -3744,7 +3753,7 @@ async function renderAdmin() {
     const personEmail = h('input', { id: 'person-email', type: 'email', autocomplete: 'off', spellcheck: false, placeholder: 'name@company.id' }) as HTMLInputElement
     const personRole = h('select', { id: 'person-role', className: 'org-select' },
       ...(isOwner ? ['member', 'admin', 'owner'] : ['member']).map((r) => h('option', { value: r }, r))) as HTMLSelectElement
-    const personQuota = h('input', { id: 'person-quota', type: 'number', min: '0.1', max: '10240', step: '0.5', value: '1', autocomplete: 'off' }) as HTMLInputElement
+    const personQuota = h('input', { id: 'person-quota', type: 'number', min: '0.1', max: '10240', step: 'any', value: '1', autocomplete: 'off' }) as HTMLInputElement
     const personError = h('div', { className: 'form-error', role: 'alert' })
     const personForm = h('form', { className: 'org-form' },
       h('div', { className: 'field' }, h('label', { htmlFor: 'person-name' }, 'Name'), personName),

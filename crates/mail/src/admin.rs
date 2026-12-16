@@ -394,13 +394,16 @@ impl AdminClient {
         .await
     }
 
-    /// Sets the disk quota (`quotas.maxDiskQuota`, bytes).
+    /// Sets the disk quota (`quotas.maxDiskQuota`, bytes). The
+    /// JSON Pointer patch key changes only that entry; patching
+    /// the whole `quotas` map would drop every other per-account
+    /// limit an operator set.
     pub async fn set_account_quota(
         &self,
         account_id: &str,
         quota_bytes: i64,
     ) -> Result<(), MailError> {
-        self.update_account(account_id, json!({"quotas": {"maxDiskQuota": quota_bytes}}))
+        self.update_account(account_id, json!({"quotas/maxDiskQuota": quota_bytes}))
             .await
     }
 
@@ -459,6 +462,7 @@ impl AdminClient {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::sync::{Arc, Mutex};
     use std::time::Duration;
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
     use tokio::net::TcpListener;
@@ -694,6 +698,79 @@ mod tests {
             client.set_account_quota("acct-1", 2048).await,
             Err(MailError::Protocol(_))
         ));
+    }
+
+    /// Fake admin server that records request bodies.
+    async fn capturing_admin_server(body: String) -> (String, Arc<Mutex<Vec<Value>>>) {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let base_url = format!("http://{}", listener.local_addr().unwrap());
+        let seen = Arc::new(Mutex::new(Vec::new()));
+        let seen_task = seen.clone();
+        tokio::spawn(async move {
+            loop {
+                let Ok(Ok((mut stream, _))) =
+                    timeout(Duration::from_secs(5), listener.accept()).await
+                else {
+                    return;
+                };
+                let mut bytes = Vec::new();
+                let mut chunk = [0u8; 4096];
+                let mut expected: Option<usize> = None;
+                while let Ok(n) = stream.read(&mut chunk).await {
+                    if n == 0 {
+                        break;
+                    }
+                    bytes.extend_from_slice(&chunk[..n]);
+                    if expected.is_none() {
+                        if let Some(end) = bytes.windows(4).position(|w| w == b"\r\n\r\n") {
+                            let headers = String::from_utf8_lossy(&bytes[..end]);
+                            let length = headers
+                                .lines()
+                                .find_map(|line| {
+                                    let (name, value) = line.split_once(':')?;
+                                    name.eq_ignore_ascii_case("content-length")
+                                        .then(|| value.trim().parse::<usize>().ok())
+                                        .flatten()
+                                })
+                                .unwrap_or(0);
+                            expected = Some(end + 4 + length);
+                        }
+                    }
+                    if expected.is_some_and(|end| bytes.len() >= end) {
+                        break;
+                    }
+                }
+                if let Some(end) = bytes.windows(4).position(|w| w == b"\r\n\r\n") {
+                    if let Ok(v) = serde_json::from_slice::<Value>(&bytes[end + 4..]) {
+                        seen_task.lock().unwrap().push(v);
+                    }
+                }
+                let response = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                    body.len(), body
+                );
+                let _ = stream.write_all(response.as_bytes()).await;
+                let _ = stream.flush().await;
+            }
+        });
+        (base_url, seen)
+    }
+
+    #[tokio::test]
+    async fn set_quota_patches_only_max_disk_quota() {
+        let (base, seen) = capturing_admin_server(account_set_response(
+            json!({"updated": {"acct-1": {}}, "notUpdated": {}}),
+        ))
+        .await;
+        let client = AdminClient::new(base, "admin".into(), "secret".into());
+        client.set_account_quota("acct-1", 2048).await.unwrap();
+        let seen = seen.lock().unwrap();
+        let patch = &seen[0]["methodCalls"][0][1]["update"]["acct-1"];
+        assert_eq!(
+            patch,
+            &json!({"quotas/maxDiskQuota": 2048}),
+            "quota patch must not replace the whole quotas map"
+        );
     }
 
     #[tokio::test]

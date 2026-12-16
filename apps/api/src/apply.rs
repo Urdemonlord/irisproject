@@ -2781,6 +2781,10 @@ pub(crate) async fn set_company_role(
         }
         return Err(ApiError(StatusCode::CONFLICT, "role_changed"));
     }
+    // A live invite/reset link was issued under the old role. Kill
+    // it in the same transaction so it cannot be accepted under
+    // the new role; the owner or an admin reissues if still needed.
+    iris_database::company::invalidate_live_tokens_tx(&mut tx, id, &now).await?;
     audit::record_tx(
         &mut tx,
         Some(&actor.user_id),

@@ -620,9 +620,16 @@ async fn record_accept_failure(s: &AppState, ip: &str) {
 }
 
 /// Claim a token inside one write transaction, rechecking the
-/// user's fresh status there: a user disabled (or activated) after
-/// the snapshot load must not complete the accept. False means the
-/// token was not consumed.
+/// user's fresh status and the issuer's authority there: a user
+/// disabled (or activated) after the snapshot load must not
+/// complete the accept, and a link an admin issued for a member
+/// must die when that member has since become an admin or owner,
+/// so the admin holding the raw token cannot take over a peer.
+/// The issuer must still be active and allowed to act on the
+/// target's current role. False means the token was not consumed;
+/// the transaction is rolled back before returning so the caller
+/// can record the failure on another connection without waiting
+/// on this write lock.
 async fn claim_accept_token(
     s: &AppState,
     invite: &company_db::InviteRow,
@@ -636,23 +643,97 @@ async fn claim_accept_token(
     } else {
         "active"
     };
-    if !matches!(fresh, Some((_, ref status, _)) if status == want_status) {
+    let issuer_ok = match &invite.created_by {
+        Some(issuer_id) => {
+            let issuer = admin_db::load_user_status_tx(&mut tx, issuer_id).await?;
+            matches!(
+                (issuer, &fresh),
+                (Some((_, ref i_status, ref i_role)), Some((_, _, ref t_role)))
+                    if i_status == "active" && may_act_on(i_role, t_role)
+            )
+        }
+        None => false,
+    };
+    if !issuer_ok || !matches!(fresh, Some((_, ref status, _)) if status == want_status) {
+        tx.rollback().await?;
         return Ok(false);
     }
     if !company_db::consume_token_tx(&mut tx, &invite.id, claim_at).await? {
+        tx.rollback().await?;
         return Ok(false);
     }
     tx.commit().await?;
     Ok(true)
 }
 
+/// Finish the IRIS side of an accept whose password is already
+/// written to Stalwart: activation or session revoke, audit, and
+/// the completed marker commit together. Returns whether the
+/// user's status still matched the purpose. Safe to retry after a
+/// transient failure; the password is never written here.
+async fn complete_accept(
+    s: &AppState,
+    invite: &company_db::InviteRow,
+    purpose: &str,
+    ip: &str,
+) -> Result<bool, ApiError> {
+    let now = auth::now();
+    let mut tx = s.pool.begin_with("BEGIN IMMEDIATE").await?;
+    // The password is already written to Stalwart and cannot be
+    // rolled back. If the status flipped during that write, say so
+    // instead of claiming success: do not activate a non-pending
+    // user, always revoke sessions on reset, and audit the flip.
+    let status_ok = if purpose == "invite" {
+        let activated = company_db::activate_pending_tx(&mut tx, &invite.user_id, &now).await?;
+        if activated {
+            true
+        } else {
+            let fresh = admin_db::load_user_status_tx(&mut tx, &invite.user_id).await?;
+            matches!(fresh, Some((_, ref status, _)) if status == "active")
+        }
+    } else {
+        company_db::revoke_sessions_tx(&mut tx, &invite.user_id, &now).await?;
+        let fresh = admin_db::load_user_status_tx(&mut tx, &invite.user_id).await?;
+        matches!(fresh, Some((_, ref status, _)) if status == "active")
+    };
+    audit::record_tx(
+        &mut tx,
+        Some(&invite.user_id),
+        &invite.email,
+        if purpose == "invite" {
+            audit::COMPANY_INVITE_ACCEPT
+        } else {
+            audit::COMPANY_PASSWORD_RESET_ACCEPT
+        },
+        Some("user"),
+        Some(&invite.user_id),
+        json!({"email": invite.email, "status_ok": status_ok}),
+        Some(ip),
+    )
+    .await?;
+    if status_ok {
+        sqlx::query(
+            "UPDATE account_invites SET completed_at = ? \
+             WHERE id = ? AND completed_at IS NULL",
+        )
+        .bind(&now)
+        .bind(&invite.id)
+        .execute(&mut *tx)
+        .await?;
+    }
+    tx.commit().await?;
+    Ok(status_ok)
+}
+
 /// Shared accept flow for invite and password reset. The token is
 /// claimed (consumed) before the Stalwart password write, so a
 /// racing second accept can never overwrite the winner's password.
 /// If the Stalwart write fails, the claim is released and the same
-/// link can be retried; a crash in between burns the token and the
-/// admin reissues. Wrong, expired, used, and wrong-purpose tokens
-/// all answer the same 400 `invalid_token`.
+/// link can be retried. Once the write succeeds the token records
+/// `password_written_at`; if finishing the IRIS side then fails,
+/// the same link retries only that finish and never writes another
+/// password. Wrong, expired, used, and wrong-purpose tokens all
+/// answer the same 400 `invalid_token`.
 async fn accept(
     s: &AppState,
     peer: SocketAddr,
@@ -671,72 +752,74 @@ async fn accept(
     }
     let invite = company_db::load_invite_by_hash(&s.pool, &auth::hash_token(&body.token)).await?;
     let now = auth::now();
+    // A token whose password write already succeeded but whose
+    // IRIS finish failed stays usable for that finish only, even
+    // past expiry. A completed token is dead like any used token.
+    let recovering = invite
+        .as_ref()
+        .is_some_and(|i| i.password_written_at.is_some() && i.completed_at.is_none());
     let Some(invite) = invite.filter(|i| {
         i.purpose == purpose
-            && i.used_at.is_none()
-            && i.expires_at > now
-            && ((purpose == "invite" && i.status == "pending")
-                || (purpose == "password_reset" && i.status == "active"))
             && i.mail_server_account_id.is_some()
+            && i.completed_at.is_none()
+            && (recovering
+                || (i.used_at.is_none()
+                    && i.expires_at > now
+                    && ((purpose == "invite" && i.status == "pending")
+                        || (purpose == "password_reset" && i.status == "active"))))
     }) else {
         record_accept_failure(s, &ip).await;
         return Err(ApiError(StatusCode::BAD_REQUEST, "invalid_token"));
     };
     let account_id = invite.mail_server_account_id.clone().unwrap_or_default();
-    let client = admin_client(s)?;
-
-    // Claim the token first: exactly one accept can pass here.
-    let claim_at = auth::now();
-    if !claim_accept_token(s, &invite, purpose, &claim_at).await? {
-        record_accept_failure(s, &ip).await;
-        return Err(ApiError(StatusCode::BAD_REQUEST, "invalid_token"));
+    if !recovering {
+        let client = admin_client(s)?;
+        // Claim the token first: exactly one accept can pass here.
+        let claim_at = auth::now();
+        if !claim_accept_token(s, &invite, purpose, &claim_at).await? {
+            record_accept_failure(s, &ip).await;
+            return Err(ApiError(StatusCode::BAD_REQUEST, "invalid_token"));
+        }
+        if let Err(e) = client
+            .set_account_password(&account_id, &body.password)
+            .await
+        {
+            // Release the claim so the same link can be retried once
+            // the mail server is back. Conditional on our claim stamp,
+            // so a superseding token is never resurrected.
+            let _ = sqlx::query(
+                "UPDATE account_invites SET used_at = NULL WHERE id = ? AND used_at = ?",
+            )
+            .bind(&invite.id)
+            .bind(&claim_at)
+            .execute(&s.pool)
+            .await;
+            return Err(e.into());
+        }
+        // Persist the recovery state before finishing. A few
+        // attempts cover a transient database error; if every one
+        // fails the finish below still runs, and only a failure
+        // there too leaves the admin to reissue.
+        for _ in 0..3 {
+            if company_db::mark_password_written(&s.pool, &invite.id, &claim_at, &auth::now())
+                .await
+                .is_ok()
+            {
+                break;
+            }
+        }
     }
-    if let Err(e) = client
-        .set_account_password(&account_id, &body.password)
-        .await
-    {
-        // Release the claim so the same link can be retried once
-        // the mail server is back. Conditional on our claim stamp,
-        // so a superseding token is never resurrected.
-        let _ =
-            sqlx::query("UPDATE account_invites SET used_at = NULL WHERE id = ? AND used_at = ?")
-                .bind(&invite.id)
-                .bind(&claim_at)
-                .execute(&s.pool)
-                .await;
-        return Err(e.into());
-    }
 
-    let now = auth::now();
-    let mut tx = s.pool.begin_with("BEGIN IMMEDIATE").await?;
-    // The password is already written to Stalwart and cannot be
-    // rolled back. If the status flipped during that write, say so
-    // instead of claiming success: do not activate a non-pending
-    // user, always revoke sessions on reset, and audit the flip.
-    let status_ok = if purpose == "invite" {
-        company_db::activate_pending_tx(&mut tx, &invite.user_id, &now).await?
-    } else {
-        company_db::revoke_sessions_tx(&mut tx, &invite.user_id, &now).await?;
-        let fresh = admin_db::load_user_status_tx(&mut tx, &invite.user_id).await?;
-        matches!(fresh, Some((_, ref status, _)) if status == "active")
-    };
-    audit::record_tx(
-        &mut tx,
-        Some(&invite.user_id),
-        &invite.email,
-        if purpose == "invite" {
-            audit::COMPANY_INVITE_ACCEPT
-        } else {
-            audit::COMPANY_PASSWORD_RESET_ACCEPT
-        },
-        Some("user"),
-        Some(&invite.user_id),
-        json!({"email": invite.email, "status_ok": status_ok}),
-        Some(&ip),
-    )
-    .await?;
-    tx.commit().await?;
-    if !status_ok {
+    // Finish the IRIS side, retrying transient database failures.
+    // On a recovery retry this is the only step that runs.
+    let mut completion = complete_accept(s, &invite, purpose, &ip).await;
+    for _ in 0..2 {
+        if completion.is_ok() {
+            break;
+        }
+        completion = complete_accept(s, &invite, purpose, &ip).await;
+    }
+    if !completion? {
         let conflict = if purpose == "invite" {
             "user_not_pending"
         } else {
@@ -922,7 +1005,13 @@ mod tests {
                                 for (id, patch) in update {
                                     if let Some(acct) = st.accounts.get_mut(id) {
                                         for (k, v) in patch.as_object().unwrap() {
-                                            acct[k] = v.clone();
+                                            // JSON Pointer patch key, as
+                                            // x:Account/set applies it.
+                                            if let Some((head, tail)) = k.split_once('/') {
+                                                acct[head][tail] = v.clone();
+                                            } else {
+                                                acct[k] = v.clone();
+                                            }
                                         }
                                     }
                                 }
@@ -1717,5 +1806,134 @@ mod tests {
         .await
         .unwrap();
         assert_eq!(resp.status(), StatusCode::OK, "released token must retry");
+    }
+
+    #[tokio::test]
+    async fn admin_link_dies_when_target_promoted_before_accept() {
+        let fake = fake_mgmt().await;
+        let s = test_state(&fake).await;
+        {
+            let mut st = fake.state.lock().unwrap();
+            st.accounts.insert(
+                "acct-u-member".into(),
+                json!({"credentials": {"0": {"@type": "Password", "secret": "member-old-pass"}}}),
+            );
+        }
+        let resp = issue_password_reset(
+            State(s.clone()),
+            Extension(admin()),
+            Path("u-member".into()),
+        )
+        .await
+        .unwrap();
+        let token = body_json(resp).await["reset_token"]
+            .as_str()
+            .unwrap()
+            .to_string();
+        // Promotion by direct write bypasses role-change token
+        // invalidation; the accept claim itself must refuse.
+        sqlx::query("UPDATE app_users SET role = 'admin' WHERE id = 'u-member'")
+            .execute(&s.pool)
+            .await
+            .unwrap();
+        let err = accept_password_reset(
+            State(s.clone()),
+            peer(),
+            HeaderMap::new(),
+            Json(AcceptBody {
+                token: token.clone(),
+                password: "attacker chosen pass".into(),
+            }),
+        )
+        .await
+        .unwrap_err();
+        assert_eq!((err.0, err.1), (StatusCode::BAD_REQUEST, "invalid_token"));
+        {
+            let st = fake.state.lock().unwrap();
+            assert_eq!(
+                st.accounts["acct-u-member"]["credentials"]["0"]["secret"], "member-old-pass",
+                "admin must not take over a peer admin through a stale link"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn accept_recovers_after_completion_failure_without_rewriting_password() {
+        let fake = fake_mgmt().await;
+        let s = test_state(&fake).await;
+        let created = create_alice(&s).await;
+        let token = created["invite_token"].as_str().unwrap().to_string();
+        let user_id = created["id"].as_str().unwrap().to_string();
+        // Force the completion transaction to fail after the
+        // Stalwart password write: audit insert aborts.
+        sqlx::query(
+            "CREATE TRIGGER fail_invite_audit BEFORE INSERT ON audit_events \
+             WHEN NEW.action = 'company.invite_accept' \
+             BEGIN SELECT RAISE(ABORT, 'forced'); END",
+        )
+        .execute(&s.pool)
+        .await
+        .unwrap();
+        let err = accept_invite(
+            State(s.clone()),
+            peer(),
+            HeaderMap::new(),
+            Json(AcceptBody {
+                token: token.clone(),
+                password: "first chosen pass".into(),
+            }),
+        )
+        .await
+        .unwrap_err();
+        assert_eq!(err.0, StatusCode::INTERNAL_SERVER_ERROR);
+        let person = company_db::load_person(&s.pool, &user_id)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(person.status, "pending", "finish rolled back");
+
+        sqlx::query("DROP TRIGGER fail_invite_audit")
+            .execute(&s.pool)
+            .await
+            .unwrap();
+        // Retry with a different password: only the IRIS finish
+        // runs, the first password stands.
+        let resp = accept_invite(
+            State(s.clone()),
+            peer(),
+            HeaderMap::new(),
+            Json(AcceptBody {
+                token: token.clone(),
+                password: "second chosen pass".into(),
+            }),
+        )
+        .await
+        .unwrap();
+        assert_eq!(resp.status(), StatusCode::OK, "recovery retry must finish");
+        let person = company_db::load_person(&s.pool, &user_id)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(person.status, "active");
+        {
+            let st = fake.state.lock().unwrap();
+            assert_eq!(
+                st.accounts["acct-alice"]["credentials"]["0"]["secret"], "first chosen pass",
+                "recovery must not write another password"
+            );
+        }
+        // Completed link is dead again.
+        let err = accept_invite(
+            State(s.clone()),
+            peer(),
+            HeaderMap::new(),
+            Json(AcceptBody {
+                token,
+                password: "third chosen pass".into(),
+            }),
+        )
+        .await
+        .unwrap_err();
+        assert_eq!(err.1, "invalid_token");
     }
 }
