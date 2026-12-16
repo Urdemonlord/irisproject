@@ -1495,8 +1495,29 @@ fn parse_fetch_headers(
     response: &[u8],
     cancel_signal: Option<Arc<CancelSignal>>,
 ) -> Result<Vec<MessageMeta>, ImapError> {
-    let mut metas = Vec::new();
+    let mut metas: Vec<MessageMeta> = Vec::new();
+    // Unsolicited flag updates are legal during FETCH (RFC 3501
+    // section 5.2): the server may report a concurrent flag
+    // change for any message in the folder, including one outside
+    // the requested range. A FLAGS-only entry is that
+    // notification, not a requested header record, so it never
+    // counts against the batch range or size the caller bounded.
+    // When it names a message already in the batch, its flags are
+    // the fresher ones and replace the record's.
+    let mut flag_updates: Vec<(u32, Vec<String>)> = Vec::new();
     for (seq, items) in parse_fetch_items(response, cancel_signal)? {
+        if !items.is_empty()
+            && items
+                .iter()
+                .all(|(key, value)| key == "FLAGS" && matches!(value, FetchValue::Flags(_)))
+        {
+            for (_, value) in items {
+                if let FetchValue::Flags(flags) = value {
+                    flag_updates.push((seq, flags));
+                }
+            }
+            continue;
+        }
         let mut meta = MessageMeta {
             seq,
             uid: None,
@@ -1522,6 +1543,11 @@ fn parse_fetch_headers(
             }
         }
         metas.push(meta);
+    }
+    for (seq, flags) in flag_updates {
+        if let Some(meta) = metas.iter_mut().find(|m| m.seq == seq) {
+            meta.flags = flags;
+        }
     }
     metas.sort_by_key(|m| m.seq);
     Ok(metas)
@@ -2018,6 +2044,35 @@ mod tests {
                 "hostile parse must be a clean protocol error: {result:?}"
             );
         }
+    }
+
+    #[test]
+    fn unsolicited_flag_updates_do_not_fail_the_header_batch() {
+        // Batch 1:2 plus a legal unsolicited flag update for
+        // message 3, outside the requested range, and one for
+        // message 1 with fresher flags. The records import; the
+        // notifications do not count as extra records.
+        let header = "Message-ID: <one@example.com>\r\n\r\n";
+        // read_response joins literal markers with single
+        // newlines before the parser sees them.
+        let response = format!(
+            "* 1 FETCH (UID 11 RFC822.SIZE 512 FLAGS () BODY[HEADER.FIELDS (MESSAGE-ID)] {{{}}}\n{header}\n)\n\
+             * 3 FETCH (FLAGS (\\Seen))\n\
+             * 2 FETCH (UID 12 RFC822.SIZE 900 FLAGS () BODY[HEADER.FIELDS (MESSAGE-ID)] {{2}}\n\r\n\n)\n\
+             * 1 FETCH (FLAGS (\\Flagged))\na001 OK done\n",
+            header.len()
+        );
+        let metas = parse_fetch_headers(response.as_bytes(), None).unwrap();
+        assert_eq!(metas.len(), 2);
+        assert_eq!(metas[0].seq, 1);
+        assert_eq!(metas[0].flags, vec!["\\Flagged".to_string()]);
+        assert_eq!(metas[1].seq, 2);
+        // A FLAGS entry carrying anything else is a record again
+        // and stays subject to the caller's range guard.
+        let metas = parse_fetch_headers(b"* 9 FETCH (UID 99 FLAGS (\\Seen))\na001 OK done\n", None)
+            .unwrap();
+        assert_eq!(metas.len(), 1);
+        assert_eq!(metas[0].seq, 9);
     }
 
     #[test]

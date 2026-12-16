@@ -128,16 +128,27 @@ pub async fn activate_tx(
     Ok(done.rows_affected() > 0)
 }
 
-/// Claim one TOTP step for an active enrollment. True only for
-/// the caller that moves `last_used_step` forward to `step`;
-/// a replay of the same or an older step claims nothing.
-pub async fn claim_step(pool: &SqlitePool, user_id: &str, step: i64) -> Result<bool, SqlxError> {
+/// Claim one TOTP step for the active enrollment that verified
+/// the code, named by its sealed secret. True only for the
+/// caller that moves that enrollment's `last_used_step` forward
+/// to `step`; a replay of the same or an older step claims
+/// nothing, and a claim verified against an enrollment that has
+/// since been replaced claims nothing on the replacement, whose
+/// own next code must still work.
+pub async fn claim_step(
+    pool: &SqlitePool,
+    user_id: &str,
+    secret_sealed: &str,
+    step: i64,
+) -> Result<bool, SqlxError> {
     let done = sqlx::query(
         "UPDATE user_totp SET last_used_step = ? \
-         WHERE user_id = ? AND status = 'active' AND last_used_step < ?",
+         WHERE user_id = ? AND status = 'active' AND secret_sealed = ? \
+           AND last_used_step < ?",
     )
     .bind(step)
     .bind(user_id)
+    .bind(secret_sealed)
     .bind(step)
     .execute(pool)
     .await?;
@@ -191,6 +202,47 @@ pub async fn consume_recovery_code(
     .bind(user_id)
     .bind(code_hash)
     .execute(pool)
+    .await?;
+    Ok(done.rows_affected() > 0)
+}
+
+/// Whether an unused recovery code with this hash exists, without
+/// spending it. Owner reset checks first and consumes inside the
+/// reset transaction, so a reset that fails (missing target,
+/// target already reset) does not burn the owner's code.
+pub async fn recovery_code_exists(
+    pool: &SqlitePool,
+    user_id: &str,
+    code_hash: &str,
+) -> Result<bool, SqlxError> {
+    let found: i64 = sqlx::query_scalar(
+        "SELECT COUNT(*) FROM totp_recovery_codes \
+         WHERE user_id = ? AND code_hash = ? AND used_at IS NULL",
+    )
+    .bind(user_id)
+    .bind(code_hash)
+    .fetch_one(pool)
+    .await?;
+    Ok(found > 0)
+}
+
+/// Consume one recovery code inside an open write transaction, so
+/// the spend commits only with the work it authorized. Same
+/// conditional flip as `consume_recovery_code`.
+pub async fn consume_recovery_code_tx(
+    tx: &mut SqliteTx<'_>,
+    user_id: &str,
+    code_hash: &str,
+    now: &str,
+) -> Result<bool, SqlxError> {
+    let done = sqlx::query(
+        "UPDATE totp_recovery_codes SET used_at = ? \
+         WHERE user_id = ? AND code_hash = ? AND used_at IS NULL",
+    )
+    .bind(now)
+    .bind(user_id)
+    .bind(code_hash)
+    .execute(&mut **tx)
     .await?;
     Ok(done.rows_affected() > 0)
 }
@@ -328,10 +380,24 @@ mod tests {
         );
         tx.commit().await.unwrap();
         // Step claim: forward once, replay never, older never.
-        assert!(!claim_step(&pool, "u-1", 100).await.unwrap());
-        assert!(claim_step(&pool, "u-1", 101).await.unwrap());
-        assert!(!claim_step(&pool, "u-1", 101).await.unwrap());
-        assert!(!claim_step(&pool, "u-1", 99).await.unwrap());
+        assert!(!claim_step(&pool, "u-1", "sealed-2", 100).await.unwrap());
+        assert!(claim_step(&pool, "u-1", "sealed-2", 101).await.unwrap());
+        assert!(!claim_step(&pool, "u-1", "sealed-2", 101).await.unwrap());
+        assert!(!claim_step(&pool, "u-1", "sealed-2", 99).await.unwrap());
+        // A claim verified against a replaced enrollment must not
+        // advance the replacement's replay counter: swap the
+        // sealed secret as a re-enroll after reset would, then a
+        // stale claim for a later step claims nothing and the
+        // replacement's own claim for that step still works.
+        sqlx::query(
+            "UPDATE user_totp SET secret_sealed = 'sealed-9', last_used_step = 100 \
+             WHERE user_id = 'u-1'",
+        )
+        .execute(&pool)
+        .await
+        .unwrap();
+        assert!(!claim_step(&pool, "u-1", "sealed-2", 102).await.unwrap());
+        assert!(claim_step(&pool, "u-1", "sealed-9", 102).await.unwrap());
         // A disabled user's active enrollment does not gate.
         sqlx::query("UPDATE app_users SET status = 'disabled' WHERE id = 'u-1'")
             .execute(&pool)

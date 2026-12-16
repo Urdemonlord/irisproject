@@ -54,8 +54,12 @@
 //! checksum: whoever holds the file can recompute the checksum.
 //! Validation therefore opens the database read-only and reads
 //! `sqlite_master` before anything else. Only the tables and
-//! indexes the IRIS migrations create are accepted; any trigger,
-//! view, virtual table or foreign object refuses the file, so no
+//! indexes the IRIS migrations create are accepted, and the
+//! stored schema SQL must match a fresh database migrated
+//! through the same prefix, so an expression index, generated
+//! column or CHECK constraint planted under a legitimate name
+//! refuses the file too. Any trigger, view, virtual table or
+//! foreign object refuses the file, so no
 //! SQL planted in the file can run at confirm time (the audit
 //! insert into the staged copy) or persist past the swap. The
 //! database must also carry at least one active owner, or the
@@ -268,6 +272,31 @@ fn sibling(db_path: &Path, suffix: &str) -> PathBuf {
     PathBuf::from(name)
 }
 
+/// A temporary file removed when the guard drops, on every path
+/// out of a handler: normal return, error, and cancellation when
+/// the client disconnects mid-upload or while waiting on the
+/// restore lock. Cleanup written after an `.await` never runs on
+/// cancellation, and a leaked upload can be as large as the
+/// upload cap and holds session hashes and sealed secrets, so
+/// every temp file in this module is held in a guard. Removing
+/// an already-removed or renamed-away path is a silent no-op.
+#[derive(Debug)]
+struct TempFile(PathBuf);
+
+impl TempFile {
+    fn path(&self) -> &Path {
+        &self.0
+    }
+}
+
+impl Drop for TempFile {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_file(&self.0);
+        let _ = std::fs::remove_file(sibling(&self.0, "-wal"));
+        let _ = std::fs::remove_file(sibling(&self.0, "-shm"));
+    }
+}
+
 fn pending_paths(db_path: &Path) -> (PathBuf, PathBuf) {
     (
         sibling(db_path, ".restore-pending.db"),
@@ -333,6 +362,24 @@ fn sync_dir(dir: &Path) -> std::io::Result<()> {
     Ok(())
 }
 
+/// Normalize stored schema SQL for comparison: identifier
+/// quoting and whitespace layout are not schema, everything else
+/// is. Case is kept, so a CHECK expression over a string literal
+/// cannot change meaning under normalization.
+fn normalize_schema_sql(sql: &str) -> String {
+    let unquoted: String = sql
+        .chars()
+        .filter(|c| !matches!(c, '"' | '`' | '[' | ']'))
+        .collect();
+    unquoted
+        .split_whitespace()
+        .collect::<Vec<_>>()
+        .join(" ")
+        .trim_end_matches(';')
+        .trim_end()
+        .to_string()
+}
+
 /// Open a database file read-only on one connection and inspect it:
 /// integrity, foreign keys, required tables, applied migrations
 /// against the ones this binary ships, and headline counts for the
@@ -356,6 +403,64 @@ async fn inspect_db_file(path: &Path) -> Result<Inspect, ApiError> {
     result
 }
 
+type SchemaObject = (String, String, String, Option<String>);
+
+fn normalize_objects(
+    objects: &[SchemaObject],
+) -> HashSet<(String, String, String, Option<String>)> {
+    objects
+        .iter()
+        .filter(|(_, name, _, _)| name != "sqlite_stat1" && name != "sqlite_stat4")
+        .map(|(kind, name, tbl_name, sql)| {
+            (
+                kind.clone(),
+                name.clone(),
+                tbl_name.clone(),
+                sql.as_deref().map(normalize_schema_sql),
+            )
+        })
+        .collect()
+}
+
+/// Names alone do not prove the schema: an expression index,
+/// generated column or CHECK constraint planted under a
+/// legitimate IRIS name passes the allowlist and would run its
+/// expression on writes after the swap. Compare the full stored
+/// schema SQL against a fresh database migrated through the
+/// same prefix. Two artifacts are exempt: `sqlite_stat1` and
+/// `sqlite_stat4` from ANALYZE, inert planner statistics under
+/// a reserved name, and the migration FK guard table, which a
+/// database from before the guard existed legitimately lacks;
+/// when present it must match.
+async fn check_schema_matches_migrations(
+    objects: &[SchemaObject],
+    applied: usize,
+) -> Result<(), ApiError> {
+    let expected = iris_database::expected_schema_objects(applied)
+        .await
+        .map_err(|e| {
+            tracing::error!("backup expected schema build failed: {e}");
+            err(StatusCode::INTERNAL_SERVER_ERROR, "backup_failed")
+        })?;
+    let mut expected_set = normalize_objects(&expected);
+    let actual_set = normalize_objects(objects);
+    if !actual_set
+        .iter()
+        .any(|(_, name, _, _)| name == "iris_migration_fk_guard")
+    {
+        expected_set.retain(|(_, name, _, _)| name != "iris_migration_fk_guard");
+    }
+    if actual_set != expected_set {
+        let differing: Vec<&str> = actual_set
+            .symmetric_difference(&expected_set)
+            .map(|(_, name, _, _)| name.as_str())
+            .collect();
+        tracing::warn!("backup refused: schema differs from IRIS migrations at {differing:?}");
+        return Err(invalid("backup_foreign_object"));
+    }
+    Ok(())
+}
+
 async fn inspect_pool(pool: &sqlx::SqlitePool) -> Result<Inspect, ApiError> {
     // Object inventory first, before any other query touches the
     // file. Reading sqlite_master runs no planted SQL; querying a
@@ -363,13 +468,13 @@ async fn inspect_pool(pool: &sqlx::SqlitePool) -> Result<Inspect, ApiError> {
     // could shadow a name the app trusts. Only the tables and
     // indexes IRIS migrations create may exist. Any trigger, view,
     // virtual table or foreign object refuses the file outright.
-    let objects: Vec<(String, String, Option<String>)> =
-        sqlx::query_as("SELECT type, name, sql FROM sqlite_master")
+    let objects: Vec<(String, String, String, Option<String>)> =
+        sqlx::query_as("SELECT type, name, tbl_name, sql FROM sqlite_master")
             .fetch_all(pool)
             .await
             .map_err(|_| invalid("backup_not_sqlite"))?;
     let mut tables: HashSet<String> = HashSet::new();
-    for (kind, name, sql) in &objects {
+    for (kind, name, _tbl_name, sql) in &objects {
         let sqlite_own = name.starts_with("sqlite_");
         let allowed = match kind.as_str() {
             "table" => {
@@ -433,6 +538,7 @@ async fn inspect_pool(pool: &sqlx::SqlitePool) -> Result<Inspect, ApiError> {
     if applied_versions != expected_prefix {
         return Err(invalid("backup_schema_invalid"));
     }
+    check_schema_matches_migrations(&objects, applied.len()).await?;
     // A restored database with no active owner locks everyone out
     // of Admin, including the owner who staged the restore. Refuse
     // it at dry-run time, while refusing is still free.
@@ -481,9 +587,9 @@ async fn create_backup(
 ) -> Result<(Manifest, Vec<u8>), ApiError> {
     // Beside the database, not the shared temp dir: the copy holds
     // session hashes and sealed secrets while it exists.
-    let tmp = work_dir.join(format!(".iris-backup-{}.db", uuid::Uuid::new_v4()));
+    let tmp = TempFile(work_dir.join(format!(".iris-backup-{}.db", uuid::Uuid::new_v4())));
     let vacuum = sqlx::query("VACUUM INTO ?")
-        .bind(tmp.to_string_lossy().into_owned())
+        .bind(tmp.path().to_string_lossy().into_owned())
         .execute(pool)
         .await;
     let result = async {
@@ -494,10 +600,10 @@ async fn create_backup(
         #[cfg(unix)]
         {
             use std::os::unix::fs::PermissionsExt;
-            let _ = std::fs::set_permissions(&tmp, std::fs::Permissions::from_mode(0o600));
+            let _ = std::fs::set_permissions(tmp.path(), std::fs::Permissions::from_mode(0o600));
         }
-        let inspect = inspect_db_file(&tmp).await?;
-        let db_bytes = tokio::fs::read(&tmp).await.map_err(|e| {
+        let inspect = inspect_db_file(tmp.path()).await?;
+        let db_bytes = tokio::fs::read(tmp.path()).await.map_err(|e| {
             tracing::error!("backup read failed: {e}");
             err(StatusCode::INTERNAL_SERVER_ERROR, "backup_failed")
         })?;
@@ -525,9 +631,7 @@ async fn create_backup(
         Ok((manifest, out))
     }
     .await;
-    let _ = std::fs::remove_file(&tmp);
-    let _ = std::fs::remove_file(sibling(&tmp, "-wal"));
-    let _ = std::fs::remove_file(sibling(&tmp, "-shm"));
+    drop(tmp);
     result
 }
 
@@ -535,8 +639,9 @@ async fn create_backup(
 struct Validated {
     manifest: Manifest,
     /// Extracted database file, byte-identical to the upload's
-    /// database part. The caller owns it and removes or renames it.
-    db_file: PathBuf,
+    /// database part. The guard removes it when the caller drops
+    /// the validated upload, including on cancellation.
+    db_file: TempFile,
     inspect: Inspect,
 }
 
@@ -544,7 +649,7 @@ struct Validated {
 /// client input). The upload holds session hashes and sealed
 /// secrets while it exists, so it does not go to a shared temp dir
 /// when a database directory is known.
-fn temp_file(dir: &Path, tag: &str) -> std::io::Result<(PathBuf, std::fs::File)> {
+fn temp_file(dir: &Path, tag: &str) -> std::io::Result<(TempFile, std::fs::File)> {
     let path = dir.join(format!(".iris-{tag}-{}", uuid::Uuid::new_v4()));
     let mut opts = std::fs::OpenOptions::new();
     opts.write(true).create_new(true);
@@ -554,7 +659,7 @@ fn temp_file(dir: &Path, tag: &str) -> std::io::Result<(PathBuf, std::fs::File)>
         opts.mode(0o600);
     }
     let file = opts.open(&path)?;
-    Ok((path, file))
+    Ok((TempFile(path), file))
 }
 
 /// Stream an upload body to a temp file under a hard byte cap.
@@ -565,7 +670,7 @@ async fn stream_body_to_temp(
     body: Body,
     dir: &Path,
     max_bytes: usize,
-) -> Result<PathBuf, ApiError> {
+) -> Result<TempFile, ApiError> {
     let (path, mut file) = temp_file(dir, "restore-upload").map_err(|e| {
         tracing::error!("restore upload temp create failed: {e}");
         err(StatusCode::INTERNAL_SERVER_ERROR, "backup_failed")
@@ -595,13 +700,9 @@ async fn stream_body_to_temp(
     }
     .await;
     drop(file);
-    match result {
-        Ok(()) => Ok(path),
-        Err(e) => {
-            let _ = std::fs::remove_file(&path);
-            Err(e)
-        }
-    }
+    // On error or cancellation the guard removes the partial
+    // upload; on success the caller holds the guard.
+    result.map(|()| path)
 }
 
 /// Full validation of an uploaded container file: size, framing,
@@ -711,31 +812,23 @@ async fn validate_upload_file(
         ))
     })();
     drop(out);
-    let (db_len, db_sha256, prefix) = match extract {
-        Ok(v) => v,
-        Err(e) => {
-            let _ = std::fs::remove_file(&db_file);
-            return Err(e);
-        }
-    };
-    let refuse = |e: ApiError| {
-        let _ = std::fs::remove_file(&db_file);
-        e
-    };
+    // Every refusal below drops the db_file guard, removing the
+    // extracted database, including cancellation during inspect.
+    let (db_len, db_sha256, prefix) = extract?;
     if manifest.db_bytes != db_len {
-        return Err(refuse(invalid("backup_manifest_mismatch")));
+        return Err(invalid("backup_manifest_mismatch"));
     }
     if db_sha256 != manifest.db_sha256.to_lowercase() {
-        return Err(refuse(invalid("backup_checksum_mismatch")));
+        return Err(invalid("backup_checksum_mismatch"));
     }
     if prefix != SQLITE_MAGIC {
-        return Err(refuse(invalid("backup_not_sqlite")));
+        return Err(invalid("backup_not_sqlite"));
     }
-    let inspect = inspect_db_file(&db_file).await.map_err(refuse)?;
+    let inspect = inspect_db_file(db_file.path()).await?;
     if inspect.migrations != manifest.migrations
         || inspect.latest_migration != manifest.latest_migration
     {
-        return Err(refuse(invalid("backup_manifest_mismatch")));
+        return Err(invalid("backup_manifest_mismatch"));
     }
     Ok(Validated {
         manifest,
@@ -755,9 +848,7 @@ async fn validate_upload(bytes: &[u8], max_bytes: usize) -> Result<Validated, Ap
     let (path, mut file) = temp_file(&dir, "restore-test-upload").unwrap();
     file.write_all(bytes).unwrap();
     drop(file);
-    let result = validate_upload_file(&path, &dir, max_bytes).await;
-    let _ = std::fs::remove_file(&path);
-    result
+    validate_upload_file(path.path(), &dir, max_bytes).await
 }
 
 fn report_json(v: &Validated) -> serde_json::Value {
@@ -879,11 +970,10 @@ pub(crate) async fn dry_run(
     require_owner_now(&s, &u).await?;
     let dir = upload_dir(&s);
     let upload = stream_body_to_temp(body, &dir, MAX_BACKUP_UPLOAD_BYTES).await?;
-    let validated = validate_upload_file(&upload, &dir, MAX_BACKUP_UPLOAD_BYTES).await;
-    let _ = std::fs::remove_file(&upload);
+    let validated = validate_upload_file(upload.path(), &dir, MAX_BACKUP_UPLOAD_BYTES).await;
+    drop(upload);
     let validated = validated?;
     let report = report_json(&validated);
-    let _ = std::fs::remove_file(&validated.db_file);
     audit::record(
         &s.pool,
         Some(&u.user_id),
@@ -975,18 +1065,24 @@ pub(crate) async fn confirm(
     let _guard = restore_lock().lock().await;
     let (pending_db, pending_json) = pending_paths(&path);
     if pending_db.exists() || pending_json.exists() {
-        let _ = std::fs::remove_file(&upload);
         return Err(err(StatusCode::CONFLICT, "restore_already_pending"));
     }
-    let validated = validate_upload_file(&upload, work_dir, MAX_BACKUP_UPLOAD_BYTES).await;
-    let _ = std::fs::remove_file(&upload);
+    let validated = validate_upload_file(upload.path(), work_dir, MAX_BACKUP_UPLOAD_BYTES).await;
+    drop(upload);
     let validated = validated?;
+    // Recheck ownership after the upload: the gate before the
+    // body streamed cannot see a demotion that landed during a
+    // slow upload, and the restore lock does not block role
+    // changes. Stage only for someone who is still owner now.
+    // (A demotion committing during stage_restore itself remains
+    // a narrow window; closing it needs coordination with
+    // set_company_role.)
+    require_owner_now(&s, &u).await?;
 
     // Automatic backup of the current state first. If this fails,
-    // nothing is staged. On failure the extracted upload is removed.
-    let staged_result = stage_restore(&s, &u, &path, &pending_db, &pending_json, &validated).await;
-    let _ = std::fs::remove_file(&validated.db_file);
-    let pre_name = staged_result?;
+    // nothing is staged. The extracted upload guard removes its
+    // temp on every path out, including cancellation.
+    let pre_name = stage_restore(&s, &u, &path, &pending_db, &pending_json, &validated).await?;
     audit::record(
         &s.pool,
         Some(&u.user_id),
@@ -1056,19 +1152,20 @@ async fn stage_restore(
     // Stage beside the database: same directory, so the startup
     // swap is a rename on one filesystem.
     let dir = path.parent().unwrap_or_else(|| Path::new("."));
-    let staging = dir.join(format!(".iris-restore-staging-{}.db", uuid::Uuid::new_v4()));
+    let staging = TempFile(dir.join(format!(".iris-restore-staging-{}.db", uuid::Uuid::new_v4())));
     let staged = async {
-        std::fs::copy(&validated.db_file, &staging).map_err(|e| {
+        std::fs::copy(validated.db_file.path(), staging.path()).map_err(|e| {
             tracing::error!("restore staging copy failed: {e}");
             err(StatusCode::INTERNAL_SERVER_ERROR, "backup_failed")
         })?;
         #[cfg(unix)]
         {
             use std::os::unix::fs::PermissionsExt;
-            let _ = std::fs::set_permissions(&staging, std::fs::Permissions::from_mode(0o600));
+            let _ =
+                std::fs::set_permissions(staging.path(), std::fs::Permissions::from_mode(0o600));
         }
         audit_into_staged(
-            &staging,
+            staging.path(),
             u,
             json!({
                 "backup_created_at": validated.manifest.created_at,
@@ -1080,7 +1177,7 @@ async fn stage_restore(
         // The audit insert changed the bytes; checksum what will
         // actually be swapped in, streaming so a large database is
         // not buffered whole.
-        let (final_len, final_sha) = hash_file(&staging).map_err(|e| {
+        let (final_len, final_sha) = hash_file(staging.path()).map_err(|e| {
             tracing::error!("restore staging read failed: {e}");
             err(StatusCode::INTERNAL_SERVER_ERROR, "backup_failed")
         })?;
@@ -1093,7 +1190,7 @@ async fn stage_restore(
             staged_by: u.email.clone(),
             pre_restore_backup: pre_name.clone(),
         };
-        std::fs::rename(&staging, pending_db).map_err(|e| {
+        std::fs::rename(staging.path(), pending_db).map_err(|e| {
             tracing::error!("restore staging rename failed: {e}");
             err(StatusCode::INTERNAL_SERVER_ERROR, "backup_failed")
         })?;
@@ -1109,9 +1206,10 @@ async fn stage_restore(
         Ok::<(), ApiError>(())
     }
     .await;
-    if staged.is_err() {
-        let _ = std::fs::remove_file(&staging);
-    }
+    // On success the staging file was renamed to pending_db and
+    // the guard's removal is a no-op; on error or cancellation
+    // it removes the partial staging copy.
+    drop(staging);
     staged?;
     Ok(pre_name)
 }
@@ -1579,7 +1677,7 @@ mod tests {
         let mut lying = validated.manifest.migrations.clone();
         lying.push(999);
         let err = validate_upload(
-            &container_for(&std::fs::read(&validated.db_file).unwrap(), lying),
+            &container_for(&std::fs::read(validated.db_file.path()).unwrap(), lying),
             usize::MAX,
         )
         .await
@@ -1590,7 +1688,7 @@ mod tests {
         // past everything this binary ships.
         let dir = temp_dir("newer");
         let path = dir.join("newer.db");
-        std::fs::copy(&validated.db_file, &path).unwrap();
+        std::fs::copy(validated.db_file.path(), &path).unwrap();
         let pool = sqlx::SqlitePool::connect_with(SqliteConnectOptions::new().filename(&path))
             .await
             .unwrap();
@@ -1821,8 +1919,8 @@ mod tests {
         let bytes = download_bytes(s, owner()).await;
         let validated = validate_upload(&bytes, usize::MAX).await.unwrap();
         let path = dir.join(format!("mutated-{}.db", uuid::Uuid::new_v4()));
-        std::fs::copy(&validated.db_file, &path).unwrap();
-        let _ = std::fs::remove_file(&validated.db_file);
+        std::fs::copy(validated.db_file.path(), &path).unwrap();
+        let _ = std::fs::remove_file(validated.db_file.path());
         let pool = sqlx::SqlitePool::connect_with(SqliteConnectOptions::new().filename(&path))
             .await
             .unwrap();
@@ -1878,6 +1976,171 @@ mod tests {
             let err = validate_upload(&container, usize::MAX).await.unwrap_err();
             assert_eq!(err.1, "backup_foreign_object", "{sql}");
         }
+        s.pool.close().await;
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn planted_schema_under_legitimate_names_is_refused() {
+        let dir = temp_dir("planted-schema");
+        let (s, _db, _url) = file_state(&dir).await;
+        // Each mutation keeps every object name on the allowlist;
+        // only the stored schema SQL changes. A name-only check
+        // passes all three.
+        for sql in [
+            // Expression index under a legitimate index name.
+            "DROP INDEX idx_auth_sessions_user; \
+             CREATE INDEX idx_auth_sessions_user ON auth_sessions(lower(user_id))",
+            // Generated column on a legitimate table.
+            "ALTER TABLE app_users ADD COLUMN evil TEXT \
+             GENERATED ALWAYS AS (email) VIRTUAL",
+            // CHECK constraint on a legitimate table.
+            "ALTER TABLE app_users ADD COLUMN evil TEXT \
+             CHECK (evil <> 'x')",
+            // A legitimate index quietly repointed at other columns.
+            "DROP INDEX idx_auth_sessions_user; \
+             CREATE INDEX idx_auth_sessions_user ON auth_sessions(token_hash)",
+        ] {
+            let container = mutated_container(&s, &dir, sql).await;
+            let err = validate_upload(&container, usize::MAX).await.unwrap_err();
+            assert_eq!(err.1, "backup_foreign_object", "{sql}");
+        }
+        // The unmutated backup still validates: the comparison
+        // accepts the real schema, guard table included.
+        let bytes = download_bytes(&s, owner()).await;
+        validate_upload(&bytes, usize::MAX).await.unwrap();
+        s.pool.close().await;
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// A body stream gated by the test: pending until released,
+    /// then the whole payload at once. Lets a test land a role
+    /// change while the upload is still in flight.
+    struct Gate {
+        state: std::sync::Arc<std::sync::Mutex<GateState>>,
+        payload: Option<Bytes>,
+    }
+    struct GateState {
+        released: bool,
+        polled: bool,
+        waker: Option<std::task::Waker>,
+    }
+    impl tokio_stream::Stream for Gate {
+        type Item = Result<Bytes, std::io::Error>;
+        fn poll_next(
+            mut self: std::pin::Pin<&mut Self>,
+            cx: &mut std::task::Context<'_>,
+        ) -> std::task::Poll<Option<Self::Item>> {
+            let mut state = self.state.lock().unwrap();
+            state.polled = true;
+            if !state.released {
+                state.waker = Some(cx.waker().clone());
+                return std::task::Poll::Pending;
+            }
+            drop(state);
+            std::task::Poll::Ready(self.payload.take().map(Ok))
+        }
+    }
+
+    #[tokio::test]
+    async fn owner_demoted_during_upload_cannot_stage_restore() {
+        let dir = temp_dir("demote-upload");
+        let (s, db, _url) = file_state(&dir).await;
+        let bytes = download_bytes(&s, owner()).await;
+        let state = std::sync::Arc::new(std::sync::Mutex::new(GateState {
+            released: false,
+            polled: false,
+            waker: None,
+        }));
+        let body = Body::from_stream(Gate {
+            state: state.clone(),
+            payload: Some(Bytes::from(bytes)),
+        });
+        let task = tokio::spawn(confirm(
+            State(s.clone()),
+            Extension(owner()),
+            confirm_headers(),
+            body,
+        ));
+        // Wait until the upload is in flight, then demote.
+        loop {
+            if state.lock().unwrap().polled {
+                break;
+            }
+            tokio::task::yield_now().await;
+        }
+        sqlx::query("UPDATE app_users SET role='admin' WHERE id='u-owner'")
+            .execute(&s.pool)
+            .await
+            .unwrap();
+        {
+            let mut state = state.lock().unwrap();
+            state.released = true;
+            if let Some(waker) = state.waker.take() {
+                waker.wake();
+            }
+        }
+        let err = task.await.unwrap().unwrap_err();
+        assert_eq!((err.0, err.1), (StatusCode::FORBIDDEN, "forbidden"));
+        let (pending_db, pending_json) = pending_paths(&db);
+        assert!(
+            !pending_db.exists() && !pending_json.exists(),
+            "demoted owner must not stage a restore"
+        );
+        // No temp upload left behind either.
+        let leftovers: Vec<_> = std::fs::read_dir(&dir)
+            .unwrap()
+            .filter_map(|e| e.ok())
+            .filter(|e| e.file_name().to_string_lossy().starts_with(".iris-"))
+            .collect();
+        assert!(leftovers.is_empty(), "temp files left: {leftovers:?}");
+        s.pool.close().await;
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn cancelled_confirm_removes_its_temp_upload() {
+        let dir = temp_dir("cancel-confirm");
+        let (s, _db, _url) = file_state(&dir).await;
+        let bytes = download_bytes(&s, owner()).await;
+        // Hold the restore lock so the confirm parks after its
+        // upload lands, the exact await a disconnect drops.
+        let guard = restore_lock().lock().await;
+        let task = tokio::spawn(confirm(
+            State(s.clone()),
+            Extension(owner()),
+            confirm_headers(),
+            Body::from(bytes),
+        ));
+        // Wait for the upload temp to appear beside the database.
+        let mut upload_seen = false;
+        for _ in 0..1000 {
+            upload_seen = std::fs::read_dir(&dir)
+                .unwrap()
+                .filter_map(|e| e.ok())
+                .any(|e| {
+                    e.file_name()
+                        .to_string_lossy()
+                        .starts_with(".iris-restore-upload-")
+                });
+            if upload_seen {
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+        }
+        assert!(upload_seen, "upload temp never appeared");
+        task.abort();
+        let _ = task.await;
+        drop(guard);
+        let leftovers: Vec<_> = std::fs::read_dir(&dir)
+            .unwrap()
+            .filter_map(|e| e.ok())
+            .filter(|e| e.file_name().to_string_lossy().starts_with(".iris-"))
+            .collect();
+        assert!(
+            leftovers.is_empty(),
+            "cancelled confirm left temp files: {leftovers:?}"
+        );
         s.pool.close().await;
         let _ = std::fs::remove_dir_all(&dir);
     }
@@ -1984,7 +2247,7 @@ mod tests {
             Ok(Bytes::from_static(b"world")),
         ]));
         let path = stream_body_to_temp(body, &dir, 100).await.unwrap();
-        assert_eq!(std::fs::read(&path).unwrap(), b"hello world");
+        assert_eq!(std::fs::read(path.path()).unwrap(), b"hello world");
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

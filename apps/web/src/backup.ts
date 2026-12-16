@@ -76,7 +76,7 @@ export function backupErrorText(code: string): string {
       backup_schema_invalid:
         'That database is not an IRIS database, or it is missing required tables.',
       backup_foreign_object:
-        'That database contains objects IRIS never creates, such as a trigger or a view. Refusing to restore it.',
+        'That database contains objects or schema changes IRIS never creates, such as a trigger or a view. Refusing to restore it.',
       backup_no_active_owner:
         'That backup has no active owner. Restoring it would lock everyone out of Admin, so it is refused.',
       backup_migration_too_new:

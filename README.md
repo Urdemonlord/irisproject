@@ -238,7 +238,8 @@ their validity window, and failed checks are rate limited per
 user. Turning the factor off needs the password and a current
 code. The owner can reset another person's factor in Admin,
 People (lost authenticator and recovery codes), after step-up
-auth with the owner's own password or code; that revokes
+auth with the owner's own account password or code (an app
+password or API key does not count); that revokes
 their sessions and is audited (`security.totp_reset`), as are
 enabling and disabling. The TOTP secret is stored sealed with a
 key derived from the server secret, never in plaintext.
@@ -659,9 +660,11 @@ and SHA-256 checksum. Restore works in three steps:
 1. Pick the file and run the dry run. IRIS validates the checksum,
    the SQLite integrity, the schema and the migration versions,
    and reports counts. The database must contain only the tables
-   and indexes IRIS migrations create, and at least one active
-   owner. A file with a trigger, a view or any other foreign
-   object, a file from a newer IRIS version, and a file with no
+   and indexes IRIS migrations create, with schema SQL matching
+   those migrations exactly, and at least one active owner. A
+   file with a trigger, a view, any other foreign object or a
+   planted schema change under a legitimate name, a file from a
+   newer IRIS version, and a file with no
    active owner are all refused. Nothing changes yet.
 2. Type `RESTORE` and confirm. IRIS re-validates the file, writes
    an automatic backup of the current database next to it as

@@ -49,7 +49,9 @@ describe('backup error text', () => {
       RESTORE_CONFIRM_WORD,
     )
     expect(backupErrorText('backup_foreign_object')).toContain('trigger')
-    expect(backupErrorText('backup_no_active_owner')).toContain('no active owner')
+    expect(backupErrorText('backup_no_active_owner')).toContain(
+      'no active owner',
+    )
     expect(backupErrorText('nope')).toBe('Something went wrong. Try again.')
   })
 })

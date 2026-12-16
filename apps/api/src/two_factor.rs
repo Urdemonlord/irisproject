@@ -194,9 +194,28 @@ async fn record_code_failure(s: &AppState, user_id: &str) {
 /// check sign-in makes. A wrong password counts in the code
 /// bucket, so a stolen session cannot guess passwords here
 /// without bound. Mail-server trouble is not a wrong password.
+///
+/// Secondary credentials must not pass here: Stalwart accepts an
+/// app password on the same Basic login, with the account's
+/// permissions when it inherits, so a session holder with any
+/// app password could otherwise satisfy the owner-reset step-up
+/// (and enroll) without the account password. The login result
+/// does not say which secret type matched, but Stalwart
+/// generates secondary secrets in a fixed form, `app_...` for
+/// app passwords and `API_...` for API keys
+/// (stalw.art/docs/auth/authentication/app-password and
+/// .../api-key, checked 17 Dec 2026), so those forms are refused
+/// before the login is attempted. An account password a user
+/// chose in that exact form is refused here too; a code from
+/// their own factor still works, and changing the password
+/// clears it.
 async fn verify_password(s: &AppState, u: &CurrentUser, password: &str) -> Result<(), ApiError> {
     if password.is_empty() {
         return Err(ApiError(StatusCode::BAD_REQUEST, "invalid_request"));
+    }
+    if password.starts_with("app_") || password.starts_with("API_") {
+        record_code_failure(s, &u.user_id).await;
+        return Err(ApiError(StatusCode::UNAUTHORIZED, "invalid_credentials"));
     }
     match s.jmap.login(&u.email, password).await {
         Ok(_) => Ok(()),
@@ -217,6 +236,35 @@ async fn verify_presented_code(
     row: &totp_db::TotpRow,
     presented: &str,
 ) -> Result<LoginFactor, ApiError> {
+    match verify_presented_code_deferring_recovery(s, row, presented).await? {
+        PresentedCode::Totp => Ok(LoginFactor::Totp),
+        PresentedCode::RecoveryCode(hash) => {
+            if totp_db::consume_recovery_code(&s.pool, &row.user_id, &hash, &auth::now()).await? {
+                Ok(LoginFactor::RecoveryCode)
+            } else {
+                // Spent between the check and the consume.
+                record_code_failure(s, &row.user_id).await;
+                Err(ApiError(StatusCode::UNAUTHORIZED, "totp_invalid"))
+            }
+        }
+    }
+}
+
+/// A verified presented code. A recovery code is only checked,
+/// not spent: the caller decides when the spend commits. Owner
+/// reset spends it inside the reset transaction, so a reset
+/// that fails does not burn the owner's code. A TOTP step is
+/// claimed at once; that spend is the replay guard itself.
+enum PresentedCode {
+    Totp,
+    RecoveryCode(String),
+}
+
+async fn verify_presented_code_deferring_recovery(
+    s: &AppState,
+    row: &totp_db::TotpRow,
+    presented: &str,
+) -> Result<PresentedCode, ApiError> {
     let invalid = || ApiError(StatusCode::UNAUTHORIZED, "totp_invalid");
     if presented.len() > MAX_CODE_CHARS {
         record_code_failure(s, &row.user_id).await;
@@ -224,8 +272,8 @@ async fn verify_presented_code(
     }
     if totp::looks_like_recovery_code(presented) {
         let hash = auth::hash_token(&totp::normalize_recovery_code(presented));
-        if totp_db::consume_recovery_code(&s.pool, &row.user_id, &hash, &auth::now()).await? {
-            return Ok(LoginFactor::RecoveryCode);
+        if totp_db::recovery_code_exists(&s.pool, &row.user_id, &hash).await? {
+            return Ok(PresentedCode::RecoveryCode(hash));
         }
         record_code_failure(s, &row.user_id).await;
         return Err(invalid());
@@ -233,8 +281,10 @@ async fn verify_presented_code(
     let secret = open_secret(s, row)?;
     let now = chrono::Utc::now().timestamp();
     match totp::verify(&secret, presented, now, row.last_used_step) {
-        Some(step) if totp_db::claim_step(&s.pool, &row.user_id, step).await? => {
-            Ok(LoginFactor::Totp)
+        Some(step)
+            if totp_db::claim_step(&s.pool, &row.user_id, &row.secret_sealed, step).await? =>
+        {
+            Ok(PresentedCode::Totp)
         }
         _ => {
             record_code_failure(s, &row.user_id).await;
@@ -500,11 +550,15 @@ pub(crate) struct OwnerResetBody {
 /// Step-up check for owner reset: the owner's password, or a
 /// code from the owner's own active enrollment. Failures count
 /// in the owner's code bucket, like every check in this module.
+/// Returns the recovery-code hash to spend inside the reset
+/// transaction when the step-up was a recovery code, so a reset
+/// that then fails (missing or already-reset target) does not
+/// burn the owner's code.
 async fn verify_step_up(
     s: &AppState,
     u: &CurrentUser,
     body: &OwnerResetBody,
-) -> Result<(), ApiError> {
+) -> Result<Option<String>, ApiError> {
     let password = body.password.as_deref().filter(|p| !p.is_empty());
     let code = body
         .code
@@ -519,7 +573,10 @@ async fn verify_step_up(
         let row = totp_db::load_totp(&s.pool, &u.user_id).await?;
         return match row {
             Some(row) if row.status == "active" => {
-                verify_presented_code(s, &row, code).await.map(|_| ())
+                match verify_presented_code_deferring_recovery(s, &row, code).await? {
+                    PresentedCode::Totp => Ok(None),
+                    PresentedCode::RecoveryCode(hash) => Ok(Some(hash)),
+                }
             }
             _ => {
                 record_code_failure(s, &u.user_id).await;
@@ -527,7 +584,8 @@ async fn verify_step_up(
             }
         };
     }
-    verify_password(s, u, password.unwrap_or_default()).await
+    verify_password(s, u, password.unwrap_or_default()).await?;
+    Ok(None)
 }
 
 /// `POST /api/v1/company/people/:user_id/totp-reset`: the owner
@@ -549,7 +607,7 @@ pub(crate) async fn owner_reset(
     if u.user_id == user_id {
         return Err(ApiError(StatusCode::CONFLICT, "cannot_reset_own_totp"));
     }
-    verify_step_up(&s, &u, &body).await?;
+    let recovery_to_spend = verify_step_up(&s, &u, &body).await?;
     let now = auth::now();
     let mut tx = s.pool.begin_with("BEGIN IMMEDIATE").await?;
     // Fresh actor check inside the write transaction: a demoted
@@ -563,6 +621,14 @@ pub(crate) async fn owner_reset(
     };
     if !totp_db::delete_totp_tx(&mut tx, &user_id).await? {
         return Err(ApiError(StatusCode::CONFLICT, "totp_not_enabled"));
+    }
+    // Spend the step-up recovery code in this transaction: it
+    // commits only with the reset, and a code spent by a racing
+    // request rolls the reset back instead of riding on it.
+    if let Some(hash) = &recovery_to_spend {
+        if !totp_db::consume_recovery_code_tx(&mut tx, &u.user_id, hash, &now).await? {
+            return Err(ApiError(StatusCode::UNAUTHORIZED, "totp_invalid"));
+        }
     }
     company_db::revoke_sessions_tx(&mut tx, &user_id, &now).await?;
     audit::record_tx(
@@ -1317,6 +1383,137 @@ mod tests {
         .await
         .unwrap_err();
         assert_eq!((err.0, err.1), (StatusCode::CONFLICT, "totp_not_enabled"));
+    }
+
+    #[tokio::test]
+    async fn owner_reset_step_up_rejects_app_password_and_failed_reset_keeps_recovery_code() {
+        let fake = fake_mail().await;
+        let s = test_state(&fake).await;
+        let _ = enable(&s).await;
+        // The fake mail server accepts this secret on Basic login,
+        // as Stalwart accepts an app password. The step-up must
+        // still refuse it: only the account password or a code
+        // from the owner's own factor counts.
+        let app_secret = ["app_", "generatedsecret"].concat();
+        let err = owner_reset(
+            State(s.clone()),
+            Extension(owner()),
+            Path("u-member".into()),
+            Json(reset_body(Some(&app_secret), None)),
+        )
+        .await
+        .unwrap_err();
+        assert_eq!(
+            (err.0, err.1),
+            (StatusCode::UNAUTHORIZED, "invalid_credentials")
+        );
+        let api_secret = ["API_", "generatedsecret"].concat();
+        let err = owner_reset(
+            State(s.clone()),
+            Extension(owner()),
+            Path("u-member".into()),
+            Json(reset_body(Some(&api_secret), None)),
+        )
+        .await
+        .unwrap_err();
+        assert_eq!(err.1, "invalid_credentials");
+        // Enroll is guarded the same way.
+        let err = enroll(
+            State(s.clone()),
+            Extension(owner()),
+            Json(EnrollBody {
+                password: app_secret,
+            }),
+        )
+        .await
+        .unwrap_err();
+        assert_eq!(err.1, "invalid_credentials");
+        let member_rows: i64 = sqlx::query_scalar(
+            "SELECT COUNT(*) FROM user_totp WHERE user_id = 'u-member' AND status = 'active'",
+        )
+        .fetch_one(&s.pool)
+        .await
+        .unwrap();
+        assert_eq!(member_rows, 1, "app password must not reset the factor");
+
+        // The owner enrolls; failed resets must not spend the
+        // owner's recovery code.
+        clear_rate_buckets(&s).await;
+        let resp = enroll(
+            State(s.clone()),
+            Extension(owner()),
+            Json(EnrollBody {
+                password: member_pass(),
+            }),
+        )
+        .await
+        .unwrap();
+        let owner_secret = base32_decode(body_json(resp).await["secret"].as_str().unwrap());
+        let owner_code =
+            totp::code_at(&owner_secret, totp::step_at(chrono::Utc::now().timestamp()));
+        let resp = confirm(
+            State(s.clone()),
+            Extension(owner()),
+            Json(ConfirmBody { code: owner_code }),
+        )
+        .await
+        .unwrap();
+        let owner_recovery = body_json(resp).await["recovery_codes"][0]
+            .as_str()
+            .unwrap()
+            .to_string();
+        // Missing target: 404, code unspent.
+        let err = owner_reset(
+            State(s.clone()),
+            Extension(owner()),
+            Path("u-ghost".into()),
+            Json(reset_body(None, Some(&owner_recovery))),
+        )
+        .await
+        .unwrap_err();
+        assert_eq!(err.0, StatusCode::NOT_FOUND);
+        // Already-reset target: reset the member with the account
+        // password, then a recovery-code reset conflicts, 409,
+        // and still must not spend the code.
+        owner_reset(
+            State(s.clone()),
+            Extension(owner()),
+            Path("u-member".into()),
+            Json(reset_body(Some(&member_pass()), None)),
+        )
+        .await
+        .unwrap();
+        let err = owner_reset(
+            State(s.clone()),
+            Extension(owner()),
+            Path("u-member".into()),
+            Json(reset_body(None, Some(&owner_recovery))),
+        )
+        .await
+        .unwrap_err();
+        assert_eq!((err.0, err.1), (StatusCode::CONFLICT, "totp_not_enabled"));
+        // The same code still works on a real target, once.
+        let _ = enable(&s).await;
+        let resp = owner_reset(
+            State(s.clone()),
+            Extension(owner()),
+            Path("u-member".into()),
+            Json(reset_body(None, Some(&owner_recovery))),
+        )
+        .await
+        .unwrap();
+        assert_eq!(body_json(resp).await["totp_enabled"], false);
+        let _ = enable(&s).await;
+        clear_rate_buckets(&s).await;
+        let err = owner_reset(
+            State(s.clone()),
+            Extension(owner()),
+            Path("u-member".into()),
+            Json(reset_body(None, Some(&owner_recovery))),
+        )
+        .await
+        .unwrap_err();
+        assert_eq!(err.1, "totp_invalid", "spent code stays spent");
     }
 
     /// Major 7 race: a sign-in that passed the gate before an
