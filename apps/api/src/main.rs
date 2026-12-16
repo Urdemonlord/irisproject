@@ -46,6 +46,7 @@ mod linked_mailboxes;
 mod notify;
 mod organize;
 mod pending_sends;
+mod shared;
 mod signatures;
 mod single_instance;
 mod temp;
@@ -346,6 +347,22 @@ async fn main() {
         .route(
             "/api/v1/company/people/:user_id/enable",
             post(company::enable_person),
+        )
+        .route(
+            "/api/v1/company/shared-mailboxes",
+            get(shared::list_shared).post(shared::create_shared),
+        )
+        .route(
+            "/api/v1/company/shared-mailboxes/:mailbox_id",
+            axum::routing::patch(shared::update_shared),
+        )
+        .route(
+            "/api/v1/company/shared-mailboxes/:mailbox_id/members",
+            post(shared::add_member),
+        )
+        .route(
+            "/api/v1/company/shared-mailboxes/:mailbox_id/members/:user_id",
+            axum::routing::delete(shared::remove_member),
         )
         .route("/api/v1/admin/audit", get(audit::list))
         .route("/api/v1/admin/users/:id/disable", post(admin::disable_user))
@@ -1115,6 +1132,17 @@ async fn require_session(
             }
         }
     }
+    // Shared mailboxes this user may open (Slice 3): the member's
+    // own credential, keyed by the shared mailbox id. The group
+    // has no credential to seal and none is stored. Read fresh
+    // per request, so a revoked grant denies the next request.
+    if let Ok(shared) = iris_database::shared::accessible_shared(&s.pool, &user_id).await {
+        for mb in shared {
+            if !by_mailbox.iter().any(|(id, _)| id == &mb.id) {
+                by_mailbox.push((mb.id, creds.clone()));
+            }
+        }
+    }
     let _ = sqlx::query("UPDATE auth_sessions SET last_seen_at=? WHERE id=?")
         .bind(auth::now())
         .bind(&session_id)
@@ -1195,20 +1223,34 @@ async fn logout(
 }
 
 async fn mailboxes(State(s): S, Extension(u): Extension<CurrentUser>) -> ApiResult {
-    let rows: Vec<(String, String, String)> = sqlx::query_as(
-        "SELECT id,email_address,status FROM permanent_mailboxes WHERE user_id=? ORDER BY created_at",
-    ).bind(&u.user_id).fetch_all(&s.pool).await?;
+    // Own personal mailboxes plus shared mailboxes the user holds
+    // a grant for (Slice 3). A shared mailbox is never primary
+    // and is always unlocked: the member's own login opens it.
+    let rows: Vec<(String, String, String, String, String)> = sqlx::query_as(
+        "SELECT id,email_address,status,kind,display_name FROM permanent_mailboxes \
+         WHERE user_id=? \
+            OR (kind='shared' AND EXISTS (SELECT 1 FROM mailbox_access ma \
+                                          WHERE ma.mailbox_id=permanent_mailboxes.id \
+                                            AND ma.user_id=?)) \
+         ORDER BY created_at",
+    )
+    .bind(&u.user_id)
+    .bind(&u.user_id)
+    .fetch_all(&s.pool)
+    .await?;
     let list: Vec<_> = rows
         .into_iter()
-        .map(|(id, email, status)| {
+        .map(|(id, email, status, kind, display_name)| {
             json!({
                 "id": id,
                 "email_address": email,
                 "status": status,
+                "kind": kind,
+                "display_name": display_name,
                 // The primary is the mailbox this login signed in with;
                 // it can never be unlinked. `unlocked` tells the web
                 // whether this session holds the mailbox's app password.
-                "is_primary": email == u.email,
+                "is_primary": kind == "personal" && email == u.email,
                 "unlocked": u.creds_for(&id).is_some(),
             })
         })
@@ -1216,32 +1258,56 @@ async fn mailboxes(State(s): S, Extension(u): Extension<CurrentUser>) -> ApiResu
     Ok(Json(json!({ "mailboxes": list })).into_response())
 }
 
-/// A mailbox the user owns: its mail-server account id and its address.
-/// Compose also needs the address for the From header; most handlers
-/// only need the account id (see `owned_account`).
+/// A mailbox the user may open: its mail-server account id and
+/// its address. Compose also needs the address for the From
+/// header; most handlers only need the account id (see
+/// `owned_account`). `kind` is 'personal' or 'shared' (Slice 3).
 pub(crate) struct OwnedMailbox {
     pub(crate) account_id: String,
     pub(crate) email: String,
+    pub(crate) kind: String,
 }
 
+impl OwnedMailbox {
+    pub(crate) fn is_shared(&self) -> bool {
+        self.kind == "shared"
+    }
+}
+
+/// Access check, the one gate every mailbox-scoped handler runs:
+/// the user's own active personal mailbox, or an active shared
+/// mailbox they hold a `mailbox_access` grant for. A nonmember
+/// gets the same 404 as a missing mailbox, so existence and
+/// content never leak. Read fresh per request: revocation
+/// denies the next request, no cache to go stale.
 pub(crate) async fn owned_mailbox(
     s: &AppState,
     u: &CurrentUser,
     mailbox_id: &str,
 ) -> Result<OwnedMailbox, ApiError> {
-    sqlx::query_as::<_, (String, String)>(
-        "SELECT mail_server_account_id, email_address FROM permanent_mailboxes \
-         WHERE id=? AND user_id=? AND status='active'",
+    sqlx::query_as::<_, (String, String, String)>(
+        "SELECT mail_server_account_id, email_address, kind FROM permanent_mailboxes \
+         WHERE id=? AND status='active' \
+           AND (user_id=? \
+                OR EXISTS (SELECT 1 FROM mailbox_access ma \
+                           WHERE ma.mailbox_id=permanent_mailboxes.id \
+                             AND ma.user_id=?))",
     )
     .bind(mailbox_id)
     .bind(&u.user_id)
+    .bind(&u.user_id)
     .fetch_optional(&s.pool)
     .await?
-    .map(|(account_id, email)| OwnedMailbox { account_id, email })
+    .map(|(account_id, email, kind)| OwnedMailbox {
+        account_id,
+        email,
+        kind,
+    })
     .ok_or(ApiError(StatusCode::NOT_FOUND, "not_found"))
 }
 
-/// Ownership check: returns the mail-server account id only if the mailbox belongs to the user.
+/// Access check: returns the mail-server account id only if the
+/// user owns the mailbox or holds a shared grant for it.
 pub(crate) async fn owned_account(
     s: &AppState,
     u: &CurrentUser,

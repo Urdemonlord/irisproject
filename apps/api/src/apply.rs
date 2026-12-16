@@ -348,6 +348,13 @@ pub(crate) async fn create_alias(
     let mb = mailbox::load_mailbox_for_user(&s.pool, mailbox_id, &u.user_id)
         .await?
         .ok_or(ApiError(StatusCode::NOT_FOUND, "not_found"))?;
+    // Aliases are personal-mailbox only (Slice 3): an alias on a
+    // shared group would be owned by its creator in the mirror,
+    // invisible to other members, and orphaned when they leave.
+    // Shared addresses are managed as shared mailboxes instead.
+    if mb.is_shared() {
+        return Err(ApiError(StatusCode::FORBIDDEN, "forbidden"));
+    }
     // Mutate (pure): domain match, not the mailbox's own address,
     // under the cap, not already mirrored on this mailbox.
     let count = mailbox::user_alias_count(&s.pool, &u.user_id).await?;
@@ -824,6 +831,11 @@ pub(crate) async fn unlock_mailbox(
     let mb = mailbox::load_mailbox_for_user(&s.pool, mailbox_id, &u.user_id)
         .await?
         .ok_or(ApiError(StatusCode::NOT_FOUND, "not_found"))?;
+    // A shared mailbox has no password to unlock with: the
+    // member's own login already opens it (Slice 3).
+    if mb.is_shared() {
+        return Err(ApiError(StatusCode::CONFLICT, "already_unlocked"));
+    }
     if mb.email == u.email {
         return Err(ApiError(StatusCode::CONFLICT, "already_unlocked"));
     }
@@ -908,6 +920,13 @@ pub(crate) async fn unlink_mailbox(
     let mb = mailbox::load_mailbox_for_user(&s.pool, mailbox_id, &u.user_id)
         .await?
         .ok_or(ApiError(StatusCode::NOT_FOUND, "not_found"))?;
+    // Unlink deletes the mailbox mirror and its rows: personal
+    // linked mailboxes only. A member must never unlink a shared
+    // mailbox out from under the team (Slice 3); leaving a shared
+    // mailbox is an admin revoke.
+    if mb.is_shared() {
+        return Err(ApiError(StatusCode::FORBIDDEN, "forbidden"));
+    }
     if mb.email == u.email {
         return Err(ApiError(StatusCode::CONFLICT, "cannot_unlink_primary"));
     }
@@ -1567,6 +1586,11 @@ pub(crate) async fn queue_pending_send(
         mailbox_id: mailbox_id.to_string(),
         account_id: account.to_string(),
         email: from.to_string(),
+        // Whose credential this is: for a shared mailbox `from`
+        // is the group address and the credential is the sending
+        // member's own, so the sweeper authenticates as the
+        // member, never as the group (Slice 3).
+        auth_email: Some(creds.user.clone()),
         payload,
         credential_sealed: auth::seal_server(&s.config.session_secret, &creds.pass),
         send_at: crate::temp::ts(send_at),
@@ -1793,6 +1817,28 @@ async fn mark_failed_or_release(s: &AppState, row: &sending_db::PendingSend, rea
     }
 }
 
+/// Dispatch decision for the shared-access re-check. Anything
+/// that cannot confirm access blocks the send: `CheckFailed`
+/// defers for retry, the rest fail the row. Only a confirmed
+/// personal mailbox, or a shared mailbox the sender still holds
+/// a grant for, proceeds.
+#[derive(Debug, PartialEq, Eq)]
+enum DispatchGate {
+    Proceed,
+    SharedAccessRevoked,
+    MailboxMissing,
+    CheckFailed,
+}
+
+fn dispatch_gate(state: &Result<Option<(String, i64)>, sqlx::Error>) -> DispatchGate {
+    match state {
+        Err(_) => DispatchGate::CheckFailed,
+        Ok(None) => DispatchGate::MailboxMissing,
+        Ok(Some((kind, has))) if kind == "shared" && *has == 0 => DispatchGate::SharedAccessRevoked,
+        Ok(Some(_)) => DispatchGate::Proceed,
+    }
+}
+
 /// Deliver one claimed row through the same code path an immediate
 /// send used to take: hourly cap first, then the relay for other
 /// domains (with the Sent copy filed afterwards) or JMAP submission
@@ -1817,17 +1863,48 @@ async fn deliver_pending_send(s: &AppState, row: &sending_db::PendingSend) -> Re
         mark_failed_or_release(s, row, "payload_unreadable").await;
         return Err("payload_unreadable".into());
     };
+    // A shared mailbox send queued before a revoke must not go
+    // out as the group after it: re-check access at dispatch.
+    // Fail closed: a query error defers for retry and a missing
+    // mailbox row fails the send, because neither can confirm
+    // the sender still holds the mailbox it claims to send as.
+    let shared_state: Result<Option<(String, i64)>, sqlx::Error> = sqlx::query_as(
+        "SELECT pm.kind, EXISTS (SELECT 1 FROM mailbox_access ma \
+                                 WHERE ma.mailbox_id = pm.id AND ma.user_id = ?) \
+         FROM permanent_mailboxes pm WHERE pm.id = ?",
+    )
+    .bind(&row.user_id)
+    .bind(&row.mailbox_id)
+    .fetch_optional(&s.pool)
+    .await;
+    match dispatch_gate(&shared_state) {
+        DispatchGate::Proceed => {}
+        DispatchGate::SharedAccessRevoked => {
+            mark_failed_or_release(s, row, "shared_access_revoked").await;
+            return Err("shared_access_revoked".into());
+        }
+        DispatchGate::MailboxMissing => {
+            mark_failed_or_release(s, row, "mailbox_missing").await;
+            return Err("mailbox_missing".into());
+        }
+        DispatchGate::CheckFailed => {
+            defer_pending_send(s, &row.id, row.attempts).await;
+            return Err("shared_access_check_failed".into());
+        }
+    }
     // The row carries the sending mailbox's own address and sealed app
     // password (see `queue_pending_send`): the sweeper rebuilds the
     // sender from the row alone, so a linked mailbox's queued send
-    // still goes out as that mailbox. No session exists here, hence
-    // the empty session fields.
+    // still goes out as that mailbox. For a shared mailbox the
+    // From is the group address but the credential is the
+    // member's, so authentication uses `auth_email` (Slice 3).
+    // No session exists here, hence the empty session fields.
     let user = CurrentUser {
         user_id: row.user_id.clone(),
         email: row.email.clone(),
         role: "member".into(),
         creds: Creds {
-            user: row.email.clone(),
+            user: row.auth_email.clone().unwrap_or_else(|| row.email.clone()),
             pass,
         },
         session_id: String::new(),
@@ -3032,4 +3109,40 @@ pub(crate) async fn persist_login(
     .await?;
     tx.commit().await?;
     Ok(user_id)
+}
+
+#[cfg(test)]
+mod dispatch_gate_tests {
+    use super::{dispatch_gate, DispatchGate};
+
+    #[test]
+    fn confirmed_access_proceeds() {
+        assert_eq!(
+            dispatch_gate(&Ok(Some(("personal".into(), 0)))),
+            DispatchGate::Proceed
+        );
+        assert_eq!(
+            dispatch_gate(&Ok(Some(("shared".into(), 1)))),
+            DispatchGate::Proceed
+        );
+    }
+
+    #[test]
+    fn revoked_shared_access_fails_the_send() {
+        assert_eq!(
+            dispatch_gate(&Ok(Some(("shared".into(), 0)))),
+            DispatchGate::SharedAccessRevoked
+        );
+    }
+
+    #[test]
+    fn unconfirmable_access_never_proceeds() {
+        // Query failure defers for retry; a missing mailbox row
+        // fails. Neither may fall through to sending as the group.
+        assert_eq!(
+            dispatch_gate(&Err(sqlx::Error::PoolTimedOut)),
+            DispatchGate::CheckFailed
+        );
+        assert_eq!(dispatch_gate(&Ok(None)), DispatchGate::MailboxMissing);
+    }
 }

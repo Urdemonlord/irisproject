@@ -106,11 +106,39 @@ mod tests {
     }
 
     async fn state_with_relay(relay: Option<RelayChain>) -> Arc<AppState> {
+        let pool = iris_database::init_pool("sqlite::memory:").await.unwrap();
+        // Production queues only after `owned_mailbox` finds the
+        // permanent_mailboxes row, and dispatch re-checks that row
+        // fail-closed; seed it so the fixture matches that
+        // invariant instead of dispatching for a missing mailbox.
+        sqlx::query(
+            "INSERT INTO app_users (id,email,display_name,role,status,created_at,updated_at) \
+             VALUES ('u1','me@x.id','Me','member','active', \
+                     '2026-01-01T00:00:00Z','2026-01-01T00:00:00Z')",
+        )
+        .execute(&pool)
+        .await
+        .unwrap();
+        for (id, email, account) in [("mb1", "me@x.id", "acc1"), ("mb2", "bob@x.id", "acc2")] {
+            sqlx::query(
+                "INSERT INTO permanent_mailboxes \
+                 (id,user_id,email_address,mail_server_account_id,status,quota_bytes, \
+                  created_at,updated_at) \
+                 VALUES (?,'u1',?,?,'active',1073741824, \
+                         '2026-01-01T00:00:00Z','2026-01-01T00:00:00Z')",
+            )
+            .bind(id)
+            .bind(email)
+            .bind(account)
+            .execute(&pool)
+            .await
+            .unwrap();
+        }
         // Full Config literal, like the other test states: adding a field
         // to Config breaks this on purpose, so the test state never
         // silently runs with a zero value.
         Arc::new(AppState {
-            pool: iris_database::init_pool("sqlite::memory:").await.unwrap(),
+            pool,
             organize_lock: tokio::sync::Mutex::new(()),
             jmap: iris_mail::JmapClient::new("http://127.0.0.1:9".into()),
             http: reqwest::Client::new(),
