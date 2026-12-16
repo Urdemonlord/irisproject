@@ -209,7 +209,12 @@ POST  /api/v1/auth/password-reset/accept         {token, password} (public)
 
 Accept endpoints answer one generic 400 `invalid_token` for wrong,
 expired, used, and wrong-purpose tokens, and cap failures at
-5/minute/IP like login. Creating a user, changing quota, and
+5/minute/IP like login. A link dies if its issuer is no longer an
+active owner or admin entitled to the target's current role. If
+the password write succeeded but finishing in IRIS failed, the
+same link may retry only that finish for 24 hours, under the same
+issuer check; after that, or if the issuer was demoted, an owner
+or admin reissues a fresh link. Creating a user, changing quota, and
 accepting a link need the Stalwart admin credential below; without
 it those endpoints answer 503 `company_unavailable`. Reissuing an
 invite, issuing a reset link, disable, and enable only touch the
