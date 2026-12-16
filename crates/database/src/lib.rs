@@ -423,6 +423,76 @@ pub fn known_migrations() -> Vec<(i64, Vec<u8>)> {
         .collect()
 }
 
+/// The schema objects a database migrated through the first
+/// `applied` shipped migrations must carry, as `(type, name,
+/// tbl_name, sql)` rows from `sqlite_master`. Built by running
+/// exactly those migrations into a throwaway in-memory database,
+/// guard table included, so backup validation can compare a
+/// restore file's schema against the real thing instead of an
+/// allowlist of names: an expression index, generated column or
+/// CHECK constraint planted under a legitimate IRIS name changes
+/// the stored SQL and is caught. One connection only, because an
+/// in-memory database lives per connection.
+///
+/// The migration SQL is executed directly instead of through
+/// the sqlx migrator: `Migrator::run` over a borrowed migrator
+/// is not `Send` for every lifetime (sqlx `Acquire` HRTB), and
+/// backup handlers must be. The `_sqlx_migrations` DDL below is
+/// sqlx 0.8's own; the backup download test inspects a real
+/// migrated database against this schema, so a sqlx upgrade
+/// that changes that DDL fails there first.
+pub async fn expected_schema_objects(
+    applied: usize,
+) -> Result<Vec<(String, String, String, Option<String>)>> {
+    let shipped = sqlx::migrate!("../../migrations");
+    let pool = sqlx::sqlite::SqlitePoolOptions::new()
+        .max_connections(1)
+        .connect_with(SqliteConnectOptions::from_str("sqlite::memory:")?.foreign_keys(false))
+        .await?;
+    let result = async {
+        sqlx::query(
+            r#"
+CREATE TABLE IF NOT EXISTS _sqlx_migrations (
+    version BIGINT PRIMARY KEY,
+    description TEXT NOT NULL,
+    installed_on TIMESTAMP NOT NULL DEFAULT CURRENT_TIMESTAMP,
+    success BOOLEAN NOT NULL,
+    checksum BLOB NOT NULL,
+    execution_time BIGINT NOT NULL
+);
+                "#,
+        )
+        .execute(&pool)
+        .await?;
+        sqlx::query(
+            "CREATE TABLE IF NOT EXISTS iris_migration_fk_guard (\
+                 id INTEGER PRIMARY KEY CHECK (id = 1), \
+                 baseline_json TEXT NOT NULL, \
+                 created_at TEXT NOT NULL DEFAULT (datetime('now')))",
+        )
+        .execute(&pool)
+        .await?;
+        for migration in shipped.iter().take(applied) {
+            // Table rebuilds need enforcement off, as in
+            // run_migrations_with; a migration may turn it back
+            // on (001 does), so reset it before each one.
+            sqlx::query("PRAGMA foreign_keys=OFF")
+                .execute(&pool)
+                .await?;
+            sqlx::raw_sql(&migration.sql).execute(&pool).await?;
+        }
+        let rows: Vec<(String, String, String, Option<String>)> = sqlx::query_as(
+            "SELECT type, name, tbl_name, sql FROM sqlite_master ORDER BY type, name",
+        )
+        .fetch_all(&pool)
+        .await?;
+        Ok::<_, anyhow::Error>(rows)
+    }
+    .await;
+    pool.close().await;
+    result
+}
+
 pub async fn health_check(pool: &SqlitePool) -> Result<()> {
     let _: i32 = sqlx::query_scalar("SELECT 1").fetch_one(pool).await?;
     Ok(())

@@ -5,6 +5,7 @@ import { fetchAllPeoplePages, PICKER_PAGE_SIZE } from './people-picker'
 import { applySessionIfCurrent, type SessionInfo } from './account-session'
 import {
   BACKUP_SCOPE_WARNING,
+  PENDING_RESTORE_WARNING,
   RESTORE_CONFIRM_WORD,
   backupErrorText,
   restoreReportLines,
@@ -892,9 +893,9 @@ function confirmDialog(title: string, text: string, confirmLabel: string): Promi
 }
 
 /** Text-input dialog. `submit` returns an error to show, or null to close. Resolves true when submitted. */
-function promptDialog(o: { title: string; label: string; value?: string; confirm: string; hint?: string; submit: (v: string) => Promise<string | null> }): Promise<boolean> {
+function promptDialog(o: { title: string; label: string; value?: string; confirm: string; hint?: string; type?: string; submit: (v: string) => Promise<string | null> }): Promise<boolean> {
   return new Promise((resolve) => {
-    const input = h('input', { id: 'prompt-input', type: 'text', value: o.value ?? '', autocomplete: 'off', spellcheck: false, 'aria-describedby': 'prompt-error' }) as HTMLInputElement
+    const input = h('input', { id: 'prompt-input', type: o.type ?? 'text', value: o.value ?? '', autocomplete: o.type === 'password' ? 'current-password' : 'off', spellcheck: false, 'aria-describedby': 'prompt-error' }) as HTMLInputElement
     const err = h('p', { className: 'field-error', id: 'prompt-error', role: 'alert' })
     const ok = h('button', { type: 'submit', className: 'btn btn-primary' }, h('span', { className: 'btn-label' }, o.confirm)) as HTMLButtonElement
     const cancel = h('button', { type: 'button', className: 'btn btn-secondary' }, h('span', { className: 'btn-label' }, 'Cancel'))
@@ -3653,6 +3654,9 @@ async function renderAdmin() {
     cannot_disable_self: 'You cannot disable your own account.',
     totp_not_enabled: 'That person does not have two-factor authentication on.',
     cannot_reset_own_totp: 'You cannot reset your own two-factor authentication here. Use Security in Organize.',
+    step_up_required: 'Enter your password to confirm this reset.',
+    invalid_credentials: 'That password is not correct.',
+    totp_invalid: 'That code is not correct.',
     last_owner: 'That is the last active owner. Make another person owner first.',
     invalid_role: 'That role is not valid. Choose owner, admin or member.',
     forbidden: 'Your role does not allow that. Admins can only create and manage members.',
@@ -3776,9 +3780,19 @@ async function renderAdmin() {
                 `/api/v1/company/people/${encodeURIComponent(u.id)}/enable`, `${u.email} enabled`) })]
               : []),
           ...(isOwner && u.totp_enabled
-            ? [btn('btn btn-ghost btn-sm', 'Reset 2FA', undefined, { onclick: () => void adminAction(
-              [`Reset two-factor for ${u.email}?`, 'Their authenticator and recovery codes stop working. They are signed out everywhere and sign in with the password alone until they set it up again.', 'Reset 2FA'],
-              `/api/v1/company/people/${encodeURIComponent(u.id)}/totp-reset`, `Two-factor reset for ${u.email}`) })]
+            ? [btn('btn btn-ghost btn-sm', 'Reset 2FA', undefined, { onclick: () => void promptDialog({
+              title: `Reset two-factor for ${u.email}?`,
+              label: 'Your password',
+              type: 'password',
+              confirm: 'Reset 2FA',
+              hint: 'Their authenticator and recovery codes stop working. They are signed out everywhere and sign in with the password alone until they set it up again.',
+              submit: async (password) => {
+                try {
+                  await api(`/api/v1/company/people/${encodeURIComponent(u.id)}/totp-reset`, { method: 'POST', body: JSON.stringify({ password }) })
+                  toast(`Two-factor reset for ${u.email}`); void renderAdmin(); return null
+                } catch (err) { return adminError(err) }
+              },
+            }) })]
             : []),
           btn('btn btn-ghost btn-sm', 'Quota', undefined, { onclick: () => void editQuota(u) }),
           btn('btn btn-ghost btn-sm', 'Revoke sessions', undefined, { onclick: () => void adminAction(
@@ -4381,7 +4395,7 @@ async function renderAdmin() {
               body: await backupFile.arrayBuffer(),
             })
             const body = await res.json() as { pre_restore_backup: string }
-            toast(`Restore staged. Restart IRIS to apply it. Current database backed up as ${body.pre_restore_backup}.`)
+            toast(`Restore staged. Restart IRIS to apply it. Every change made from now until that restart will be lost. Current database backed up as ${body.pre_restore_backup}.`)
             if (myRender === renderSeq) void renderAdmin()
           } catch (err) { showBackupError(err); button.disabled = false }
         },
@@ -4419,7 +4433,7 @@ async function renderAdmin() {
             reportBox.replaceChildren(
               h('h3', {}, 'Dry-run report'),
               ...restoreReportLines(report).map((line) => h('p', { className: 'muted' }, line)),
-              h('p', {}, `To stage this restore, type ${RESTORE_CONFIRM_WORD} below. IRIS backs up the current database first. The restore applies on the next restart, not at once.`))
+              h('p', {}, `To stage this restore, type ${RESTORE_CONFIRM_WORD} below. IRIS backs up the current database first. The restore applies on the next restart, not at once, and every change made after you confirm, until that restart, will be lost.`))
             refreshConfirm()
           } catch (err) { showBackupError(err) }
           finally { button.disabled = false }
@@ -4429,7 +4443,7 @@ async function renderAdmin() {
         pendingBox,
         h('div', { className: 'admin-actions' }, downloadBtn),
         h('h3', {}, 'Restore from a backup file'),
-        h('p', { className: 'muted' }, 'Pick a backup file, run the dry run, read the report, then confirm. Nothing changes until IRIS restarts.'),
+        h('p', { className: 'muted' }, 'Pick a backup file, run the dry run, read the report, then confirm. Nothing changes until IRIS restarts, but every change made after you confirm, until that restart, will be lost when the restore applies.'),
         h('div', { className: 'field' }, h('label', {}, 'Backup file'), fileInput),
         h('div', { className: 'admin-actions' }, dryRunBtn),
         reportBox,
@@ -4443,6 +4457,7 @@ async function renderAdmin() {
           const pending = status.pending_restore
           pendingBox.replaceChildren(
             h('p', {}, `A restore is staged${pending.staged_by ? ` by ${pending.staged_by}` : ''}${pending.staged_at ? ` at ${fmtDate(pending.staged_at)}` : ''}. It applies on the next IRIS restart.`),
+            h('p', { className: 'form-error', role: 'alert' }, pending.warning ?? PENDING_RESTORE_WARNING),
             btn('btn btn-ghost btn-sm', 'Cancel staged restore', undefined, {
               onclick: async () => {
                 try {

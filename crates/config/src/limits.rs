@@ -244,9 +244,21 @@ pub const MAX_IMPORT_MESSAGES_PER_JOB: u64 = 10_000;
 /// counted, never buffered. Matches MAX_ATTACHMENT_BYTES: a message
 /// whose attachments IRIS would refuse to download is not imported.
 pub const MAX_IMPORT_MESSAGE_BYTES: u64 = 25_000_000;
-/// Max total imported bytes in one job. Past this the job stops and
-/// says the limit was reached.
+/// Max total bytes one job may download from the source server,
+/// counted on the socket: greeting, protocol lines, header
+/// batches, bodies later skipped as duplicates or refused by the
+/// destination, everything. Counting only bytes that landed in
+/// the mailbox would let a hostile server make IRIS download
+/// without bound through duplicates and failures. Past this the
+/// job stops and says the limit was reached.
 pub const MAX_IMPORT_TOTAL_BYTES: u64 = 500_000_000;
+/// Max message count one source folder may claim in EXAMINE.
+/// A job examines at most MAX_IMPORT_MESSAGES_PER_JOB messages,
+/// so a folder claiming more than this is broken or hostile;
+/// its EXAMINE is refused and the folder is marked failed
+/// instead of the job walking batch after empty batch toward a
+/// count that cannot be real for import purposes.
+pub const MAX_IMPORT_FOLDER_EXISTS: u32 = 1_000_000;
 /// Max source folders one job walks. Extra folders are skipped and
 /// counted in the job error detail, never walked.
 pub const MAX_IMPORT_FOLDERS: usize = 100;
@@ -360,6 +372,7 @@ mod tests {
         assert_eq!(MAX_IMPORT_MESSAGES_PER_JOB, 10_000);
         assert_eq!(MAX_IMPORT_MESSAGE_BYTES, 25_000_000);
         assert_eq!(MAX_IMPORT_TOTAL_BYTES, 500_000_000);
+        assert_eq!(MAX_IMPORT_FOLDER_EXISTS, 1_000_000);
         assert_eq!(MAX_IMPORT_FOLDERS, 100);
         assert_eq!(MAX_CONCURRENT_IMPORT_JOBS, 2);
         assert_eq!(MAX_IMPORT_STARTS_PER_HOUR, 5);

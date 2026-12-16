@@ -68,6 +68,67 @@ pub(crate) enum LoginFactor {
     RecoveryCode,
 }
 
+/// What the sign-in gate proved, bound to the enrollment it
+/// proved it against. `enrollment` is the active row's identity
+/// (sealed secret and confirm time) at check time, or `None`
+/// when no factor was active. The session transaction rechecks
+/// it (`recheck_login_factor_tx`): the password check, the code
+/// check and the app-password mint all happen before that
+/// transaction, so without the recheck a sign-in that started
+/// before an enroll confirm would write its 30-day session
+/// after the confirm revoked every other session, with no code
+/// ever presented. Any enrollment change in between (confirm,
+/// disable, owner reset, re-enroll) changes the identity and
+/// cancels the in-flight sign-in; the client retries and the
+/// gate runs against the current state.
+#[derive(Debug, Clone)]
+pub(crate) struct LoginProof {
+    factor: LoginFactor,
+    enrollment: Option<(String, Option<String>)>,
+}
+
+impl LoginProof {
+    /// No factor was active. For callers that persist a login
+    /// without running the gate first (tests); the recheck still
+    /// refuses if a factor became active in the meantime.
+    pub(crate) fn none() -> Self {
+        Self {
+            factor: LoginFactor::None,
+            enrollment: None,
+        }
+    }
+
+    pub(crate) fn factor(&self) -> LoginFactor {
+        self.factor
+    }
+}
+
+fn enrollment_id(row: &totp_db::TotpRow) -> (String, Option<String>) {
+    (row.secret_sealed.clone(), row.confirmed_at.clone())
+}
+
+/// Recheck the sign-in proof inside the session-creation
+/// transaction (`BEGIN IMMEDIATE`, so no confirm or reset can
+/// commit between this read and the session insert). The proof
+/// must name exactly the enrollment that is active now: a
+/// factor that appeared, disappeared or was replaced while the
+/// sign-in was in flight answers `totp_required` and no session
+/// is written. The caller destroys the minted app password.
+pub(crate) async fn recheck_login_factor_tx(
+    tx: &mut iris_database::session::SqliteTx<'_>,
+    user_id: &str,
+    proof: &LoginProof,
+) -> Result<(), ApiError> {
+    let current = totp_db::load_active_totp_tx(tx, user_id)
+        .await?
+        .map(|row| enrollment_id(&row));
+    if current == proof.enrollment {
+        Ok(())
+    } else {
+        Err(ApiError(StatusCode::UNAUTHORIZED, "totp_required"))
+    }
+}
+
 fn hex_encode(bytes: &[u8]) -> String {
     bytes.iter().map(|b| format!("{b:02x}")).collect()
 }
@@ -133,9 +194,28 @@ async fn record_code_failure(s: &AppState, user_id: &str) {
 /// check sign-in makes. A wrong password counts in the code
 /// bucket, so a stolen session cannot guess passwords here
 /// without bound. Mail-server trouble is not a wrong password.
+///
+/// Secondary credentials must not pass here: Stalwart accepts an
+/// app password on the same Basic login, with the account's
+/// permissions when it inherits, so a session holder with any
+/// app password could otherwise satisfy the owner-reset step-up
+/// (and enroll) without the account password. The login result
+/// does not say which secret type matched, but Stalwart
+/// generates secondary secrets in a fixed form, `app_...` for
+/// app passwords and `API_...` for API keys
+/// (stalw.art/docs/auth/authentication/app-password and
+/// .../api-key, checked 17 Dec 2026), so those forms are refused
+/// before the login is attempted. An account password a user
+/// chose in that exact form is refused here too; a code from
+/// their own factor still works, and changing the password
+/// clears it.
 async fn verify_password(s: &AppState, u: &CurrentUser, password: &str) -> Result<(), ApiError> {
     if password.is_empty() {
         return Err(ApiError(StatusCode::BAD_REQUEST, "invalid_request"));
+    }
+    if password.starts_with("app_") || password.starts_with("API_") {
+        record_code_failure(s, &u.user_id).await;
+        return Err(ApiError(StatusCode::UNAUTHORIZED, "invalid_credentials"));
     }
     match s.jmap.login(&u.email, password).await {
         Ok(_) => Ok(()),
@@ -156,6 +236,35 @@ async fn verify_presented_code(
     row: &totp_db::TotpRow,
     presented: &str,
 ) -> Result<LoginFactor, ApiError> {
+    match verify_presented_code_deferring_recovery(s, row, presented).await? {
+        PresentedCode::Totp => Ok(LoginFactor::Totp),
+        PresentedCode::RecoveryCode(hash) => {
+            if totp_db::consume_recovery_code(&s.pool, &row.user_id, &hash, &auth::now()).await? {
+                Ok(LoginFactor::RecoveryCode)
+            } else {
+                // Spent between the check and the consume.
+                record_code_failure(s, &row.user_id).await;
+                Err(ApiError(StatusCode::UNAUTHORIZED, "totp_invalid"))
+            }
+        }
+    }
+}
+
+/// A verified presented code. A recovery code is only checked,
+/// not spent: the caller decides when the spend commits. Owner
+/// reset spends it inside the reset transaction, so a reset
+/// that fails does not burn the owner's code. A TOTP step is
+/// claimed at once; that spend is the replay guard itself.
+enum PresentedCode {
+    Totp,
+    RecoveryCode(String),
+}
+
+async fn verify_presented_code_deferring_recovery(
+    s: &AppState,
+    row: &totp_db::TotpRow,
+    presented: &str,
+) -> Result<PresentedCode, ApiError> {
     let invalid = || ApiError(StatusCode::UNAUTHORIZED, "totp_invalid");
     if presented.len() > MAX_CODE_CHARS {
         record_code_failure(s, &row.user_id).await;
@@ -163,8 +272,8 @@ async fn verify_presented_code(
     }
     if totp::looks_like_recovery_code(presented) {
         let hash = auth::hash_token(&totp::normalize_recovery_code(presented));
-        if totp_db::consume_recovery_code(&s.pool, &row.user_id, &hash, &auth::now()).await? {
-            return Ok(LoginFactor::RecoveryCode);
+        if totp_db::recovery_code_exists(&s.pool, &row.user_id, &hash).await? {
+            return Ok(PresentedCode::RecoveryCode(hash));
         }
         record_code_failure(s, &row.user_id).await;
         return Err(invalid());
@@ -172,8 +281,10 @@ async fn verify_presented_code(
     let secret = open_secret(s, row)?;
     let now = chrono::Utc::now().timestamp();
     match totp::verify(&secret, presented, now, row.last_used_step) {
-        Some(step) if totp_db::claim_step(&s.pool, &row.user_id, step).await? => {
-            Ok(LoginFactor::Totp)
+        Some(step)
+            if totp_db::claim_step(&s.pool, &row.user_id, &row.secret_sealed, step).await? =>
+        {
+            Ok(PresentedCode::Totp)
         }
         _ => {
             record_code_failure(s, &row.user_id).await;
@@ -195,16 +306,19 @@ pub(crate) async fn check_login_factor(
     email: &str,
     ip: &str,
     presented: Option<&str>,
-) -> Result<LoginFactor, ApiError> {
+) -> Result<LoginProof, ApiError> {
     let Some(row) = totp_db::load_active_totp_by_email(&s.pool, email).await? else {
-        return Ok(LoginFactor::None);
+        return Ok(LoginProof::none());
     };
     let Some(code) = presented.map(str::trim).filter(|c| !c.is_empty()) else {
         return Err(ApiError(StatusCode::UNAUTHORIZED, "totp_required"));
     };
     check_code_rate(s, &row.user_id).await?;
     match verify_presented_code(s, &row, code).await {
-        Ok(factor) => Ok(factor),
+        Ok(factor) => Ok(LoginProof {
+            factor,
+            enrollment: Some(enrollment_id(&row)),
+        }),
         Err(e) => {
             for subject in [
                 auth::hash_token(&format!("login:{email}")),
@@ -418,22 +532,82 @@ pub(crate) async fn disable(
     Ok(Json(json!({ "totp_enabled": false })).into_response())
 }
 
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct OwnerResetBody {
+    /// The owner's own account password, or `code` below. One of
+    /// the two is required: step-up auth, so a stolen owner
+    /// session alone cannot strip another person's factor.
+    #[serde(default)]
+    password: Option<String>,
+    /// A current code from the owner's own authenticator (or one
+    /// of the owner's recovery codes), when the owner has TOTP
+    /// active. Accepted instead of the password.
+    #[serde(default)]
+    code: Option<String>,
+}
+
+/// Step-up check for owner reset: the owner's password, or a
+/// code from the owner's own active enrollment. Failures count
+/// in the owner's code bucket, like every check in this module.
+/// Returns the recovery-code hash to spend inside the reset
+/// transaction when the step-up was a recovery code, so a reset
+/// that then fails (missing or already-reset target) does not
+/// burn the owner's code.
+async fn verify_step_up(
+    s: &AppState,
+    u: &CurrentUser,
+    body: &OwnerResetBody,
+) -> Result<Option<String>, ApiError> {
+    let password = body.password.as_deref().filter(|p| !p.is_empty());
+    let code = body
+        .code
+        .as_deref()
+        .map(str::trim)
+        .filter(|c| !c.is_empty());
+    if password.is_none() && code.is_none() {
+        return Err(ApiError(StatusCode::UNAUTHORIZED, "step_up_required"));
+    }
+    check_code_rate(s, &u.user_id).await?;
+    if let Some(code) = code {
+        let row = totp_db::load_totp(&s.pool, &u.user_id).await?;
+        return match row {
+            Some(row) if row.status == "active" => {
+                match verify_presented_code_deferring_recovery(s, &row, code).await? {
+                    PresentedCode::Totp => Ok(None),
+                    PresentedCode::RecoveryCode(hash) => Ok(Some(hash)),
+                }
+            }
+            _ => {
+                record_code_failure(s, &u.user_id).await;
+                Err(ApiError(StatusCode::UNAUTHORIZED, "totp_invalid"))
+            }
+        };
+    }
+    verify_password(s, u, password.unwrap_or_default()).await?;
+    Ok(None)
+}
+
 /// `POST /api/v1/company/people/:user_id/totp-reset`: the owner
 /// resets another person's factor, for a lost authenticator and
 /// lost recovery codes. Owner only, never on oneself (the owner
 /// uses disable with password and code, or another owner resets
-/// them). Every session of the target is revoked and the reset
-/// is audited in the same transaction. The target signs in with
-/// the password alone afterwards and enrolls again.
+/// them), and step-up auth (the owner's password, or a code from
+/// the owner's own factor when active) so a stolen owner session
+/// alone cannot do it. Every session of the target is revoked
+/// and the reset is audited in the same transaction. The target
+/// signs in with the password alone afterwards and enrolls again.
 pub(crate) async fn owner_reset(
     State(s): S,
     Extension(u): Extension<CurrentUser>,
     Path(user_id): Path<String>,
+    Json(body): Json<OwnerResetBody>,
 ) -> ApiResult {
     require_owner(&u)?;
     if u.user_id == user_id {
         return Err(ApiError(StatusCode::CONFLICT, "cannot_reset_own_totp"));
     }
+    let recovery_to_spend = verify_step_up(&s, &u, &body).await?;
     let now = auth::now();
     let mut tx = s.pool.begin_with("BEGIN IMMEDIATE").await?;
     // Fresh actor check inside the write transaction: a demoted
@@ -447,6 +621,14 @@ pub(crate) async fn owner_reset(
     };
     if !totp_db::delete_totp_tx(&mut tx, &user_id).await? {
         return Err(ApiError(StatusCode::CONFLICT, "totp_not_enabled"));
+    }
+    // Spend the step-up recovery code in this transaction: it
+    // commits only with the reset, and a code spent by a racing
+    // request rolls the reset back instead of riding on it.
+    if let Some(hash) = &recovery_to_spend {
+        if !totp_db::consume_recovery_code_tx(&mut tx, &u.user_id, hash, &now).await? {
+            return Err(ApiError(StatusCode::UNAUTHORIZED, "totp_invalid"));
+        }
     }
     company_db::revoke_sessions_tx(&mut tx, &user_id, &now).await?;
     audit::record_tx(
@@ -714,6 +896,13 @@ mod tests {
     }
     fn admin() -> CurrentUser {
         actor("u-admin", "admin@x.id", "admin")
+    }
+
+    fn reset_body(password: Option<&str>, code: Option<&str>) -> OwnerResetBody {
+        OwnerResetBody {
+            password: password.map(str::to_string),
+            code: code.map(str::to_string),
+        }
     }
 
     async fn body_json(resp: axum::response::Response) -> Value {
@@ -1070,27 +1259,98 @@ mod tests {
             State(s.clone()),
             Extension(admin()),
             Path("u-member".into()),
+            Json(reset_body(Some(&member_pass()), None)),
         )
         .await
         .unwrap_err();
         assert_eq!(err.0, StatusCode::FORBIDDEN);
-        let err = owner_reset(State(s.clone()), Extension(owner()), Path("u-owner".into()))
-            .await
-            .unwrap_err();
+        let err = owner_reset(
+            State(s.clone()),
+            Extension(owner()),
+            Path("u-owner".into()),
+            Json(reset_body(Some(&member_pass()), None)),
+        )
+        .await
+        .unwrap_err();
         assert_eq!(
             (err.0, err.1),
             (StatusCode::CONFLICT, "cannot_reset_own_totp")
         );
-        let err = owner_reset(State(s.clone()), Extension(owner()), Path("u-ghost".into()))
-            .await
-            .unwrap_err();
+        // Step-up: a stolen owner session alone cannot reset.
+        // No password and no code, then a wrong password, both
+        // refused and the member factor stays on.
+        let err = owner_reset(
+            State(s.clone()),
+            Extension(owner()),
+            Path("u-member".into()),
+            Json(reset_body(None, None)),
+        )
+        .await
+        .unwrap_err();
+        assert_eq!(
+            (err.0, err.1),
+            (StatusCode::UNAUTHORIZED, "step_up_required")
+        );
+        let err = owner_reset(
+            State(s.clone()),
+            Extension(owner()),
+            Path("u-member".into()),
+            Json(reset_body(Some(&wrong_pass()), None)),
+        )
+        .await
+        .unwrap_err();
+        assert_eq!(
+            (err.0, err.1),
+            (StatusCode::UNAUTHORIZED, "invalid_credentials")
+        );
+        let member_rows: i64 = sqlx::query_scalar(
+            "SELECT COUNT(*) FROM user_totp WHERE user_id = 'u-member' AND status = 'active'",
+        )
+        .fetch_one(&s.pool)
+        .await
+        .unwrap();
+        assert_eq!(member_rows, 1);
+        let err = owner_reset(
+            State(s.clone()),
+            Extension(owner()),
+            Path("u-ghost".into()),
+            Json(reset_body(Some(&member_pass()), None)),
+        )
+        .await
+        .unwrap_err();
         assert_eq!(err.0, StatusCode::NOT_FOUND);
+        // The owner enrolls their own factor; a code from it is
+        // accepted as step-up instead of the password.
+        let resp = enroll(
+            State(s.clone()),
+            Extension(owner()),
+            Json(EnrollBody {
+                password: member_pass(),
+            }),
+        )
+        .await
+        .unwrap();
+        let owner_secret = base32_decode(body_json(resp).await["secret"].as_str().unwrap());
+        let owner_code =
+            totp::code_at(&owner_secret, totp::step_at(chrono::Utc::now().timestamp()));
+        let resp = confirm(
+            State(s.clone()),
+            Extension(owner()),
+            Json(ConfirmBody { code: owner_code }),
+        )
+        .await
+        .unwrap();
+        let owner_recovery = body_json(resp).await["recovery_codes"][0]
+            .as_str()
+            .unwrap()
+            .to_string();
         // Owner resets the member: factor gone, sessions revoked,
         // audit row names actor and target.
         let resp = owner_reset(
             State(s.clone()),
             Extension(owner()),
             Path("u-member".into()),
+            Json(reset_body(None, Some(&owner_recovery))),
         )
         .await
         .unwrap();
@@ -1118,10 +1378,256 @@ mod tests {
             State(s.clone()),
             Extension(owner()),
             Path("u-member".into()),
+            Json(reset_body(Some(&member_pass()), None)),
         )
         .await
         .unwrap_err();
         assert_eq!((err.0, err.1), (StatusCode::CONFLICT, "totp_not_enabled"));
+    }
+
+    #[tokio::test]
+    async fn owner_reset_step_up_rejects_app_password_and_failed_reset_keeps_recovery_code() {
+        let fake = fake_mail().await;
+        let s = test_state(&fake).await;
+        let _ = enable(&s).await;
+        // The fake mail server accepts this secret on Basic login,
+        // as Stalwart accepts an app password. The step-up must
+        // still refuse it: only the account password or a code
+        // from the owner's own factor counts.
+        let app_secret = ["app_", "generatedsecret"].concat();
+        let err = owner_reset(
+            State(s.clone()),
+            Extension(owner()),
+            Path("u-member".into()),
+            Json(reset_body(Some(&app_secret), None)),
+        )
+        .await
+        .unwrap_err();
+        assert_eq!(
+            (err.0, err.1),
+            (StatusCode::UNAUTHORIZED, "invalid_credentials")
+        );
+        let api_secret = ["API_", "generatedsecret"].concat();
+        let err = owner_reset(
+            State(s.clone()),
+            Extension(owner()),
+            Path("u-member".into()),
+            Json(reset_body(Some(&api_secret), None)),
+        )
+        .await
+        .unwrap_err();
+        assert_eq!(err.1, "invalid_credentials");
+        // Enroll is guarded the same way.
+        let err = enroll(
+            State(s.clone()),
+            Extension(owner()),
+            Json(EnrollBody {
+                password: app_secret,
+            }),
+        )
+        .await
+        .unwrap_err();
+        assert_eq!(err.1, "invalid_credentials");
+        let member_rows: i64 = sqlx::query_scalar(
+            "SELECT COUNT(*) FROM user_totp WHERE user_id = 'u-member' AND status = 'active'",
+        )
+        .fetch_one(&s.pool)
+        .await
+        .unwrap();
+        assert_eq!(member_rows, 1, "app password must not reset the factor");
+
+        // The owner enrolls; failed resets must not spend the
+        // owner's recovery code.
+        clear_rate_buckets(&s).await;
+        let resp = enroll(
+            State(s.clone()),
+            Extension(owner()),
+            Json(EnrollBody {
+                password: member_pass(),
+            }),
+        )
+        .await
+        .unwrap();
+        let owner_secret = base32_decode(body_json(resp).await["secret"].as_str().unwrap());
+        let owner_code =
+            totp::code_at(&owner_secret, totp::step_at(chrono::Utc::now().timestamp()));
+        let resp = confirm(
+            State(s.clone()),
+            Extension(owner()),
+            Json(ConfirmBody { code: owner_code }),
+        )
+        .await
+        .unwrap();
+        let owner_recovery = body_json(resp).await["recovery_codes"][0]
+            .as_str()
+            .unwrap()
+            .to_string();
+        // Missing target: 404, code unspent.
+        let err = owner_reset(
+            State(s.clone()),
+            Extension(owner()),
+            Path("u-ghost".into()),
+            Json(reset_body(None, Some(&owner_recovery))),
+        )
+        .await
+        .unwrap_err();
+        assert_eq!(err.0, StatusCode::NOT_FOUND);
+        // Already-reset target: reset the member with the account
+        // password, then a recovery-code reset conflicts, 409,
+        // and still must not spend the code.
+        owner_reset(
+            State(s.clone()),
+            Extension(owner()),
+            Path("u-member".into()),
+            Json(reset_body(Some(&member_pass()), None)),
+        )
+        .await
+        .unwrap();
+        let err = owner_reset(
+            State(s.clone()),
+            Extension(owner()),
+            Path("u-member".into()),
+            Json(reset_body(None, Some(&owner_recovery))),
+        )
+        .await
+        .unwrap_err();
+        assert_eq!((err.0, err.1), (StatusCode::CONFLICT, "totp_not_enabled"));
+        // The same code still works on a real target, once.
+        let _ = enable(&s).await;
+        let resp = owner_reset(
+            State(s.clone()),
+            Extension(owner()),
+            Path("u-member".into()),
+            Json(reset_body(None, Some(&owner_recovery))),
+        )
+        .await
+        .unwrap();
+        assert_eq!(body_json(resp).await["totp_enabled"], false);
+        let _ = enable(&s).await;
+        clear_rate_buckets(&s).await;
+        let err = owner_reset(
+            State(s.clone()),
+            Extension(owner()),
+            Path("u-member".into()),
+            Json(reset_body(None, Some(&owner_recovery))),
+        )
+        .await
+        .unwrap_err();
+        assert_eq!(err.1, "totp_invalid", "spent code stays spent");
+    }
+
+    /// Major 7 race: a sign-in that passed the gate before an
+    /// enroll confirm must not write its session after the
+    /// confirm revoked every other session. The interleaving is
+    /// driven at the function boundary (gate, then confirm, then
+    /// persist), which is exactly the order two concurrent
+    /// requests can commit in.
+    #[tokio::test]
+    async fn login_started_before_enroll_confirm_writes_no_session() {
+        let fake = fake_mail().await;
+        let s = test_state(&fake).await;
+        // Enroll starts; pending does not gate sign-in.
+        let resp = enroll(
+            State(s.clone()),
+            Extension(member()),
+            Json(EnrollBody {
+                password: member_pass(),
+            }),
+        )
+        .await
+        .unwrap();
+        let secret = base32_decode(body_json(resp).await["secret"].as_str().unwrap());
+        // The racing sign-in verifies its password and passes the
+        // gate with no code, because nothing is active yet.
+        let proof = check_login_factor(&s, "member@x.id", "127.0.0.1", None)
+            .await
+            .unwrap();
+        assert_eq!(proof.factor(), LoginFactor::None);
+        // Confirm lands and revokes the member's other sessions.
+        let code = totp::code_at(&secret, totp::step_at(chrono::Utc::now().timestamp()));
+        let resp = confirm(
+            State(s.clone()),
+            Extension(member()),
+            Json(ConfirmBody { code }),
+        )
+        .await
+        .unwrap();
+        let recovery_code = body_json(resp).await["recovery_codes"][0]
+            .as_str()
+            .unwrap()
+            .to_string();
+        // The in-flight sign-in now tries to persist its session:
+        // refused, and no new live session exists for the member
+        // beyond the acting one the confirm kept.
+        let expiry = auth::expiry_at();
+        let err = crate::apply::persist_login(
+            &s,
+            "member@x.id",
+            "acct-1",
+            "racing-token",
+            &expiry,
+            "app-secret",
+            "cred-racing",
+            &proof,
+        )
+        .await
+        .unwrap_err();
+        assert_eq!((err.0, err.1), (StatusCode::UNAUTHORIZED, "totp_required"));
+        let live: Vec<String> = sqlx::query_scalar(
+            "SELECT id FROM auth_sessions WHERE user_id = 'u-member' AND revoked_at IS NULL",
+        )
+        .fetch_all(&s.pool)
+        .await
+        .unwrap();
+        assert_eq!(live, vec!["sess-member".to_string()]);
+        // A fresh sign-in without a code prompts as usual, and
+        // one with the next-step code still gets in: the recheck
+        // binds to the same enrollment, it does not block it.
+        let err = login_attempt(&s, None).await.unwrap_err();
+        assert_eq!(err.1, "totp_required");
+        let step = totp::step_at(chrono::Utc::now().timestamp());
+        let resp = login_attempt(&s, Some(&totp::code_at(&secret, step + 1)))
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), StatusCode::OK);
+
+        // The mirror race: a sign-in that proved the factor, then
+        // the factor is removed (owner reset) before persist.
+        // The proof names an enrollment that no longer exists, so
+        // the session is refused and the retry runs password-only.
+        clear_rate_buckets(&s).await;
+        let proof = check_login_factor(&s, "member@x.id", "127.0.0.1", Some(&recovery_code))
+            .await
+            .unwrap();
+        assert_eq!(proof.factor(), LoginFactor::RecoveryCode);
+        owner_reset(
+            State(s.clone()),
+            Extension(owner()),
+            Path("u-member".into()),
+            Json(reset_body(Some(&member_pass()), None)),
+        )
+        .await
+        .unwrap();
+        let err = crate::apply::persist_login(
+            &s,
+            "member@x.id",
+            "acct-1",
+            "racing-token-2",
+            &expiry,
+            "app-secret",
+            "cred-racing-2",
+            &proof,
+        )
+        .await
+        .unwrap_err();
+        assert_eq!((err.0, err.1), (StatusCode::UNAUTHORIZED, "totp_required"));
+        let live: i64 = sqlx::query_scalar(
+            "SELECT COUNT(*) FROM auth_sessions WHERE user_id = 'u-member' AND revoked_at IS NULL",
+        )
+        .fetch_one(&s.pool)
+        .await
+        .unwrap();
+        assert_eq!(live, 0, "owner reset revoked all, racing login added none");
     }
 
     #[tokio::test]

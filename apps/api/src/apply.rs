@@ -3064,13 +3064,15 @@ pub(crate) async fn bootstrap_owner_for_session(
 
 /// Persist a successful login: upsert the user row, read their id,
 /// status, and role, run the one-time owner bootstrap, upsert
-/// their primary mailbox, insert the session, all in one
+/// their primary mailbox, recheck the TOTP proof, insert the
+/// session, all in one
 /// `BEGIN IMMEDIATE` transaction. A disabled account is a failed
 /// login, not an infra error: the check runs inside the
 /// transaction before the mailbox upsert, and the error returns
 /// without a commit, so the dropped transaction rolls everything
 /// back (the caller then destroys the just-minted app password,
 /// since the session row never landed).
+#[allow(clippy::too_many_arguments)]
 pub(crate) async fn persist_login(
     s: &AppState,
     email: &str,
@@ -3079,6 +3081,7 @@ pub(crate) async fn persist_login(
     session_expiry: &chrono::DateTime<chrono::Utc>,
     app_secret: &str,
     cred_id: &str,
+    proof: &crate::two_factor::LoginProof,
 ) -> Result<String, ApiError> {
     let now = auth::now();
     let mut tx = s.pool.begin_with("BEGIN IMMEDIATE").await?;
@@ -3087,6 +3090,14 @@ pub(crate) async fn persist_login(
     if status != "active" {
         return Err(ApiError(StatusCode::FORBIDDEN, "account_disabled"));
     }
+    // The TOTP gate ran before the app password was minted, on
+    // state that may have changed since: an enroll confirm (or
+    // disable, or owner reset) that committed in between revoked
+    // the sessions that existed then, and this in-flight sign-in
+    // must not write a fresh session past it. Recheck the proof
+    // against the enrollment active now, inside this write
+    // transaction, before the session row exists.
+    crate::two_factor::recheck_login_factor_tx(&mut tx, &user_id, proof).await?;
     bootstrap_owner_in_tx(s, &mut tx, &user_id, email, &role, None, &now).await?;
     session_db::upsert_mailbox(
         &mut tx,

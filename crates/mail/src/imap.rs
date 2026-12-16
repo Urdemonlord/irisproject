@@ -25,10 +25,13 @@
 //! EXAMINE plus `BODY.PEEK[]` means import never changes flags on
 //! the source mailbox: nothing gets marked read by being copied.
 
-use iris_config::limits::{IMPORT_CONNECT_TIMEOUT_SECS, IMPORT_READ_TIMEOUT_SECS};
+use iris_config::limits::{
+    IMPORT_CONNECT_TIMEOUT_SECS, IMPORT_READ_TIMEOUT_SECS, MAX_IMPORT_FOLDER_EXISTS,
+};
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 use thiserror::Error;
 use tokio::io::{AsyncBufReadExt, AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, BufReader};
 use tokio::net::TcpStream;
@@ -45,6 +48,32 @@ const RESPONSE_OVERHEAD_BYTES: usize = 1024 * 1024;
 /// Most addresses one host may resolve to before the answer is
 /// treated as hostile. Real IMAP hosts return a handful.
 const MAX_RESOLVED_ADDRS: usize = 64;
+/// Most lines one command response may contain. The byte cap on
+/// the whole response already bounds this; the line cap bounds
+/// the loop itself if a future caller raises the byte cap, and
+/// stops a server dripping tiny untagged lines forever. A header
+/// batch is 100 messages and a folder list is thousands of lines
+/// at most, so this is far above any real response.
+const MAX_RESPONSE_LINES: usize = 100_000;
+/// Most FETCH entries one response may parse into, most items
+/// one entry may carry, most flags one list may carry, and most
+/// folders one LIST may return. Real values are 100, about 5,
+/// about 5 and thousands; the caps turn a hostile response into
+/// a clean protocol error instead of unbounded allocation in a
+/// synchronous parser the job cannot cancel.
+const MAX_FETCH_ENTRIES: usize = 10_000;
+const MAX_FETCH_ITEMS_PER_ENTRY: usize = 64;
+const MAX_FLAGS_PER_LIST: usize = 64;
+const MAX_LIST_FOLDERS: usize = 10_000;
+/// Wall-clock budget for one synchronous parse. Parsing a capped
+/// response takes milliseconds; past this the response is
+/// hostile or the parser is stuck, and either way the job must
+/// get its thread back.
+const PARSE_DEADLINE: Duration = Duration::from_secs(5);
+/// Literal reads are chunked so cancel and the download cap are
+/// re-checked while a large body is still arriving, not only
+/// after it has fully landed in memory.
+const READ_CHUNK_BYTES: usize = 64 * 1024;
 
 #[derive(Debug, Error)]
 pub enum ImapError {
@@ -72,6 +101,17 @@ pub enum ImapError {
     /// not read, so the connection is desynced and unusable.
     #[error("import message too large")]
     TooLarge,
+    /// The job's total download cap is spent: every byte read
+    /// from the socket counts, not only bytes that landed in the
+    /// mailbox. The connection may be desynced (a literal was
+    /// refused unread), so callers must not reuse the client.
+    #[error("import download limit reached")]
+    DownloadLimit,
+    /// The user cancelled the job. Raised at the next line or
+    /// literal chunk boundary, so a hostile or slow server
+    /// cannot hold the job slot past a cancel.
+    #[error("import cancelled")]
+    Cancelled,
 }
 
 /// How TLS starts. There is deliberately no plaintext variant.
@@ -455,9 +495,13 @@ pub async fn connect(
             Ok(client) => return Ok(client),
             // A refused LOGIN or a protocol failure will not heal
             // on the next address; only transport failures retry.
-            Err(err @ (ImapError::Auth | ImapError::Protocol(_) | ImapError::Blocked(_))) => {
-                return Err(err)
-            }
+            Err(
+                err @ (ImapError::Auth
+                | ImapError::Protocol(_)
+                | ImapError::Blocked(_)
+                | ImapError::DownloadLimit
+                | ImapError::Cancelled),
+            ) => return Err(err),
             Err(err) => last_err = err,
         }
     }
@@ -510,9 +554,14 @@ async fn connect_one(
         TlsMode::StartTls => {
             let mut plain = ImapClient::new(tcp);
             let preauth = plain.read_greeting().await?;
+            // The plaintext greeting and STARTTLS answer are
+            // downloaded bytes too; carry the count into the
+            // TLS client so the job cap charges for them.
+            let pre_tls_bytes = plain.bytes_read();
             let tcp = plain.starttls().await?;
             let stream = upgrade(tcp).await?;
             let mut client = ImapClient::new(stream);
+            client.bytes_read = pre_tls_bytes;
             if !preauth {
                 client.login(username, password).await?;
             }
@@ -548,6 +597,40 @@ enum TaggedStatus {
     Bad,
 }
 
+/// Job cancel signal shared between the worker (which polls the
+/// database) and the client (which checks it at line and chunk
+/// boundaries and wakes a blocked read the moment it fires, so
+/// a silent or slow-dripping server cannot hold the job slot
+/// until the read timeout).
+pub struct CancelSignal {
+    cancelled: AtomicBool,
+    notify: tokio::sync::Notify,
+}
+
+impl CancelSignal {
+    pub fn new() -> Self {
+        Self {
+            cancelled: AtomicBool::new(false),
+            notify: tokio::sync::Notify::new(),
+        }
+    }
+
+    pub fn cancel(&self) {
+        self.cancelled.store(true, Ordering::Relaxed);
+        self.notify.notify_waiters();
+    }
+
+    pub fn is_cancelled(&self) -> bool {
+        self.cancelled.load(Ordering::Relaxed)
+    }
+}
+
+impl Default for CancelSignal {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
 /// A connected IMAP session over any stream. Production uses a
 /// TLS stream from `connect`; tests drive it over an in-memory
 /// pipe with a fake server, so no test touches the network.
@@ -555,6 +638,19 @@ pub struct ImapClient<S> {
     stream: BufReader<S>,
     tag: u32,
     read_timeout: Duration,
+    /// Every byte consumed from the socket since connect,
+    /// greeting included. This is the number the job's total
+    /// cap is charged against, so header batches, duplicates
+    /// and refused messages all cost the same as imported mail.
+    bytes_read: u64,
+    /// Total download cap for the job, set by the caller after
+    /// connect. Bytes read before it was set (greeting, LOGIN)
+    /// still count toward it.
+    download_limit: Option<u64>,
+    /// Set by the caller when the user cancels the job. Checked
+    /// at every line and literal-chunk boundary, and wakes a
+    /// blocked read.
+    cancel_signal: Option<Arc<CancelSignal>>,
 }
 
 impl<S: AsyncRead + AsyncWrite + Unpin> ImapClient<S> {
@@ -563,6 +659,66 @@ impl<S: AsyncRead + AsyncWrite + Unpin> ImapClient<S> {
             stream: BufReader::new(stream),
             tag: 0,
             read_timeout: Duration::from_secs(IMPORT_READ_TIMEOUT_SECS),
+            bytes_read: 0,
+            download_limit: None,
+            cancel_signal: None,
+        }
+    }
+
+    /// Cap total bytes downloaded over this connection. Reading
+    /// past the cap fails with `DownloadLimit`; a literal that
+    /// would cross it is refused before it is read.
+    pub fn set_download_limit(&mut self, limit: u64) {
+        self.download_limit = Some(limit);
+    }
+
+    /// Hand the client the job's cancel signal. Once it fires,
+    /// a blocked read wakes and the next line or literal chunk
+    /// boundary fails with `Cancelled`.
+    pub fn set_cancel_signal(&mut self, signal: Arc<CancelSignal>) {
+        self.cancel_signal = Some(signal);
+    }
+
+    /// Bytes consumed from the socket so far.
+    pub fn bytes_read(&self) -> u64 {
+        self.bytes_read
+    }
+
+    fn check_cancel(&self) -> Result<(), ImapError> {
+        if self
+            .cancel_signal
+            .as_ref()
+            .is_some_and(|signal| signal.is_cancelled())
+        {
+            Err(ImapError::Cancelled)
+        } else {
+            Ok(())
+        }
+    }
+
+    /// Charge `n` freshly read bytes against the download cap.
+    fn account_bytes(&mut self, n: u64) -> Result<(), ImapError> {
+        self.bytes_read = self.bytes_read.saturating_add(n);
+        if self
+            .download_limit
+            .is_some_and(|limit| self.bytes_read > limit)
+        {
+            Err(ImapError::DownloadLimit)
+        } else {
+            Ok(())
+        }
+    }
+
+    /// Refuse work that would cross the download cap before it
+    /// is read, so an over-cap literal is never downloaded.
+    fn check_download_budget(&self, extra: u64) -> Result<(), ImapError> {
+        if self
+            .download_limit
+            .is_some_and(|limit| self.bytes_read.saturating_add(extra) > limit)
+        {
+            Err(ImapError::DownloadLimit)
+        } else {
+            Ok(())
         }
     }
 
@@ -570,11 +726,31 @@ impl<S: AsyncRead + AsyncWrite + Unpin> ImapClient<S> {
     async fn read_line(&mut self) -> Result<Vec<u8>, ImapError> {
         let mut line = Vec::new();
         loop {
-            let buf = self
-                .stream
-                .fill_buf()
-                .await
-                .map_err(|_| ImapError::Unavailable("connection lost"))?;
+            self.check_cancel()?;
+            // Race the read against cancel so a silent server
+            // cannot hold the job until the read timeout. The
+            // read future is only dropped when cancelling, when
+            // the connection is being abandoned anyway.
+            let signal = self.cancel_signal.clone();
+            let buf = match &signal {
+                Some(signal) => {
+                    let notified = signal.notify.notified();
+                    tokio::pin!(notified);
+                    notified.as_mut().enable();
+                    self.check_cancel()?;
+                    tokio::select! {
+                        biased;
+                        _ = &mut notified => return Err(ImapError::Cancelled),
+                        buf = self.stream.fill_buf() => buf
+                            .map_err(|_| ImapError::Unavailable("connection lost"))?,
+                    }
+                }
+                None => self
+                    .stream
+                    .fill_buf()
+                    .await
+                    .map_err(|_| ImapError::Unavailable("connection lost"))?,
+            };
             if buf.is_empty() {
                 return Err(ImapError::Unavailable("connection closed"));
             }
@@ -585,6 +761,7 @@ impl<S: AsyncRead + AsyncWrite + Unpin> ImapClient<S> {
                     }
                     line.extend_from_slice(&buf[..pos]);
                     self.stream.consume(pos + 1);
+                    self.account_bytes(pos as u64 + 1)?;
                     if line.last() == Some(&b'\r') {
                         line.pop();
                     }
@@ -597,18 +774,46 @@ impl<S: AsyncRead + AsyncWrite + Unpin> ImapClient<S> {
                     let len = buf.len();
                     line.extend_from_slice(buf);
                     self.stream.consume(len);
+                    self.account_bytes(len as u64)?;
                 }
             }
         }
     }
 
-    /// Read exactly `n` literal bytes.
+    /// Read exactly `n` literal bytes, in chunks so cancel and
+    /// the download cap are re-checked while it arrives. A
+    /// literal that would cross the cap is refused unread.
     async fn read_exact(&mut self, n: usize) -> Result<Vec<u8>, ImapError> {
+        self.check_download_budget(n as u64)?;
         let mut buf = vec![0u8; n];
-        self.stream
-            .read_exact(&mut buf)
-            .await
-            .map_err(|_| ImapError::Unavailable("connection lost"))?;
+        let mut filled = 0;
+        while filled < n {
+            self.check_cancel()?;
+            let end = (filled + READ_CHUNK_BYTES).min(n);
+            let signal = self.cancel_signal.clone();
+            match &signal {
+                Some(signal) => {
+                    let notified = signal.notify.notified();
+                    tokio::pin!(notified);
+                    notified.as_mut().enable();
+                    self.check_cancel()?;
+                    tokio::select! {
+                        biased;
+                        _ = &mut notified => return Err(ImapError::Cancelled),
+                        read = self.stream.read_exact(&mut buf[filled..end]) => read
+                            .map_err(|_| ImapError::Unavailable("connection lost"))?,
+                    };
+                }
+                None => {
+                    self.stream
+                        .read_exact(&mut buf[filled..end])
+                        .await
+                        .map_err(|_| ImapError::Unavailable("connection lost"))?;
+                }
+            }
+            self.account_bytes((end - filled) as u64)?;
+            filled = end;
+        }
         Ok(buf)
     }
 
@@ -624,7 +829,12 @@ impl<S: AsyncRead + AsyncWrite + Unpin> ImapClient<S> {
     ) -> Result<(TaggedStatus, Vec<u8>), ImapError> {
         let cap = max_total;
         let mut out = Vec::new();
+        let mut lines = 0usize;
         loop {
+            lines += 1;
+            if lines > MAX_RESPONSE_LINES {
+                return Err(ImapError::Protocol("response has too many lines"));
+            }
             let line = self.read_line().await?;
             if line.starts_with(b"* BYE") {
                 return Err(ImapError::Unavailable("server closed the session"));
@@ -685,6 +895,7 @@ impl<S: AsyncRead + AsyncWrite + Unpin> ImapClient<S> {
         max_literal: usize,
         max_total: usize,
     ) -> Result<(TaggedStatus, Vec<u8>), ImapError> {
+        self.check_cancel()?;
         self.tag += 1;
         let tag = format!("a{:03}", self.tag);
         let line = format!("{tag} {command}\r\n");
@@ -767,7 +978,7 @@ impl<S: AsyncRead + AsyncWrite + Unpin> ImapClient<S> {
     pub async fn list_folders(&mut self) -> Result<Vec<RemoteFolder>, ImapError> {
         let (status, response) = self.command("LIST \"\" \"*\"", MAX_LINE_BYTES).await?;
         match status {
-            TaggedStatus::Ok => parse_list(&response),
+            TaggedStatus::Ok => parse_list(&response, self.cancel_signal.clone()),
             _ => Err(ImapError::Protocol("folder list refused")),
         }
     }
@@ -812,7 +1023,20 @@ impl<S: AsyncRead + AsyncWrite + Unpin> ImapClient<S> {
             )
             .await?;
         match status {
-            TaggedStatus::Ok => parse_fetch_headers(&response),
+            TaggedStatus::Ok => {
+                let metas = parse_fetch_headers(&response, self.cancel_signal.clone())?;
+                // More entries than asked for, or entries outside
+                // the asked range, is a hostile server inflating
+                // the batch the caller bounded.
+                if metas.len() > batch
+                    || metas
+                        .iter()
+                        .any(|meta| meta.seq < start_seq || meta.seq > end_seq)
+                {
+                    return Err(ImapError::Protocol("header fetch out of range"));
+                }
+                Ok(metas)
+            }
             _ => Err(ImapError::Protocol("header fetch refused")),
         }
     }
@@ -829,7 +1053,7 @@ impl<S: AsyncRead + AsyncWrite + Unpin> ImapClient<S> {
         let command = format!("FETCH {seq} (BODY.PEEK[])");
         let (status, response) = self.command(&command, max_bytes).await?;
         match status {
-            TaggedStatus::Ok => parse_fetch_body(&response),
+            TaggedStatus::Ok => parse_fetch_body(&response, self.cancel_signal.clone()),
             _ => Err(ImapError::Protocol("message fetch refused")),
         }
     }
@@ -837,6 +1061,12 @@ impl<S: AsyncRead + AsyncWrite + Unpin> ImapClient<S> {
     /// Best-effort LOGOUT. Failure here changes nothing: the mail
     /// is already copied or the job already failed.
     pub async fn logout(&mut self) {
+        // After cancel or the download cap the connection may be
+        // desynced and the server may never answer; dropping it
+        // is the clean end, waiting out the read timeout is not.
+        if self.check_cancel().is_err() || self.check_download_budget(1).is_err() {
+            return;
+        }
         let _ = self.command("LOGOUT", 0).await;
     }
 }
@@ -866,6 +1096,49 @@ fn literal_len(line: &[u8]) -> Option<usize> {
         return None;
     }
     digits.parse().ok()
+}
+
+/// Iteration, deadline and cancel budget for one synchronous
+/// parse. The parsers below run on the job's thread with no
+/// await point, so a hostile response that makes a loop spin
+/// without consuming input would otherwise hold a worker thread
+/// and grow memory until the process dies, and the job's cancel
+/// would never be read. Every loop ticks this budget and checks
+/// that it actually consumed input; either failure is a clean
+/// protocol error (or `Cancelled`), never a spin.
+struct ParseBudget {
+    deadline: Instant,
+    iterations: u64,
+    cancel_signal: Option<Arc<CancelSignal>>,
+}
+
+impl ParseBudget {
+    fn new(cancel_signal: Option<Arc<CancelSignal>>) -> Self {
+        Self {
+            deadline: Instant::now() + PARSE_DEADLINE,
+            iterations: 0,
+            cancel_signal,
+        }
+    }
+
+    fn tick(&mut self) -> Result<(), ImapError> {
+        self.iterations += 1;
+        // Clock and flag reads every iteration would cost more
+        // than the parse; every 1024 ticks is still sub-ms.
+        if self.iterations.is_multiple_of(1024) {
+            if self
+                .cancel_signal
+                .as_ref()
+                .is_some_and(|signal| signal.is_cancelled())
+            {
+                return Err(ImapError::Cancelled);
+            }
+            if Instant::now() > self.deadline {
+                return Err(ImapError::Protocol("response parse timed out"));
+            }
+        }
+        Ok(())
+    }
 }
 
 /// Cursor over a response for the small parsers below. Responses
@@ -994,10 +1267,11 @@ impl<'a> Cursor<'a> {
     }
 
     /// Read a parenthesized flag list: `(\Seen \Flagged)`.
-    fn flag_list(&mut self) -> Result<Vec<String>, ImapError> {
+    fn flag_list(&mut self, budget: &mut ParseBudget) -> Result<Vec<String>, ImapError> {
         self.expect(b'(')?;
         let mut flags = Vec::new();
         loop {
+            budget.tick()?;
             self.skip_spaces();
             match self.peek() {
                 Some(b')') => {
@@ -1005,7 +1279,20 @@ impl<'a> Cursor<'a> {
                     return Ok(flags);
                 }
                 None | Some(b'\n') => return Err(ImapError::Protocol("unterminated flags")),
-                _ => flags.push(self.atom()),
+                _ => {
+                    let before = self.pos;
+                    let flag = self.atom();
+                    // atom() stops at \r without consuming it; a
+                    // flag list containing one must error, not
+                    // push empty flags forever.
+                    if self.pos == before || flag.is_empty() {
+                        return Err(ImapError::Protocol("bad flag list"));
+                    }
+                    flags.push(flag);
+                    if flags.len() > MAX_FLAGS_PER_LIST {
+                        return Err(ImapError::Protocol("too many flags"));
+                    }
+                }
             }
         }
     }
@@ -1021,17 +1308,25 @@ impl<'a> Cursor<'a> {
     }
 }
 
-fn parse_list(response: &[u8]) -> Result<Vec<RemoteFolder>, ImapError> {
+fn parse_list(
+    response: &[u8],
+    cancel_signal: Option<Arc<CancelSignal>>,
+) -> Result<Vec<RemoteFolder>, ImapError> {
+    let mut budget = ParseBudget::new(cancel_signal);
     let mut folders = Vec::new();
     let mut cursor = Cursor::new(response);
     while cursor.peek().is_some() {
+        budget.tick()?;
         let line_start = cursor.pos;
         if !response[line_start..].starts_with(b"* LIST ") {
             cursor.next_line();
+            if cursor.pos == line_start {
+                return Err(ImapError::Protocol("bad folder list"));
+            }
             continue;
         }
         cursor.pos += b"* LIST ".len();
-        let flags = cursor.flag_list()?;
+        let flags = cursor.flag_list(&mut budget)?;
         cursor.skip_spaces();
         let delimiter = if response[cursor.pos..].starts_with(b"NIL") {
             cursor.pos += 3;
@@ -1050,6 +1345,9 @@ fn parse_list(response: &[u8]) -> Result<Vec<RemoteFolder>, ImapError> {
         cursor.next_line();
         if raw_name.is_empty() {
             continue;
+        }
+        if folders.len() >= MAX_LIST_FOLDERS {
+            return Err(ImapError::Protocol("too many folders"));
         }
         folders.push(RemoteFolder {
             name: decode_modified_utf7(&raw_name),
@@ -1077,8 +1375,15 @@ fn parse_examine(response: &[u8]) -> Result<ExamineInfo, ImapError> {
             uid_validity = digits.parse().ok();
         }
     }
+    let exists = exists.ok_or(ImapError::Protocol("examine gave no count"))?;
+    // A count no import job could ever walk is a broken or
+    // hostile server. Refusing it here keeps the folder walk,
+    // the job total and the batch loop bounded by a real number.
+    if exists > MAX_IMPORT_FOLDER_EXISTS {
+        return Err(ImapError::Protocol("folder count too large"));
+    }
     Ok(ExamineInfo {
-        exists: exists.ok_or(ImapError::Protocol("examine gave no count"))?,
+        exists,
         uid_validity,
     })
 }
@@ -1095,10 +1400,15 @@ enum FetchValue {
 type FetchEntry = (u32, Vec<(String, FetchValue)>);
 
 /// Parse every `* n FETCH (...)` in a response into (seq, items).
-fn parse_fetch_items(response: &[u8]) -> Result<Vec<FetchEntry>, ImapError> {
+fn parse_fetch_items(
+    response: &[u8],
+    cancel_signal: Option<Arc<CancelSignal>>,
+) -> Result<Vec<FetchEntry>, ImapError> {
+    let mut budget = ParseBudget::new(cancel_signal);
     let mut out = Vec::new();
     let mut cursor = Cursor::new(response);
     while cursor.peek().is_some() {
+        budget.tick()?;
         // Find the next "* <seq> FETCH (" at a line start. Literal
         // content is consumed by the item parser below, so a
         // message body containing this text is never matched here:
@@ -1122,7 +1432,13 @@ fn parse_fetch_items(response: &[u8]) -> Result<Vec<FetchEntry>, ImapError> {
             };
         if !is_fetch {
             cursor.next_line();
+            if cursor.pos == line_start {
+                return Err(ImapError::Protocol("bad fetch response"));
+            }
             continue;
+        }
+        if out.len() >= MAX_FETCH_ENTRIES {
+            return Err(ImapError::Protocol("too many fetch entries"));
         }
         cursor.pos += 2;
         let seq: u32 = cursor
@@ -1136,6 +1452,7 @@ fn parse_fetch_items(response: &[u8]) -> Result<Vec<FetchEntry>, ImapError> {
         cursor.expect(b'(')?;
         let mut items = Vec::new();
         loop {
+            budget.tick()?;
             cursor.skip_spaces();
             match cursor.peek() {
                 Some(b')') => {
@@ -1145,15 +1462,28 @@ fn parse_fetch_items(response: &[u8]) -> Result<Vec<FetchEntry>, ImapError> {
                 None => return Err(ImapError::Protocol("unterminated fetch")),
                 _ => {}
             }
+            // Guard: every item must consume input and the entry
+            // must stay small. atom() stops at \n and \r without
+            // consuming them, so an unterminated entry like
+            // `(UID 1\n` would otherwise push empty items
+            // forever on the job thread, growing memory with no
+            // await point where cancel could be read.
+            let before = cursor.pos;
             let key = cursor.atom();
             cursor.skip_spaces();
             let value = match cursor.peek() {
-                Some(b'(') => FetchValue::Flags(cursor.flag_list()?),
+                Some(b'(') => FetchValue::Flags(cursor.flag_list(&mut budget)?),
                 Some(b'"') => FetchValue::Quoted(cursor.quoted()?),
                 Some(b'{') => FetchValue::Literal(cursor.literal()?),
                 _ => FetchValue::Atom(cursor.atom()),
             };
+            if cursor.pos == before || key.is_empty() {
+                return Err(ImapError::Protocol("bad fetch item"));
+            }
             items.push((key, value));
+            if items.len() > MAX_FETCH_ITEMS_PER_ENTRY {
+                return Err(ImapError::Protocol("too many fetch items"));
+            }
         }
         cursor.next_line();
         out.push((seq, items));
@@ -1161,9 +1491,33 @@ fn parse_fetch_items(response: &[u8]) -> Result<Vec<FetchEntry>, ImapError> {
     Ok(out)
 }
 
-fn parse_fetch_headers(response: &[u8]) -> Result<Vec<MessageMeta>, ImapError> {
-    let mut metas = Vec::new();
-    for (seq, items) in parse_fetch_items(response)? {
+fn parse_fetch_headers(
+    response: &[u8],
+    cancel_signal: Option<Arc<CancelSignal>>,
+) -> Result<Vec<MessageMeta>, ImapError> {
+    let mut metas: Vec<MessageMeta> = Vec::new();
+    // Unsolicited flag updates are legal during FETCH (RFC 3501
+    // section 5.2): the server may report a concurrent flag
+    // change for any message in the folder, including one outside
+    // the requested range. A FLAGS-only entry is that
+    // notification, not a requested header record, so it never
+    // counts against the batch range or size the caller bounded.
+    // When it names a message already in the batch, its flags are
+    // the fresher ones and replace the record's.
+    let mut flag_updates: Vec<(u32, Vec<String>)> = Vec::new();
+    for (seq, items) in parse_fetch_items(response, cancel_signal)? {
+        if !items.is_empty()
+            && items
+                .iter()
+                .all(|(key, value)| key == "FLAGS" && matches!(value, FetchValue::Flags(_)))
+        {
+            for (_, value) in items {
+                if let FetchValue::Flags(flags) = value {
+                    flag_updates.push((seq, flags));
+                }
+            }
+            continue;
+        }
         let mut meta = MessageMeta {
             seq,
             uid: None,
@@ -1190,12 +1544,20 @@ fn parse_fetch_headers(response: &[u8]) -> Result<Vec<MessageMeta>, ImapError> {
         }
         metas.push(meta);
     }
+    for (seq, flags) in flag_updates {
+        if let Some(meta) = metas.iter_mut().find(|m| m.seq == seq) {
+            meta.flags = flags;
+        }
+    }
     metas.sort_by_key(|m| m.seq);
     Ok(metas)
 }
 
-fn parse_fetch_body(response: &[u8]) -> Result<Vec<u8>, ImapError> {
-    for (_, items) in parse_fetch_items(response)? {
+fn parse_fetch_body(
+    response: &[u8],
+    cancel_signal: Option<Arc<CancelSignal>>,
+) -> Result<Vec<u8>, ImapError> {
+    for (_, items) in parse_fetch_items(response, cancel_signal)? {
         for (key, value) in items {
             if key.starts_with("BODY[") {
                 if let FetchValue::Literal(bytes) = value {
@@ -1656,6 +2018,189 @@ mod tests {
         client.read_greeting().await.unwrap();
         let _stream = client.starttls().await.unwrap();
         assert!(sent.lock().await.iter().any(|l| l.contains("STARTTLS")));
+    }
+
+    #[test]
+    fn hostile_fetch_parse_without_progress_errors_instead_of_spinning() {
+        // Unterminated entry and a CR inside a flag list both
+        // used to spin the synchronous parser forever, pushing
+        // empty items with no await point where cancel could be
+        // read. Parse on a side thread so a regression fails
+        // this test by timeout instead of hanging the suite.
+        for response in [
+            b"* 1 FETCH (UID 11 RFC822.SIZE 10\na001 OK done\n".to_vec(),
+            b"* 1 FETCH (FLAGS (\\Seen\r) UID 11)\na001 OK done\n".to_vec(),
+            b"* 1 FETCH (UID 11 FLAGS (\r))\na001 OK done\n".to_vec(),
+        ] {
+            let (tx, rx) = std::sync::mpsc::channel();
+            std::thread::spawn(move || {
+                let _ = tx.send(parse_fetch_headers(&response, None).map(|_| ()));
+            });
+            let result = rx
+                .recv_timeout(Duration::from_millis(500))
+                .expect("hostile parse must terminate");
+            assert!(
+                matches!(result, Err(ImapError::Protocol(_))),
+                "hostile parse must be a clean protocol error: {result:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn unsolicited_flag_updates_do_not_fail_the_header_batch() {
+        // Batch 1:2 plus a legal unsolicited flag update for
+        // message 3, outside the requested range, and one for
+        // message 1 with fresher flags. The records import; the
+        // notifications do not count as extra records.
+        let header = "Message-ID: <one@example.com>\r\n\r\n";
+        // read_response joins literal markers with single
+        // newlines before the parser sees them.
+        let response = format!(
+            "* 1 FETCH (UID 11 RFC822.SIZE 512 FLAGS () BODY[HEADER.FIELDS (MESSAGE-ID)] {{{}}}\n{header}\n)\n\
+             * 3 FETCH (FLAGS (\\Seen))\n\
+             * 2 FETCH (UID 12 RFC822.SIZE 900 FLAGS () BODY[HEADER.FIELDS (MESSAGE-ID)] {{2}}\n\r\n\n)\n\
+             * 1 FETCH (FLAGS (\\Flagged))\na001 OK done\n",
+            header.len()
+        );
+        let metas = parse_fetch_headers(response.as_bytes(), None).unwrap();
+        assert_eq!(metas.len(), 2);
+        assert_eq!(metas[0].seq, 1);
+        assert_eq!(metas[0].flags, vec!["\\Flagged".to_string()]);
+        assert_eq!(metas[1].seq, 2);
+        // A FLAGS entry carrying anything else is a record again
+        // and stays subject to the caller's range guard.
+        let metas = parse_fetch_headers(b"* 9 FETCH (UID 99 FLAGS (\\Seen))\na001 OK done\n", None)
+            .unwrap();
+        assert_eq!(metas.len(), 1);
+        assert_eq!(metas[0].seq, 9);
+    }
+
+    #[test]
+    fn hostile_exists_count_is_refused() {
+        assert!(matches!(
+            parse_examine(b"* 4294967295 EXISTS\n* OK [UIDVALIDITY 1] x\n"),
+            Err(ImapError::Protocol(_))
+        ));
+        let at_cap = format!("* {MAX_IMPORT_FOLDER_EXISTS} EXISTS\n");
+        assert_eq!(
+            parse_examine(at_cap.as_bytes()).unwrap().exists,
+            MAX_IMPORT_FOLDER_EXISTS
+        );
+    }
+
+    #[tokio::test]
+    async fn hostile_endless_untagged_response_hits_response_cap() {
+        let (client_side, mut server_side) = tokio::io::duplex(64 * 1024);
+        tokio::spawn(async move {
+            let _ = server_side.write_all(b"* OK fake ready\r\n").await;
+            let mut buf = Vec::new();
+            let mut chunk = [0u8; 4096];
+            loop {
+                let Ok(n) = server_side.read(&mut chunk).await else {
+                    return;
+                };
+                if n == 0 {
+                    return;
+                }
+                buf.extend_from_slice(&chunk[..n]);
+                while let Some(pos) = buf.iter().position(|b| *b == b'\n') {
+                    let line: Vec<u8> = buf.drain(..=pos).collect();
+                    let line = String::from_utf8_lossy(&line).to_string();
+                    if line.contains("LOGIN") {
+                        let tag = line.split(' ').next().unwrap_or("a001");
+                        let _ = server_side
+                            .write_all(format!("{tag} OK logged in\r\n").as_bytes())
+                            .await;
+                    } else if line.contains("LIST") {
+                        // Untagged lines forever, never the tagged
+                        // completion.
+                        loop {
+                            if server_side.write_all(b"* OK spam\r\n").await.is_err() {
+                                return;
+                            }
+                        }
+                    }
+                }
+            }
+        });
+        let mut client = ImapClient::new(client_side);
+        client.read_greeting().await.unwrap();
+        client
+            .login("user@example.com", &["app-", "pass"].concat())
+            .await
+            .unwrap();
+        let err = tokio::time::timeout(Duration::from_secs(10), client.list_folders())
+            .await
+            .expect("endless response must terminate")
+            .unwrap_err();
+        assert!(matches!(err, ImapError::Protocol(_)), "{err:?}");
+    }
+
+    #[tokio::test]
+    async fn download_cap_counts_every_byte_not_only_imported() {
+        let (mut client, _sent) = fake_client();
+        client.read_greeting().await.unwrap();
+        client
+            .login("user@example.com", &["app-", "pass"].concat())
+            .await
+            .unwrap();
+        assert!(client.bytes_read() > 0, "greeting and LOGIN count");
+        // Header batches are downloads too: repeated batches
+        // must spend the cap even though nothing is imported.
+        client.set_download_limit(client.bytes_read() + 400);
+        let mut hit_cap = false;
+        for _ in 0..20 {
+            match client.fetch_headers(1, 2).await {
+                Ok(_) => {}
+                Err(ImapError::DownloadLimit) => {
+                    hit_cap = true;
+                    break;
+                }
+                Err(err) => panic!("unexpected error: {err:?}"),
+            }
+        }
+        assert!(hit_cap, "repeated header downloads must hit the cap");
+
+        // A body literal that would cross the cap is refused
+        // before it is read.
+        let (mut client, _sent) = fake_client();
+        client.read_greeting().await.unwrap();
+        client
+            .login("user@example.com", &["app-", "pass"].concat())
+            .await
+            .unwrap();
+        client.set_download_limit(client.bytes_read() + 10);
+        let err = client.fetch_message(1, 1024 * 1024).await.unwrap_err();
+        assert!(matches!(err, ImapError::DownloadLimit), "{err:?}");
+    }
+
+    #[tokio::test]
+    async fn cancel_wakes_a_blocked_read() {
+        let (client_side, mut server_side) = tokio::io::duplex(64 * 1024);
+        tokio::spawn(async move {
+            let _ = server_side.write_all(b"* OK fake ready\r\n").await;
+            // Then silence: no LOGIN or LIST answer ever comes.
+            let mut chunk = [0u8; 4096];
+            loop {
+                match server_side.read(&mut chunk).await {
+                    Ok(0) | Err(_) => return,
+                    Ok(_) => {}
+                }
+            }
+        });
+        let mut client = ImapClient::new(client_side);
+        client.read_greeting().await.unwrap();
+        let signal = Arc::new(CancelSignal::new());
+        client.set_cancel_signal(signal.clone());
+        tokio::spawn(async move {
+            tokio::time::sleep(Duration::from_millis(50)).await;
+            signal.cancel();
+        });
+        let err = tokio::time::timeout(Duration::from_secs(5), client.list_folders())
+            .await
+            .expect("cancel must wake the blocked read")
+            .unwrap_err();
+        assert!(matches!(err, ImapError::Cancelled), "{err:?}");
     }
 
     #[tokio::test]

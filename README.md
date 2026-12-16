@@ -237,7 +237,9 @@ is created before the code passes. Codes are single-use inside
 their validity window, and failed checks are rate limited per
 user. Turning the factor off needs the password and a current
 code. The owner can reset another person's factor in Admin,
-People (lost authenticator and recovery codes); that revokes
+People (lost authenticator and recovery codes), after step-up
+auth with the owner's own account password or code (an app
+password or API key does not count); that revokes
 their sessions and is audited (`security.totp_reset`), as are
 enabling and disabling. The TOTP secret is stored sealed with a
 key derived from the server secret, never in plaintext.
@@ -247,7 +249,7 @@ GET  /api/v1/account/security                  -> {totp_enabled, totp_pending, r
 POST /api/v1/account/security/totp/enroll      {password} -> {secret, otpauth_url, expires_at} (once)
 POST /api/v1/account/security/totp/confirm     {code} -> {totp_enabled, recovery_codes} (once)
 POST /api/v1/account/security/totp/disable     {password, code}
-POST /api/v1/company/people/:id/totp-reset     (owner only, never on oneself)
+POST /api/v1/company/people/:id/totp-reset     {password} or {code} (owner only, never on oneself)
 POST /auth/login                               {email, password, totp_code?}
 ```
 
@@ -645,7 +647,11 @@ restore drill on a throwaway install before you need it. Restoring
 only the IRIS database brings back accounts and access, but no
 mail. Restoring only Stalwart brings back mail, but no IRIS roles
 or links. Treat the `.irisbak` file like a password: it contains
-session token hashes and sealed two-factor secrets.
+session token hashes, sealed two-factor secrets, and the
+`pending_sends` table, whose rows hold queued outgoing mail in
+plaintext (subject, body and base64 attachments) while it waits
+out the undo window. Anyone who can read the file can read that
+mail.
 
 The download is a consistent copy made with SQLite `VACUUM INTO`,
 plus a manifest with the IRIS version, applied migrations, size
@@ -653,8 +659,13 @@ and SHA-256 checksum. Restore works in three steps:
 
 1. Pick the file and run the dry run. IRIS validates the checksum,
    the SQLite integrity, the schema and the migration versions,
-   and reports counts. A file from a newer IRIS version is
-   refused. Nothing changes yet.
+   and reports counts. The database must contain only the tables
+   and indexes IRIS migrations create, with schema SQL matching
+   those migrations exactly, and at least one active owner. A
+   file with a trigger, a view, any other foreign object or a
+   planted schema change under a legitimate name, a file from a
+   newer IRIS version, and a file with no
+   active owner are all refused. Nothing changes yet.
 2. Type `RESTORE` and confirm. IRIS re-validates the file, writes
    an automatic backup of the current database next to it as
    `iris.db.pre-restore-<timestamp>.irisbak`, and stages the
@@ -665,6 +676,14 @@ and SHA-256 checksum. Restore works in three steps:
    replaced database and its WAL sidecars are kept beside it as
    `iris.db.replaced-<timestamp>` files, never deleted. Delete
    them yourself once the restored install looks right.
+
+Warning: every change made in IRIS after you confirm a restore,
+until the restart that applies it, is lost. People added, roles
+changed, sessions started and audit rows written in that window
+exist only in the replaced database. The Admin Backup section
+shows this warning while a restore is staged. Confirm only when
+you can restart soon after, and restart before people rely on new
+changes.
 
 The restore never swaps the database under the running process,
 so there is no moment where the old pool writes into the new
