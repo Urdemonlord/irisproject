@@ -355,7 +355,7 @@ const accountChip = (email: string) =>
  *  phones (see styles.css), where those pages otherwise have no nav. */
 const mobileNav = (current: string, isAdmin: boolean) =>
   h('nav', { className: 'mobile-nav', ariaLabel: 'Sections' },
-    navItem('#/', 'inbox', 'Mailbox', current === 'mail'),
+    navItem('#/', 'inbox', 'Mail', current === 'mail'),
     navItem('#/temp', 'timer', 'Temp', current === 'temp'),
     navItem('#/organize', 'filter', 'Organize', current === 'organize'),
     navItem('#/dmarc', 'shield', 'DMARC', current === 'dmarc'),
@@ -1672,15 +1672,15 @@ async function renderMailbox(view: MailView = { kind: 'role', role: 'inbox' }) {
   // Phone bottom-bar items: the sidebar becomes a fixed bottom bar on
   // phones, and these classes order it Mail, Temp, Organize, DMARC, Admin
   // (same as mobileNav). The Organize item is phone-only.
-  const dmarcNav = navItem('#/dmarc', 'shield', 'DMARC reports'); dmarcNav.classList.add('nav-dmarc')
-  const tempNav = navItem('#/temp', 'timer', 'Temporary inbox'); tempNav.classList.add('nav-temp')
+  const dmarcNav = navItem('#/dmarc', 'shield', 'DMARC'); dmarcNav.classList.add('nav-dmarc')
+  const tempNav = navItem('#/temp', 'timer', 'Temp'); tempNav.classList.add('nav-temp')
   const orgNavItem = navItem('#/organize', 'filter', 'Organize'); orgNavItem.classList.add('nav-organize')
   const adminNav = navItem('#/admin', 'account', 'Admin'); adminNav.classList.add('nav-admin')
   const ui = mailShell({
     topbar,
     nav: [
       composeBtn,
-      navSection('Mailbox'),
+      navSection('Folders'),
       ...FOLDERS.map((f) => {
         const a = navItem(folderHash(f.role), f.icon, f.label, f.role === folder, counts.get(f.role))
         a.classList.add('nav-folder')
@@ -1690,7 +1690,7 @@ async function renderMailbox(view: MailView = { kind: 'role', role: 'inbox' }) {
       nav.sidebar,
       dmarcNav,
       h('a', { href: viewHash(view), className: 'nav-item nav-mail', 'aria-current': 'page' }, icon('mail'), h('span', { className: 'nav-label' }, 'Mail')),
-      navSection('Temporary'),
+      navSection('Temp'),
       tempNav,
       orgNavItem,
       ...(is_admin ? [navSection('Admin'), adminNav] : []),
@@ -3126,7 +3126,7 @@ async function renderTempInbox(inbox: TempInbox, justCreated = false) {
 
   const ui = mailShell({
     topbar,
-    nav: [navItem('#/', 'inbox', 'Mailbox'), navItem('#/temp', 'timer', 'Temporary inbox', true), footerLinks('sidebar-footer')],
+    nav: [navItem('#/', 'inbox', 'Mail'), navItem('#/temp', 'timer', 'Temp', true), footerLinks('sidebar-footer')],
     listTop: [addressCard, listHead],
     listBottom: stickyBar,
     idle: emptyState('mail', 'No message selected', 'Messages sent to your temporary address open here.'),
@@ -3366,7 +3366,7 @@ async function renderAdmin() {
   const topbar = h('header', { className: 'topbar organize-top' }, brand(location.hostname), back,
     h('div', { className: 'topbar-right' }, accountChip(email)))
   const title = h('h1', { className: 'pane-title' }, 'Admin')
-  const intro = h('p', { className: 'muted' }, 'People, quotas and delivery status. Manage company roles, disable users, revoke sessions and keys, and delete temp inboxes.')
+  const intro = h('p', { className: 'muted' }, 'People, shared mailboxes and domains first. Stats, quotas and delivery status are below.')
   const body = h('div', { className: 'admin-inner' })
   app.className = 'app-shell'
   app.replaceChildren(topbar, h('main', { className: 'app-main organize' }, body), mobileNav('admin', account?.is_admin === true))
@@ -4044,13 +4044,6 @@ async function renderAdmin() {
         detail)
     })
     body.replaceChildren(title, intro,
-      h('div', { className: 'admin-stats' },
-        stat('People', String(s.users.total)),
-        stat('Active people', String(s.users.active)),
-        stat('Transactional accepted, 24h', String(t24.accepted ?? 0)),
-        stat('Transactional failed, 24h', String(t24.failed ?? 0)),
-        stat('User sends, 24h', String(s.delivery.user_sends_last_24h)),
-        stat('Active temp inboxes', String(tempActive))),
       section('People', `${people.total} matching people. ` +
         (isOwner ? 'You are the owner, so you can change roles. The last active owner cannot be demoted or disabled.' : 'Admins can create and manage members. Only the owner can change roles.'),
         personForm,
@@ -4069,6 +4062,13 @@ async function renderAdmin() {
       section('Domains', 'Company domains on this mail server. Add a domain, publish the records at your DNS provider, then check DNS. IRIS only reads public DNS, it never changes your DNS. Publish DKIM records before people send mail from a new domain.',
         domainForm,
         ...(domainBlocks.length ? domainBlocks : [h('p', { className: 'muted' }, 'No domains yet.')])),
+      h('div', { className: 'admin-stats' },
+        stat('People', String(s.users.total)),
+        stat('Active people', String(s.users.active)),
+        stat('Transactional accepted, 24h', String(t24.accepted ?? 0)),
+        stat('Transactional failed, 24h', String(t24.failed ?? 0)),
+        stat('User sends, 24h', String(s.delivery.user_sends_last_24h)),
+        stat('Active temp inboxes', String(tempActive))),
       section('Quotas', 'Limits in force for every user. Mailbox quotas are per mailbox, in the users table above.',
         table(['Limit', 'Value'], [
           ['Sends', `${s.quotas.sends_per_hour} per hour`],
