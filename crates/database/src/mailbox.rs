@@ -80,7 +80,12 @@ pub struct Signature {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Mailbox {
     pub id: String,
-    pub user_id: String,
+    /// Owner of a personal mailbox; `None` for a shared mailbox,
+    /// whose access lives in `mailbox_access` (Slice 3).
+    pub user_id: Option<String>,
+    /// 'personal' or 'shared'.
+    pub kind: String,
+    pub display_name: String,
     pub email: String,
     pub account_id: String,
     pub status: String,
@@ -114,6 +119,17 @@ pub struct AliasPlan {
 
 type AliasRow = (String, String, String, String, String, i64, String);
 
+/// (id, owner, kind, display_name, email, account_id, status)
+type MailboxRow = (
+    String,
+    Option<String>,
+    String,
+    String,
+    String,
+    String,
+    String,
+);
+
 fn alias_from_row(
     (id, user_id, mailbox_id, address, stalwart_account_id, enabled, created_at): AliasRow,
 ) -> MailAlias {
@@ -129,6 +145,12 @@ fn alias_from_row(
 }
 
 impl Mailbox {
+    /// True for a shared mailbox (Slice 3): no single owner, access
+    /// through `mailbox_access`, credential is the member's own.
+    pub fn is_shared(&self) -> bool {
+        self.kind == "shared"
+    }
+
     /// Pure: decide whether `address` (already normalized to
     /// lowercase and validated as an address by the caller) may be
     /// created as an alias on this mailbox. Checks, in the order the
@@ -322,33 +344,43 @@ pub enum FilterError {
     TooManyFilters,
 }
 
-/// Load the mailbox aggregate the caller owns: the mailbox row plus
-/// its alias, label, filter, and signature rows, oldest first.
-/// `None` when the mailbox is not theirs or not active, exactly the
-/// ownership check the handlers used to run inline.
+/// Load the mailbox aggregate the caller may open: their own
+/// personal mailbox, or a shared mailbox they hold a
+/// `mailbox_access` grant for (Slice 3). The signature loaded is
+/// the caller's own for that mailbox. `None` when the caller has
+/// no access or the mailbox is not active, so a nonmember cannot
+/// tell an existing shared mailbox from a missing one.
 pub async fn load_mailbox_for_user(
     pool: &SqlitePool,
     mailbox_id: &str,
     user_id: &str,
 ) -> Result<Option<Mailbox>, SqlxError> {
-    let row: Option<(String, String, String, String, String)> = sqlx::query_as(
-        "SELECT id, user_id, email_address, mail_server_account_id, status \
-         FROM permanent_mailboxes WHERE id=? AND user_id=? AND status='active'",
+    let row: Option<MailboxRow> = sqlx::query_as(
+        "SELECT pm.id, pm.user_id, pm.kind, pm.display_name, pm.email_address, \
+                    pm.mail_server_account_id, pm.status \
+             FROM permanent_mailboxes pm \
+             WHERE pm.id=? AND pm.status='active' \
+               AND (pm.user_id=? \
+                    OR EXISTS (SELECT 1 FROM mailbox_access ma \
+                               WHERE ma.mailbox_id=pm.id AND ma.user_id=?))",
     )
     .bind(mailbox_id)
     .bind(user_id)
+    .bind(user_id)
     .fetch_optional(pool)
     .await?;
-    let Some((id, user_id, email, account_id, status)) = row else {
+    let Some((id, owner_id, kind, display_name, email, account_id, status)) = row else {
         return Ok(None);
     };
     let aliases = load_aliases_of_mailbox(pool, &id).await?;
     let labels = load_labels_of_mailbox(pool, &id).await?;
     let filters = load_filters_of_mailbox(pool, &id).await?;
-    let signature = load_signature(pool, &user_id, &id).await?;
+    let signature = load_signature(pool, user_id, &id).await?;
     Ok(Some(Mailbox {
         id,
-        user_id,
+        user_id: owner_id,
+        kind,
+        display_name,
         email,
         account_id,
         status,
@@ -366,23 +398,29 @@ pub async fn load_mailbox(
     pool: &SqlitePool,
     mailbox_id: &str,
 ) -> Result<Option<Mailbox>, SqlxError> {
-    let row: Option<(String, String, String, String, String)> = sqlx::query_as(
-        "SELECT id, user_id, email_address, mail_server_account_id, status \
-         FROM permanent_mailboxes WHERE id=?",
+    let row: Option<MailboxRow> = sqlx::query_as(
+        "SELECT id, user_id, kind, display_name, email_address, \
+                    mail_server_account_id, status \
+             FROM permanent_mailboxes WHERE id=?",
     )
     .bind(mailbox_id)
     .fetch_optional(pool)
     .await?;
-    let Some((id, user_id, email, account_id, status)) = row else {
+    let Some((id, owner_id, kind, display_name, email, account_id, status)) = row else {
         return Ok(None);
     };
     let aliases = load_aliases_of_mailbox(pool, &id).await?;
     let labels = load_labels_of_mailbox(pool, &id).await?;
     let filters = load_filters_of_mailbox(pool, &id).await?;
-    let signature = load_signature(pool, &user_id, &id).await?;
+    let signature = match &owner_id {
+        Some(owner) => load_signature(pool, owner, &id).await?,
+        None => None,
+    };
     Ok(Some(Mailbox {
         id,
-        user_id,
+        user_id: owner_id,
+        kind,
+        display_name,
         email,
         account_id,
         status,
@@ -932,7 +970,9 @@ mod tests {
     fn mailbox_with_aliases(aliases: Vec<MailAlias>) -> Mailbox {
         Mailbox {
             id: "mb1".to_string(),
-            user_id: "u1".to_string(),
+            user_id: Some("u1".to_string()),
+            kind: "personal".to_string(),
+            display_name: String::new(),
             email: "me@x.id".to_string(),
             account_id: "acct-me".to_string(),
             status: "active".to_string(),

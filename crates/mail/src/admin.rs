@@ -49,6 +49,24 @@
 //!   means no explicit cap. There is no account enable/disable field
 //!   on the User variant in the reference, so IRIS disable stays an
 //!   IRIS-side lockout (see the company module).
+//!
+//! Shared mailboxes (Slice 3) use the Group variant of the same
+//! Account object (stalw.art/docs/ref/object/account and the
+//! groups guide, checked 15 Dec 2026):
+//! * Create is `{"@type": "Group", "name": <local part>,
+//!   "domainId": <id>, "description": <display name>,
+//!   "quotas": {"maxDiskQuota": <bytes>}}` with NO credentials: a
+//!   group cannot log in. Members open it with their own login.
+//! * Membership lives on the user: `memberGroupIds` is a
+//!   `Set<Id<Account>>` on the User variant only. Sets encode as
+//!   an object mapping member to `true`, never an array (an array
+//!   is refused `invalidPatch`). Grant/revoke is one atomic patch
+//!   path, `memberGroupIds/<group id>: true|null`, so other
+//!   memberships cannot be clobbered and no read is needed. A
+//!   memberships cannot be clobbered and no read is needed.
+//! * Quota and destroy reuse the user paths: quota counts to the
+//!   group account, never to a member. Live behavior is
+//!   UNVERIFIED; tests use a fake server.
 
 use crate::{MailError, USING_STALWART};
 use serde::{Deserialize, Serialize};
@@ -360,6 +378,69 @@ impl AdminClient {
         )))
     }
 
+    /// Creates a group account (shared mailbox) and returns its
+    /// server id. No credentials are sent: a group cannot log in,
+    /// members open it with their own login. A refusal saying the
+    /// address is taken is `MailError::Conflict`.
+    pub async fn create_group_account(
+        &self,
+        name: &str,
+        domain_id: &str,
+        description: &str,
+        quota_bytes: i64,
+    ) -> Result<String, MailError> {
+        let r = self
+            .call(json!([["x:Account/set", {"create": {"new": {
+                "@type": "Group",
+                "name": name,
+                "domainId": domain_id,
+                "description": description,
+                "quotas": {"maxDiskQuota": quota_bytes},
+            }}}, "c"]]))
+            .await?;
+        if let Some(id) = r[0]["created"]["new"]["id"].as_str() {
+            return Ok(id.to_string());
+        }
+        let not_created = &r[0]["notCreated"];
+        if alias_refusal_is_taken(not_created) {
+            return Err(MailError::Conflict(format!(
+                "group not created: {not_created}"
+            )));
+        }
+        Err(MailError::Protocol(format!(
+            "group not created: {not_created}"
+        )))
+    }
+
+    /// Adds a group to a user's membership with one atomic patch
+    /// path. Idempotent server-side: re-adding a member is the
+    /// same set. Other memberships are untouched by construction.
+    pub async fn add_member_group(
+        &self,
+        account_id: &str,
+        group_id: &str,
+    ) -> Result<(), MailError> {
+        self.update_account(
+            account_id,
+            json!({format!("memberGroupIds/{group_id}"): true}),
+        )
+        .await
+    }
+
+    /// Removes a group from a user's membership with one atomic
+    /// patch path. Idempotent: removing a non-member is success.
+    pub async fn remove_member_group(
+        &self,
+        account_id: &str,
+        group_id: &str,
+    ) -> Result<(), MailError> {
+        self.update_account(
+            account_id,
+            json!({format!("memberGroupIds/{group_id}"): null}),
+        )
+        .await
+    }
+
     /// Destroys an account. Compensation path for a failed mirror
     /// write after create; also the only server-side removal the
     /// management API offers.
@@ -392,6 +473,19 @@ impl AdminClient {
             json!({"credentials": {"0": {"@type": "Password", "secret": password}}}),
         )
         .await
+    }
+
+    /// Sets the account `description` (the display name written at
+    /// create). Same field on the Group variant, so a shared
+    /// mailbox rename syncs to Stalwart instead of drifting.
+    /// Live behavior is UNVERIFIED; tests use a fake server.
+    pub async fn set_account_description(
+        &self,
+        account_id: &str,
+        description: &str,
+    ) -> Result<(), MailError> {
+        self.update_account(account_id, json!({"description": description}))
+            .await
     }
 
     /// Sets the disk quota (`quotas.maxDiskQuota`, bytes). The
@@ -685,6 +779,10 @@ mod tests {
             .await
             .unwrap();
         client.set_account_quota("acct-1", 2048).await.unwrap();
+        client
+            .set_account_description("acct-1", "Hello Team")
+            .await
+            .unwrap();
 
         let refused = fake_admin_server(
             200,
@@ -909,5 +1007,128 @@ mod tests {
             enabled: true,
         };
         assert_eq!(a.address("x.id"), "sales@x.id");
+    }
+
+    /// Fake admin server that records request bodies and answers
+    /// from a queue of canned bodies, one per request.
+    async fn capturing_admin_server_multi(
+        answers: Vec<String>,
+    ) -> (String, std::sync::Arc<std::sync::Mutex<Vec<String>>>) {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let base_url = format!("http://{}", listener.local_addr().unwrap());
+        let seen = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+        let seen2 = seen.clone();
+        tokio::spawn(async move {
+            let mut answers = answers.into_iter();
+            loop {
+                let Ok(Ok((mut stream, _))) =
+                    timeout(Duration::from_secs(5), listener.accept()).await
+                else {
+                    return;
+                };
+                let mut bytes = Vec::new();
+                let mut chunk = [0u8; 4096];
+                let mut expected: Option<usize> = None;
+                while let Ok(n) = stream.read(&mut chunk).await {
+                    if n == 0 {
+                        break;
+                    }
+                    bytes.extend_from_slice(&chunk[..n]);
+                    if expected.is_none() {
+                        if let Some(end) = bytes.windows(4).position(|w| w == b"\r\n\r\n") {
+                            let headers = String::from_utf8_lossy(&bytes[..end]);
+                            let length = headers
+                                .lines()
+                                .find_map(|line| {
+                                    let (name, value) = line.split_once(':')?;
+                                    name.eq_ignore_ascii_case("content-length")
+                                        .then(|| value.trim().parse::<usize>().ok())
+                                        .flatten()
+                                })
+                                .unwrap_or(0);
+                            expected = Some(end + 4 + length);
+                        }
+                    }
+                    if let Some(end) = expected {
+                        if bytes.len() >= end {
+                            break;
+                        }
+                    }
+                }
+                let text = String::from_utf8_lossy(&bytes).to_string();
+                let body = text.split("\r\n\r\n").nth(1).unwrap_or("").to_string();
+                seen2.lock().unwrap().push(body);
+                let answer = answers.next().unwrap_or_else(|| "{}".to_string());
+                let response = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                    answer.len(),
+                    answer
+                );
+                let _ = stream.write_all(response.as_bytes()).await;
+                let _ = stream.flush().await;
+            }
+        });
+        (base_url, seen)
+    }
+
+    #[tokio::test]
+    async fn create_group_sends_no_credentials() {
+        let (base, seen) = capturing_admin_server_multi(vec![account_set_response(
+            json!({"created": {"new": {"id": "grp-1"}}, "notCreated": {}}),
+        )])
+        .await;
+        let client = AdminClient::new(base, "admin".into(), "secret".into());
+        assert_eq!(
+            client
+                .create_group_account("hello", "d1", "Hello", 2048)
+                .await
+                .unwrap(),
+            "grp-1"
+        );
+        let bodies = seen.lock().unwrap().clone();
+        assert_eq!(bodies.len(), 1);
+        let sent: Value = serde_json::from_str(&bodies[0]).unwrap();
+        let create = &sent["methodCalls"][0][1]["create"]["new"];
+        assert_eq!(create["@type"], "Group");
+        assert_eq!(create["name"], "hello");
+        assert_eq!(create["quotas"]["maxDiskQuota"], 2048);
+        assert!(
+            create.get("credentials").is_none(),
+            "a group must never carry a credential: {create}"
+        );
+    }
+
+    #[tokio::test]
+    async fn add_and_remove_member_group_are_single_patch_paths() {
+        // Add: one request, patch path true, no read-modify-write
+        // that could clobber other memberships.
+        let (base, seen) = capturing_admin_server_multi(vec![account_set_response(
+            json!({"updated": {"acct-1": {}}, "notUpdated": {}}),
+        )])
+        .await;
+        let client = AdminClient::new(base, "admin".into(), "secret".into());
+        client.add_member_group("acct-1", "g-new").await.unwrap();
+        let bodies = seen.lock().unwrap().clone();
+        assert_eq!(bodies.len(), 1);
+        let sent: Value = serde_json::from_str(&bodies[0]).unwrap();
+        assert_eq!(
+            sent["methodCalls"][0][1]["update"]["acct-1"],
+            json!({"memberGroupIds/g-new": true})
+        );
+
+        // Remove: same shape, null.
+        let (base, seen) = capturing_admin_server_multi(vec![account_set_response(
+            json!({"updated": {"acct-1": {}}, "notUpdated": {}}),
+        )])
+        .await;
+        let client = AdminClient::new(base, "admin".into(), "secret".into());
+        client.remove_member_group("acct-1", "g-new").await.unwrap();
+        let bodies = seen.lock().unwrap().clone();
+        assert_eq!(bodies.len(), 1);
+        let sent: Value = serde_json::from_str(&bodies[0]).unwrap();
+        assert_eq!(
+            sent["methodCalls"][0][1]["update"]["acct-1"],
+            json!({"memberGroupIds/g-new": null})
+        );
     }
 }

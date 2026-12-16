@@ -221,6 +221,48 @@ invite, issuing a reset link, disable, and enable only touch the
 IRIS mirror, so they still work without the credential, but the
 issued link cannot be accepted until it is configured.
 
+## Shared mailboxes
+
+Team addresses (`hello@`, `support@`, `billing@`) with no shared
+password, managed in Admin, Shared mailboxes. A shared mailbox is a
+Stalwart Group account: it has no credential and cannot sign in.
+Members open it with their own login, send as the shared address,
+and see the same inbox, drafts, and Sent; quota counts to the group.
+Granting writes Stalwart membership (`memberGroupIds`) first, then
+the IRIS grant. Revoking deletes the IRIS grant first, so access is
+denied on the next request even if the Stalwart removal fails; that
+failure is audited (`company.shared_sync_failed`) for the operator,
+and direct IMAP/JMAP group access may linger until reconciled.
+Both actions are idempotent and reconcile: re-granting a member
+re-asserts the Stalwart membership, and revoking a non-member
+re-attempts the Stalwart removal instead of answering 404, so
+repeating the admin action repairs a divergence in either
+direction. Renaming or changing quota writes the group account
+first (name as its `description`, quota read back), then mirror
+and audit in one transaction; a failure after the Stalwart write
+is audited with `mirror_failed` and repeating the PATCH
+reconciles. Rename needs the Stalwart admin credential too, so
+the name cannot drift between IRIS and Stalwart.
+Admins add and remove member-role people; only the owner manages
+owner/admin access. Send-as-shared is audited with the member as
+actor. Aliases, unlock, and unlink stay personal-mailbox only.
+
+```text
+GET    /api/v1/company/shared-mailboxes                    -> list with members (owner/admin)
+POST   /api/v1/company/shared-mailboxes                    {display_name, email, quota_bytes?}
+                                                           -> 201, 409 address_taken, 422 unknown_domain
+PATCH  /api/v1/company/shared-mailboxes/:id                {display_name?, quota_bytes?}
+POST   /api/v1/company/shared-mailboxes/:id/members        {user_id, access_role?}
+DELETE /api/v1/company/shared-mailboxes/:id/members/:user_id
+```
+
+Shared mailboxes appear in the member's mailbox picker and compose
+From line. A queued send from a shared mailbox re-checks access at
+dispatch, so a send queued before a revoke does not go out as the
+group after it. The check fails closed: if it cannot be confirmed
+(query error, missing mailbox row) the send is deferred or failed,
+never sent.
+
 ## Configuration
 
 Every variable in [`.env.example`](.env.example) is read by the code
