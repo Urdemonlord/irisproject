@@ -363,21 +363,88 @@ fn sync_dir(dir: &Path) -> std::io::Result<()> {
 }
 
 /// Normalize stored schema SQL for comparison: identifier
-/// quoting and whitespace layout are not schema, everything else
-/// is. Case is kept, so a CHECK expression over a string literal
-/// cannot change meaning under normalization.
+/// quoting and whitespace layout outside literals are not
+/// schema, everything else is. String and blob literal contents
+/// are copied byte-exact, `''` escapes included, so a planted
+/// CHECK or default literal cannot change meaning under
+/// normalization: `'a  b'` never reads as `'a b'`, and a quote
+/// character inside a literal is never stripped. Case is kept.
 fn normalize_schema_sql(sql: &str) -> String {
-    let unquoted: String = sql
-        .chars()
-        .filter(|c| !matches!(c, '"' | '`' | '[' | ']'))
-        .collect();
-    unquoted
-        .split_whitespace()
-        .collect::<Vec<_>>()
-        .join(" ")
-        .trim_end_matches(';')
-        .trim_end()
-        .to_string()
+    let mut out = String::with_capacity(sql.len());
+    let mut chars = sql.chars().peekable();
+    let mut pending_space = false;
+    while let Some(c) = chars.next() {
+        if c.is_whitespace() {
+            pending_space = !out.is_empty();
+            continue;
+        }
+        if pending_space {
+            out.push(' ');
+            pending_space = false;
+        }
+        match c {
+            // String literal, or the quoted part of a blob
+            // literal X'..' (the X was copied as a plain char).
+            // Copy verbatim through the closing quote.
+            '\'' => {
+                out.push(c);
+                while let Some(next) = chars.next() {
+                    out.push(next);
+                    if next == '\'' {
+                        if chars.peek() == Some(&'\'') {
+                            out.push(chars.next().unwrap());
+                        } else {
+                            break;
+                        }
+                    }
+                }
+            }
+            // Quoted identifier: unescape a doubled delimiter and
+            // keep the content byte-exact. Delimiters are dropped
+            // only for a plain identifier, where quoting carries no
+            // meaning. An identifier holding spaces or SQL tokens
+            // keeps canonical double quotes, so `"a b"` can never
+            // normalize into the two tokens `a b` and pass as a
+            // different schema.
+            '"' | '`' | '[' => {
+                let close = if c == '[' { ']' } else { c };
+                let mut ident = String::new();
+                while let Some(next) = chars.next() {
+                    if next == close {
+                        if c != '[' && chars.peek() == Some(&close) {
+                            chars.next();
+                            ident.push(close);
+                        } else {
+                            break;
+                        }
+                    } else {
+                        ident.push(next);
+                    }
+                }
+                let plain = !ident.is_empty()
+                    && ident
+                        .chars()
+                        .next()
+                        .is_some_and(|f| f.is_ascii_alphabetic() || f == '_')
+                    && ident.chars().all(|f| f.is_ascii_alphanumeric() || f == '_');
+                if plain {
+                    out.push_str(&ident);
+                } else {
+                    out.push('"');
+                    out.push_str(&ident.replace('"', "\"\""));
+                    out.push('"');
+                }
+            }
+            _ => out.push(c),
+        }
+    }
+    while out.ends_with(';') {
+        out.pop();
+        while out.ends_with(' ') {
+            out.pop();
+        }
+    }
+    out
 }
 
 /// Open a database file read-only on one connection and inspect it:
@@ -500,21 +567,41 @@ async fn inspect_pool(pool: &sqlx::SqlitePool) -> Result<Inspect, ApiError> {
     if REQUIRED_TABLES.iter().any(|t| !tables.contains(*t)) {
         return Err(invalid("backup_schema_invalid"));
     }
-    let integrity: Vec<String> = sqlx::query_scalar("PRAGMA integrity_check")
-        .fetch_all(pool)
-        .await
-        .map_err(|e| {
-            tracing::warn!("backup integrity check failed: {e}");
-            invalid("backup_not_sqlite")
-        })?;
-    if integrity != ["ok"] {
-        return Err(invalid("backup_integrity_failed"));
+    // The applied migrations decide which schema prefix to expect,
+    // so this one table is read before the full-schema comparison.
+    // Reading an untrusted table is only safe once its definition
+    // is pinned: a planted generated column would be evaluated by
+    // the SELECT, and a planted expression index could be chosen
+    // by the planner. Pin the stored DDL to sqlx's own first (the
+    // full comparison below already requires exactly this DDL, so
+    // no legitimate backup is newly refused), then read with
+    // NOT INDEXED, a row cap, and a truncated checksum so a
+    // crafted table cannot make this query evaluate planted SQL
+    // or pull unbounded data.
+    let migrations_ddl_ok = objects.iter().any(|(kind, name, _, sql)| {
+        kind == "table"
+            && name == "_sqlx_migrations"
+            && sql.as_deref().map(normalize_schema_sql).as_deref()
+                == Some(
+                    "CREATE TABLE _sqlx_migrations ( version BIGINT PRIMARY KEY, \
+                     description TEXT NOT NULL, installed_on TIMESTAMP NOT NULL \
+                     DEFAULT CURRENT_TIMESTAMP, success BOOLEAN NOT NULL, \
+                     checksum BLOB NOT NULL, execution_time BIGINT NOT NULL )",
+                )
+    });
+    if !migrations_ddl_ok {
+        tracing::warn!("backup refused: _sqlx_migrations definition differs");
+        return Err(invalid("backup_foreign_object"));
     }
-    let applied: Vec<(i64, Vec<u8>, bool)> =
-        sqlx::query_as("SELECT version, checksum, success FROM _sqlx_migrations ORDER BY version")
-            .fetch_all(pool)
-            .await
-            .map_err(|_| invalid("backup_schema_invalid"))?;
+    let known_count = iris_database::known_migrations().len() as i64;
+    let applied: Vec<(i64, Vec<u8>, bool)> = sqlx::query_as(
+        "SELECT version, substr(checksum, 1, 64), success \
+         FROM _sqlx_migrations NOT INDEXED ORDER BY version LIMIT ?",
+    )
+    .bind(known_count + 1)
+    .fetch_all(pool)
+    .await
+    .map_err(|_| invalid("backup_schema_invalid"))?;
     if applied.is_empty() || applied.iter().any(|(_, _, success)| !success) {
         return Err(invalid("backup_schema_invalid"));
     }
@@ -539,6 +626,20 @@ async fn inspect_pool(pool: &sqlx::SqlitePool) -> Result<Inspect, ApiError> {
         return Err(invalid("backup_schema_invalid"));
     }
     check_schema_matches_migrations(&objects, applied.len()).await?;
+    // Integrity only now: integrity_check evaluates expression
+    // indexes and generated columns, so running it before the
+    // schema comparison would execute planted SQL from the file
+    // before the comparison could refuse it.
+    let integrity: Vec<String> = sqlx::query_scalar("PRAGMA integrity_check")
+        .fetch_all(pool)
+        .await
+        .map_err(|e| {
+            tracing::warn!("backup integrity check failed: {e}");
+            invalid("backup_not_sqlite")
+        })?;
+    if integrity != ["ok"] {
+        return Err(invalid("backup_integrity_failed"));
+    }
     // A restored database with no active owner locks everyone out
     // of Admin, including the owner who staged the restore. Refuse
     // it at dry-run time, while refusing is still free.
@@ -2007,6 +2108,89 @@ mod tests {
         }
         // The unmutated backup still validates: the comparison
         // accepts the real schema, guard table included.
+        let bytes = download_bytes(&s, owner()).await;
+        validate_upload(&bytes, usize::MAX).await.unwrap();
+        s.pool.close().await;
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn normalize_schema_sql_preserves_literals() {
+        // Whitespace and quote characters inside a string literal
+        // are schema. Collapsing or stripping them would let a
+        // planted CHECK/default pass as the legitimate schema.
+        assert_ne!(
+            normalize_schema_sql("CHECK (x = 'a  b')"),
+            normalize_schema_sql("CHECK (x = 'a b')")
+        );
+        assert_ne!(
+            normalize_schema_sql("DEFAULT ''"),
+            normalize_schema_sql("DEFAULT '\"'")
+        );
+        assert_ne!(
+            normalize_schema_sql("DEFAULT 'it''s  here'"),
+            normalize_schema_sql("DEFAULT 'it''s here'")
+        );
+        assert_ne!(
+            normalize_schema_sql("DEFAULT X'00 11'"),
+            normalize_schema_sql("DEFAULT X'0011'")
+        );
+        // Identifier quoting and layout outside literals are not
+        // schema, including escaped quotes inside an identifier.
+        assert_eq!(
+            normalize_schema_sql("CREATE TABLE \"app_users\" (\n  `id` TEXT,\n  [email] TEXT\n);"),
+            normalize_schema_sql("CREATE TABLE app_users ( id TEXT, email TEXT )")
+        );
+        assert_eq!(
+            normalize_schema_sql("CREATE TABLE \"a\"\"b\" (id TEXT)"),
+            "CREATE TABLE \"a\"\"b\" (id TEXT)"
+        );
+        // A quoted identifier with spaces or SQL tokens is not
+        // the same schema as those tokens unquoted.
+        assert_ne!(
+            normalize_schema_sql("CREATE TABLE t (\"a b\" TEXT)"),
+            normalize_schema_sql("CREATE TABLE t (a b TEXT)")
+        );
+        assert_ne!(
+            normalize_schema_sql("CREATE TABLE t (\"x TEXT, y\" TEXT)"),
+            normalize_schema_sql("CREATE TABLE t (x TEXT, y TEXT)")
+        );
+    }
+
+    #[tokio::test]
+    async fn planted_literal_and_integrity_evaluated_schema_are_refused() {
+        let dir = temp_dir("planted-literal");
+        let (s, _db, _url) = file_state(&dir).await;
+        // Literal-only change under a legitimate table: the empty
+        // signature default becomes a double-quote character. A
+        // normalization that strips quote characters everywhere
+        // reads this as the legitimate schema.
+        let container = mutated_container(
+            &s,
+            &dir,
+            "PRAGMA writable_schema=ON; \
+             UPDATE sqlite_master SET sql=replace(sql, '''''', '''\"''') \
+             WHERE name='signatures'",
+        )
+        .await;
+        let err = validate_upload(&container, usize::MAX).await.unwrap_err();
+        assert_eq!(err.1, "backup_foreign_object");
+        // Expression index under a legitimate name whose expression
+        // errors on the stored rows. integrity_check evaluates it,
+        // so the schema comparison must refuse the file first and
+        // the error must be the foreign-object one.
+        let container = mutated_container(
+            &s,
+            &dir,
+            "PRAGMA writable_schema=ON; \
+             UPDATE sqlite_master SET sql='CREATE INDEX idx_audit_events_time \
+             ON audit_events(json_extract(created_at, ''$''))' \
+             WHERE name='idx_audit_events_time'",
+        )
+        .await;
+        let err = validate_upload(&container, usize::MAX).await.unwrap_err();
+        assert_eq!(err.1, "backup_foreign_object");
+        // The unmutated backup still validates.
         let bytes = download_bytes(&s, owner()).await;
         validate_upload(&bytes, usize::MAX).await.unwrap();
         s.pool.close().await;
