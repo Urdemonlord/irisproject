@@ -1057,6 +1057,7 @@ mod tests {
                                 Some(acct) => json!({"list": [{
                                 "id": id,
                                 "quotas": acct["quotas"].clone(),
+                                "credentials": acct["credentials"].clone(),
                             }], "notFound": []}),
                                 None => json!({"list": [], "notFound": [id]}),
                             }
@@ -1107,11 +1108,23 @@ mod tests {
                                     if let Some(acct) = st.accounts.get_mut(id) {
                                         for (k, v) in patch.as_object().unwrap() {
                                             // JSON Pointer patch key, as
-                                            // x:Account/set applies it.
-                                            if let Some((head, tail)) = k.split_once('/') {
-                                                acct[head][tail] = v.clone();
+                                            // x:Account/set applies it:
+                                            // walk segments, null deletes.
+                                            let segments: Vec<&str> = k.split('/').collect();
+                                            let mut node = &mut *acct;
+                                            for seg in &segments[..segments.len() - 1] {
+                                                if !node[seg].is_object() {
+                                                    node[seg] = json!({});
+                                                }
+                                                node = &mut node[seg];
+                                            }
+                                            let last = segments[segments.len() - 1];
+                                            if v.is_null() && segments.len() > 1 {
+                                                if let Some(map) = node.as_object_mut() {
+                                                    map.remove(last);
+                                                }
                                             } else {
-                                                acct[k] = v.clone();
+                                                node[last] = v.clone();
                                             }
                                         }
                                     }

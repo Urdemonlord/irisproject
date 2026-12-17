@@ -38,13 +38,19 @@
 //!   new id comes back as `created.<key>.id`. `emailAddress` is
 //!   server-set and must not be sent.
 //! * Destroy is `destroy: [<id>]` (`sysAccountDestroy`).
-//! * Password change replaces the whole `credentials` list with one
-//!   `Password` entry. The reference exposes no per-credential patch
-//!   and secrets are write-only, so existing app passwords and
-//!   passkeys cannot be read back and re-sent: a reset removes them.
-//!   That is deliberate for a reset (every old credential dies), and
-//!   harmless for invite accept (only the random initial password
-//!   exists). Live behavior is UNVERIFIED; tests use a fake server.
+//! * Password change is a per-credential JSON Pointer patch, never
+//!   a whole-`credentials` replace: live Stalwart (pilot, 17 Dec
+//!   2026) refuses `{"credentials": {"0": {...}}}` in an update
+//!   with `invalidPatch`, so invite accept failed while create
+//!   with the same shape worked. Read the account's `credentials`
+//!   first (dict `{"0": {"@type": "Password", ...}}` live; a list
+//!   is also accepted), patch `credentials/<key>/secret` on the
+//!   Password entry, and null every other entry
+//!   (`credentials/<key>: null`) in the same update, so a reset
+//!   still kills app passwords and passkeys. With no Password
+//!   entry, one is added at a free key as
+//!   `credentials/<key>: {"@type": "Password", "secret": ...}`;
+//!   that add path is UNVERIFIED live, tests use a fake server.
 //! * Disk quota is `quotas.maxDiskQuota` in bytes; an absent key
 //!   means no explicit cap. There is no account enable/disable field
 //!   on the User variant in the reference, so IRIS disable stays an
@@ -206,6 +212,51 @@ fn parse_alias_list(v: &Value) -> Result<Vec<EmailAlias>, MailError> {
             "aliases is not a list: {other}"
         ))),
     }
+}
+
+/// Credential entries of an account as `(key, @type)` pairs. Live
+/// Stalwart returns an index-keyed dict; a list is also accepted,
+/// with the index as key. Missing or null parses as empty. A
+/// malformed entry is `Protocol`: silently skipping one could
+/// leave an app password alive through a reset.
+fn credential_entries(v: &Value) -> Result<Vec<(String, String)>, MailError> {
+    let kind = |entry: &Value| {
+        entry["@type"]
+            .as_str()
+            .map(str::to_string)
+            .ok_or_else(|| MailError::Protocol(format!("credential without @type: {entry}")))
+    };
+    match v {
+        Value::Null => Ok(Vec::new()),
+        Value::Array(items) => items
+            .iter()
+            .enumerate()
+            .map(|(i, entry)| Ok((i.to_string(), kind(entry)?)))
+            .collect(),
+        Value::Object(map) => {
+            let mut entries: Vec<(String, String)> = map
+                .iter()
+                .map(|(key, entry)| Ok((key.clone(), kind(entry)?)))
+                .collect::<Result<_, MailError>>()?;
+            // Numeric keys first in numeric order, so the Password
+            // entry kept is deterministic.
+            entries.sort_by(|a, b| match (a.0.parse::<usize>(), b.0.parse::<usize>()) {
+                (Ok(x), Ok(y)) => x.cmp(&y),
+                (Ok(_), Err(_)) => std::cmp::Ordering::Less,
+                (Err(_), Ok(_)) => std::cmp::Ordering::Greater,
+                _ => a.0.cmp(&b.0),
+            });
+            Ok(entries)
+        }
+        other => Err(MailError::Protocol(format!(
+            "credentials is not a list: {other}"
+        ))),
+    }
+}
+
+/// JSON Pointer segment escaping for patch keys.
+fn escape_pointer(segment: &str) -> String {
+    segment.replace('~', "~0").replace('/', "~1")
 }
 
 /// True when a `notUpdated` refusal says the address is already in
@@ -487,19 +538,52 @@ impl AdminClient {
         )))
     }
 
-    /// Replaces the account's credentials with one password. See the
-    /// module docs: this also removes app passwords and passkeys,
-    /// which is the point of a reset.
+    /// Sets the account password and removes every other
+    /// credential. See the module docs: live Stalwart refuses a
+    /// whole-`credentials` replace in an update, so this reads the
+    /// existing entries and patches by JSON Pointer.
     pub async fn set_account_password(
         &self,
         account_id: &str,
         password: &str,
     ) -> Result<(), MailError> {
-        self.update_account(
-            account_id,
-            json!({"credentials": {"0": {"@type": "Password", "secret": password}}}),
-        )
-        .await
+        let r = self
+            .call(json!([["x:Account/get", {"ids": [account_id], "properties": ["credentials"]}, "g"]]))
+            .await?;
+        let account = r[0]["list"].get(0).ok_or(MailError::NotFound)?;
+        let entries = credential_entries(&account["credentials"])?;
+        let mut patch = serde_json::Map::new();
+        let password_key = entries
+            .iter()
+            .find(|(_, kind)| kind == "Password")
+            .map(|(key, _)| key.clone());
+        for (key, _) in &entries {
+            if Some(key) != password_key.as_ref() {
+                patch.insert(format!("credentials/{}", escape_pointer(key)), Value::Null);
+            }
+        }
+        match &password_key {
+            Some(key) => {
+                patch.insert(
+                    format!("credentials/{}/secret", escape_pointer(key)),
+                    json!(password),
+                );
+            }
+            None => {
+                // No password credential to patch (for example an
+                // account left with only a passkey). Add one at a
+                // free numeric key; other entries are nulled above.
+                let mut n = 0;
+                while entries.iter().any(|(key, _)| key == &n.to_string()) {
+                    n += 1;
+                }
+                patch.insert(
+                    format!("credentials/{n}"),
+                    json!({"@type": "Password", "secret": password}),
+                );
+            }
+        }
+        self.update_account(account_id, Value::Object(patch)).await
     }
 
     /// Sets the account `description` (the display name written at
@@ -862,10 +946,8 @@ mod tests {
         )
         .await;
         let client = AdminClient::new(updated, "admin".into(), "secret".into());
-        client
-            .set_account_password("acct-1", "new-pass")
-            .await
-            .unwrap();
+        // set_account_password reads credentials first; its shapes
+        // are covered by set_password_patches_credential_secret.
         client.set_account_quota("acct-1", 2048).await.unwrap();
         client
             .set_account_description("acct-1", "Hello Team")
@@ -1273,5 +1355,116 @@ mod tests {
             sent["methodCalls"][0][1]["update"]["acct-1"],
             json!({"memberGroupIds/g-new": null})
         );
+    }
+
+    fn account_get_response(account: Value) -> String {
+        serde_json::to_string(&json!({"methodResponses": [[
+            "x:Account/get", {"list": [account], "notFound": []}, "g"
+        ]]}))
+        .unwrap()
+    }
+
+    #[tokio::test]
+    async fn set_password_patches_credential_secret() {
+        // Live shape (pilot 17 Dec 2026): credentials is a dict,
+        // the Password entry carries allowedIps/credentialId/
+        // expiresAt. A whole-map replace was refused invalidPatch;
+        // the update must be pointer patches only.
+        let (base, seen) = capturing_admin_server_multi(vec![
+            account_get_response(json!({"id": "acct-1", "credentials": {
+                "0": {"@type": "Password", "allowedIps": null,
+                      "credentialId": "c0", "expiresAt": null},
+                "1": {"@type": "AppPassword", "credentialId": "c1"},
+                "2": {"@type": "Password", "credentialId": "c2"},
+            }})),
+            account_set_response(json!({"updated": {"acct-1": {}}, "notUpdated": {}})),
+        ])
+        .await;
+        let client = AdminClient::new(base, "admin".into(), "secret".into());
+        client
+            .set_account_password("acct-1", "new-pass")
+            .await
+            .unwrap();
+        let bodies = seen.lock().unwrap().clone();
+        assert_eq!(bodies.len(), 2, "get credentials, then patch");
+        let get: Value = serde_json::from_str(&bodies[0]).unwrap();
+        assert_eq!(get["methodCalls"][0][0], "x:Account/get");
+        assert_eq!(
+            get["methodCalls"][0][1]["properties"],
+            json!(["credentials"])
+        );
+        let set: Value = serde_json::from_str(&bodies[1]).unwrap();
+        let patch = &set["methodCalls"][0][1]["update"]["acct-1"];
+        assert_eq!(
+            patch,
+            &json!({
+                "credentials/0/secret": "new-pass",
+                "credentials/1": null,
+                "credentials/2": null,
+            }),
+            "pointer patch only, never a whole credentials map"
+        );
+    }
+
+    #[tokio::test]
+    async fn set_password_accepts_list_and_adds_when_missing() {
+        // List shape: index is the key.
+        let (base, seen) = capturing_admin_server_multi(vec![
+            account_get_response(json!({"id": "acct-1", "credentials": [
+                {"@type": "AppPassword"},
+                {"@type": "Password"},
+            ]})),
+            account_set_response(json!({"updated": {"acct-1": {}}, "notUpdated": {}})),
+        ])
+        .await;
+        let client = AdminClient::new(base, "admin".into(), "secret".into());
+        client
+            .set_account_password("acct-1", "new-pass")
+            .await
+            .unwrap();
+        let bodies = seen.lock().unwrap().clone();
+        let set: Value = serde_json::from_str(&bodies[1]).unwrap();
+        assert_eq!(
+            set["methodCalls"][0][1]["update"]["acct-1"],
+            json!({"credentials/0": null, "credentials/1/secret": "new-pass"})
+        );
+
+        // No Password entry: add one at a free key, null the rest.
+        let (base, seen) = capturing_admin_server_multi(vec![
+            account_get_response(json!({"id": "acct-1", "credentials": {
+                "0": {"@type": "AppPassword"},
+            }})),
+            account_set_response(json!({"updated": {"acct-1": {}}, "notUpdated": {}})),
+        ])
+        .await;
+        let client = AdminClient::new(base, "admin".into(), "secret".into());
+        client
+            .set_account_password("acct-1", "new-pass")
+            .await
+            .unwrap();
+        let bodies = seen.lock().unwrap().clone();
+        let set: Value = serde_json::from_str(&bodies[1]).unwrap();
+        assert_eq!(
+            set["methodCalls"][0][1]["update"]["acct-1"],
+            json!({
+                "credentials/0": null,
+                "credentials/1": {"@type": "Password", "secret": "new-pass"},
+            })
+        );
+
+        // Account gone: NotFound, no update sent.
+        let (base, seen) = capturing_admin_server_multi(vec![serde_json::to_string(
+            &json!({"methodResponses": [[
+                "x:Account/get", {"list": [], "notFound": ["acct-x"]}, "g"
+            ]]}),
+        )
+        .unwrap()])
+        .await;
+        let client = AdminClient::new(base, "admin".into(), "secret".into());
+        assert!(matches!(
+            client.set_account_password("acct-x", "new-pass").await,
+            Err(MailError::NotFound)
+        ));
+        assert_eq!(seen.lock().unwrap().len(), 1);
     }
 }

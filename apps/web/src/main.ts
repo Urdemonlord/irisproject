@@ -3520,13 +3520,24 @@ function renderAccept(purpose: 'invite' | 'password_reset', token: string) {
       renderLogin()
     } catch (err) {
       const code = (err as HttpError).code
+      // Server-side failures (mail server refused or unreachable,
+      // provisioning not configured, database down) do not burn
+      // the link: say so, so the user retries instead of asking
+      // for a new link or guessing at the password.
+      const serverDown = code === 'company_unavailable'
+        || code === 'mail_server_unavailable'
+        || code === 'mail_server_error'
+        || code === 'database_unavailable'
+        || code === 'internal_error'
       const text = code === 'invalid_token'
         ? 'This link is invalid, expired, or already used. Ask your admin for a new one.'
         : code === 'weak_password'
           ? 'Use at least 10 characters.'
           : code === 'too_many_attempts'
             ? 'Too many attempts. Wait a minute and try again.'
-            : 'Something went wrong. Try again.'
+            : serverDown
+              ? 'The mail server could not save your password. Your link still works. Wait a minute and try again, or ask your admin if it keeps failing.'
+              : 'Something went wrong. Your link still works. Try again, or ask your admin if it keeps failing.'
       status.replaceChildren(icon('alert'), h('span', {}, text))
       restore()
     }
