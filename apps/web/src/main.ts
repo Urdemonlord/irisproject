@@ -1,4 +1,5 @@
 import { SITE, footerLinks, initSite, setPage } from './site'
+import { createPasswordToggle, passwordLengthState, passwordMatchState } from './password-field'
 import { INTEGRATION_DOCS_HTML } from './docs-integrations'
 import { createPeopleSearchControls, peopleSearchError } from './people-search'
 import { fetchAllPeoplePages, PICKER_PAGE_SIZE } from './people-picker'
@@ -218,10 +219,10 @@ function loadTurnstileScript(): Promise<void> {
 }
 
 // ---------- Login ----------
-function field(id: string, label: string, ic: string, input: HTMLInputElement, extra?: HTMLElement) {
+function field(id: string, label: string, ic: string, input: HTMLInputElement, extra?: HTMLElement, hint?: HTMLElement) {
   const err = h('p', { className: 'field-error', id: `${id}-error`, 'aria-live': 'polite' })
-  input.setAttribute('aria-describedby', err.id)
-  const wrap = h('div', { className: 'field' }, h('label', { htmlFor: id }, label), h('div', { className: 'input-wrap' }, icon(ic), input, ...(extra ? [extra] : [])), err)
+  input.setAttribute('aria-describedby', hint ? `${hint.id} ${err.id}` : err.id)
+  const wrap = h('div', { className: 'field' }, h('label', { htmlFor: id }, label), h('div', { className: 'input-wrap' }, icon(ic), input, ...(extra ? [extra] : [])), ...(hint ? [hint] : []), err)
   const set = (msg: string) => {
     err.replaceChildren(...(msg ? [icon('alert', 'icon icon-sm'), msg] : []))
     if (msg) input.setAttribute('aria-invalid', 'true')
@@ -234,15 +235,9 @@ function renderLogin() {
   setPage({ title: 'Sign in', description: 'Sign in to IRIS, the self-hosted mailbox from Meow Labs — or grab a 1-hour temporary inbox, no sign-up needed.', path: '/' })
   const status = h('div', { className: 'form-error', role: 'alert' })
   const email = h('input', { type: 'email', name: 'email', id: 'email', autocomplete: 'username', inputMode: 'email', placeholder: 'you@example.com', spellcheck: false }) as HTMLInputElement
-  const password = h('input', { type: 'password', name: 'password', id: 'password', autocomplete: 'current-password' }) as HTMLInputElement
+  const password = h('input', { type: 'password', name: 'password', id: 'password', className: 'has-pw-toggle', autocomplete: 'current-password', autocapitalize: 'off', spellcheck: false }) as HTMLInputElement
   const submit = h('button', { type: 'submit', className: 'btn btn-ink btn-block' }, h('span', { className: 'btn-label' }, 'Sign in')) as HTMLButtonElement
-  const showPw = h('button', { type: 'button', className: 'show-pw', ariaLabel: 'Show password', 'aria-pressed': 'false' }, 'Show') as HTMLButtonElement
-  showPw.onclick = () => {
-    const hidden = password.type === 'password'
-    password.type = hidden ? 'text' : 'password'
-    showPw.textContent = hidden ? 'Hide' : 'Show'
-    showPw.setAttribute('aria-pressed', String(hidden))
-  }
+  const showPw = createPasswordToggle(password)
   const emailF = field('email', 'Email', 'mail', email)
   const pwF = field('password', 'Password', 'lock', password, showPw)
   // Second factor: hidden until the server answers totp_required
@@ -3484,27 +3479,45 @@ function renderAccept(purpose: 'invite' | 'password_reset', token: string) {
     noindex: true,
   })
   const status = h('div', { className: 'form-error', role: 'alert' })
-  const password = h('input', { type: 'password', id: 'accept-password', autocomplete: 'new-password' }) as HTMLInputElement
-  const confirm = h('input', { type: 'password', id: 'accept-confirm', autocomplete: 'new-password' }) as HTMLInputElement
+  const password = h('input', { type: 'password', id: 'accept-password', className: 'has-pw-toggle', autocomplete: 'new-password', autocapitalize: 'off', spellcheck: false }) as HTMLInputElement
+  const confirm = h('input', { type: 'password', id: 'accept-confirm', className: 'has-pw-toggle', autocomplete: 'new-password', autocapitalize: 'off', spellcheck: false }) as HTMLInputElement
   const submit = h('button', { type: 'submit', className: 'btn btn-ink btn-block' },
     h('span', { className: 'btn-label' }, isInvite ? 'Set password' : 'Reset password')) as HTMLButtonElement
+  // Live requirement state under each field, in words, shown
+  // before submit. Inline errors sit under the wrong field.
+  const pwHint = h('p', { className: 'field-hint', id: 'accept-password-hint', 'aria-live': 'polite' })
+  const cfHint = h('p', { className: 'field-hint', id: 'accept-confirm-hint', 'aria-live': 'polite' })
+  const pwF = field('accept-password', 'New password', 'lock', password, createPasswordToggle(password), pwHint)
+  const cfF = field('accept-confirm', 'Repeat password', 'lock', confirm, createPasswordToggle(confirm), cfHint)
+  const updateHints = () => {
+    const len = passwordLengthState(password.value)
+    pwHint.textContent = len.text
+    pwHint.dataset.state = len.ok ? 'ok' : 'todo'
+    const match = passwordMatchState(password.value, confirm.value)
+    cfHint.textContent = match.text
+    cfHint.dataset.state = match.state === 'match' ? 'ok' : match.state === 'mismatch' ? 'bad' : 'todo'
+    if (len.ok) pwF.set('')
+    if (match.state === 'match') cfF.set('')
+  }
+  password.addEventListener('input', () => { status.replaceChildren(); updateHints() })
+  confirm.addEventListener('input', () => { status.replaceChildren(); updateHints() })
+  updateHints()
   const form = h('form', { className: 'login-form', noValidate: true },
-    field('accept-password', 'New password (at least 10 characters)', 'lock', password).wrap,
-    field('accept-confirm', 'Repeat password', 'lock', confirm).wrap,
-    status, submit)
+    pwF.wrap, cfF.wrap, status, submit)
+  let submitting = false
   form.addEventListener('submit', async (e) => {
     e.preventDefault()
+    if (submitting) return
     status.replaceChildren()
-    if (password.value.length < 10) {
-      status.replaceChildren(icon('alert'), h('span', {}, 'Use at least 10 characters.'))
-      password.focus()
+    const pwMsg = passwordLengthState(password.value).ok ? '' : 'Use at least 10 characters.'
+    const cfMsg = password.value === confirm.value ? '' : 'The passwords do not match.'
+    pwF.set(pwMsg)
+    cfF.set(cfMsg)
+    if (pwMsg || cfMsg) {
+      ;(pwMsg ? password : confirm).focus()
       return
     }
-    if (password.value !== confirm.value) {
-      status.replaceChildren(icon('alert'), h('span', {}, 'The passwords do not match.'))
-      confirm.focus()
-      return
-    }
+    submitting = true
     const restore = busy(submit, 'Saving…')
     try {
       const path = isInvite ? '/api/v1/auth/invite/accept' : '/api/v1/auth/password-reset/accept'
@@ -3529,16 +3542,22 @@ function renderAccept(purpose: 'invite' | 'password_reset', token: string) {
         || code === 'mail_server_error'
         || code === 'database_unavailable'
         || code === 'internal_error'
+      if (code === 'weak_password') {
+        pwF.set('Use at least 10 characters.')
+        password.focus()
+        submitting = false
+        restore()
+        return
+      }
       const text = code === 'invalid_token'
         ? 'This link is invalid, expired, or already used. Ask your admin for a new one.'
-        : code === 'weak_password'
-          ? 'Use at least 10 characters.'
-          : code === 'too_many_attempts'
+        : code === 'too_many_attempts'
             ? 'Too many attempts. Wait a minute and try again.'
             : serverDown
               ? 'The mail server could not save your password. Your link still works. Wait a minute and try again, or ask your admin if it keeps failing.'
               : 'Something went wrong. Your link still works. Try again, or ask your admin if it keeps failing.'
       status.replaceChildren(icon('alert'), h('span', {}, text))
+      submitting = false
       restore()
     }
   })
