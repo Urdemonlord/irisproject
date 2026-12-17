@@ -49,12 +49,15 @@
 //!   (`credentials/<key>: null`) in the same update, so a reset
 //!   still kills app passwords and passkeys. The kept entry also
 //!   gets `credentials/<key>/expiresAt: null` and
-//!   `credentials/<key>/allowedIps: null` in that update: the live
+//!   `credentials/<key>/allowedIps: {}` in that update: the live
 //!   entry carries both fields, and patching only `secret` would
 //!   let an old expiry or IP binding carry onto the new password,
-//!   leaving a reset expired or IP-bound. Both nulls are sent even
-//!   when a field is absent; null-clearing these fields is
-//!   UNVERIFIED live. Read and patch are separate calls, so a
+//!   leaving a reset expired or IP-bound. Both clears are sent
+//!   even when a field is absent. Live probe 18 Dec 2026:
+//!   `allowedIps: null` is refused `invalidPatch` naming
+//!   `credentials/<key>/allowedIps`, because `allowedIps` is a
+//!   set/map (live value `{}`); `expiresAt: null` alone and
+//!   `allowedIps: {}` alone are both accepted. Read and patch are separate calls, so a
 //!   credential added by another admin between them would survive
 //!   the reset; after patching, credentials are re-read and any
 //!   extra entry is nulled, bounded, failing `Protocol` if extras
@@ -566,7 +569,8 @@ impl AdminClient {
     /// credential. See the module docs: live Stalwart refuses a
     /// whole-`credentials` replace in an update, so this reads the
     /// existing entries and patches by JSON Pointer. The kept
-    /// entry's `expiresAt` and `allowedIps` are nulled in the same
+    /// entry's `expiresAt` is nulled and `allowedIps` emptied
+    /// (`{}`; null is refused live, it is a set) in the same
     /// update so an old expiry or IP binding cannot carry onto the
     /// new password. After patching, credentials are re-read: read
     /// and patch are separate calls, so a credential another admin
@@ -595,9 +599,11 @@ impl AdminClient {
                 patch.insert(format!("{base}/secret"), json!(password));
                 // Fresh password, fresh entry: clear any expiry or
                 // IP binding the old secret carried. Sent even
-                // when absent; null-clearing is unverified live.
+                // when absent. Live probe 18 Dec 2026: expiresAt
+                // null accepted, allowedIps null refused
+                // invalidPatch (set/map), allowedIps {} accepted.
                 patch.insert(format!("{base}/expiresAt"), Value::Null);
-                patch.insert(format!("{base}/allowedIps"), Value::Null);
+                patch.insert(format!("{base}/allowedIps"), json!({}));
                 key.clone()
             }
             None => {
@@ -1457,7 +1463,7 @@ mod tests {
             }})),
             account_set_response(json!({"updated": {"acct-1": {}}, "notUpdated": {}})),
             account_get_response(json!({"id": "acct-1", "credentials": {
-                "0": {"@type": "Password", "allowedIps": null,
+                "0": {"@type": "Password", "allowedIps": {},
                       "credentialId": "c0", "expiresAt": null},
             }})),
         ])
@@ -1482,7 +1488,7 @@ mod tests {
             &json!({
                 "credentials/0/secret": "new-pass",
                 "credentials/0/expiresAt": null,
-                "credentials/0/allowedIps": null,
+                "credentials/0/allowedIps": {},
                 "credentials/1": null,
                 "credentials/2": null,
             }),
@@ -1519,9 +1525,9 @@ mod tests {
                 "credentials/0": null,
                 "credentials/1/secret": "new-pass",
                 "credentials/1/expiresAt": null,
-                "credentials/1/allowedIps": null,
+                "credentials/1/allowedIps": {},
             }),
-            "nulls sent even when the fields were absent"
+            "clears sent even when the fields were absent"
         );
 
         // No Password entry: add one at a free key, null the rest.

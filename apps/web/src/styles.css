@@ -363,12 +363,17 @@ button.account-chip:hover { background: var(--iris-cream-raised); color: var(--i
   background: var(--iris-cream-raised); color: var(--iris-text); font-size: 1rem;
   transition: border-color var(--iris-dur-fast) var(--iris-ease), box-shadow var(--iris-dur-fast) var(--iris-ease);
 }
-.input-wrap input#password { padding-right: 64px; }
+.input-wrap input.has-pw-toggle { padding-right: 52px; }
 .input-wrap input:focus { outline: none; border-color: var(--iris-ink); box-shadow: 0 0 0 3px rgb(22 19 15 / 0.12); }
 .input-wrap input[aria-invalid="true"] { border-color: var(--iris-danger); background: #FFFBFB; }
 .input-wrap input[aria-invalid="true"]:focus { box-shadow: 0 0 0 3px rgb(158 47 47 / 0.15); }
-.show-pw { position: absolute; right: var(--iris-space-1); height: 40px; padding: 0 var(--iris-space-3); background: none; border: 0; font-family: var(--iris-font-mono); font-size: var(--iris-text-label); letter-spacing: var(--iris-tracking-label); text-transform: uppercase; color: var(--iris-graphite); }
+.show-pw { position: absolute; right: 2px; width: 44px; height: 44px; display: grid; place-items: center; padding: 0; background: none; border: 0; border-radius: var(--iris-radius-1); color: var(--iris-graphite); cursor: pointer; }
 .show-pw:hover { color: var(--iris-text); }
+.show-pw:focus-visible { outline: 2px solid var(--iris-ink); outline-offset: -2px; color: var(--iris-text); }
+.show-pw .icon { width: 20px; height: 20px; }
+.field-hint { font-size: var(--iris-text-xs); color: var(--iris-graphite); }
+.field-hint[data-state="ok"] { color: var(--iris-success); font-weight: 600; }
+.field-hint[data-state="bad"] { color: var(--iris-danger); font-weight: 600; }
 .field-error { display: flex; align-items: center; gap: 6px; color: var(--iris-danger); font-size: var(--iris-text-xs); font-weight: 500; }
 .field-error:empty { display: none; }
 .login-foot { font-size: var(--iris-text-sm); color: var(--iris-graphite); }
