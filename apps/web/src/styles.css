@@ -371,6 +371,21 @@ button.account-chip:hover { background: var(--iris-cream-raised); color: var(--i
 .show-pw:hover { color: var(--iris-text); }
 .show-pw:focus-visible { outline: 2px solid var(--iris-ink); outline-offset: -2px; color: var(--iris-text); }
 .show-pw .icon { width: 20px; height: 20px; }
+.show-pw .iris-eye-icon { width: 26px; height: 16px; }
+.visually-hidden { position: absolute; width: 1px; height: 1px; overflow: hidden; clip: rect(0 0 0 0); white-space: nowrap; }
+.pw-strength { display: grid; gap: 6px; margin-top: 2px; text-align: left; }
+.pw-meter { display: flex; align-items: center; gap: 10px; }
+.pw-meter-bar { display: flex; gap: 4px; flex: 1; }
+.pw-meter-seg { height: 6px; flex: 1; border: 1px solid var(--iris-ink); background: transparent; }
+.pw-meter-seg[data-on="true"] { background: var(--iris-danger); }
+.pw-meter[data-score="2"] .pw-meter-seg[data-on="true"] { background: #B26A00; }
+.pw-meter[data-score="3"] .pw-meter-seg[data-on="true"],
+.pw-meter[data-score="4"] .pw-meter-seg[data-on="true"] { background: var(--iris-success); }
+.pw-meter-label { font-size: var(--iris-text-xs); font-weight: 600; white-space: nowrap; }
+.pw-checks { list-style: none; margin: 0; padding: 0; display: grid; gap: 2px; }
+.pw-check { display: flex; gap: 8px; align-items: baseline; font-size: var(--iris-text-xs); color: var(--iris-graphite); }
+.pw-check[data-ok="true"] { color: var(--iris-success); font-weight: 600; }
+.pw-check-mark { width: 14px; text-align: center; flex: none; }
 .field-hint { font-size: var(--iris-text-xs); color: var(--iris-graphite); }
 .field-hint[data-state="ok"] { color: var(--iris-success); font-weight: 600; }
 .field-hint[data-state="bad"] { color: var(--iris-danger); font-weight: 600; }

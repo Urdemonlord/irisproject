@@ -51,6 +51,12 @@ pub enum MailError {
     /// next message will fail the same way until space is freed.
     #[error("mailbox over quota")]
     OverQuota,
+    /// Stalwart refused a new password as too weak (its own
+    /// zxcvbn-style strength gate, live 18 Dec 2026). Carries the
+    /// server description, which names the pattern, never the
+    /// secret, so the API may show it to the user.
+    #[error("password too weak: {0}")]
+    WeakPassword(String),
 }
 
 #[derive(Debug, Clone, Serialize)]

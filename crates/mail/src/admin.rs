@@ -711,10 +711,29 @@ impl AdminClient {
         let r = self
             .call(json!([["x:Account/set", {"update": {account_id: patch}}, "u"]]))
             .await?;
-        if r[0]["notUpdated"]
-            .as_object()
-            .is_some_and(|o| !o.is_empty())
-        {
+        let refusal = &r[0]["notUpdated"][account_id];
+        if !refusal.is_null() {
+            // Stalwart enforces password strength itself. Live
+            // 18 Dec 2026: secret "pilotpilot" refused
+            // invalidProperties, properties ["secret"], with a
+            // description naming the repeat pattern. That is a
+            // user-fixable weak password, not a server fault, so
+            // it gets its own variant. Other refusals stay
+            // Protocol.
+            let weak_secret = refusal["type"] == "invalidProperties"
+                && refusal["properties"].as_array().is_some_and(|props| {
+                    props.iter().any(|prop| {
+                        prop.as_str()
+                            .is_some_and(|prop| prop == "secret" || prop.ends_with("/secret"))
+                    })
+                });
+            if weak_secret {
+                let description = refusal["description"]
+                    .as_str()
+                    .unwrap_or("Password is too weak.")
+                    .to_string();
+                return Err(MailError::WeakPassword(description));
+            }
             return Err(MailError::Protocol(format!(
                 "account not updated: {}",
                 r[0]["notUpdated"]
@@ -1048,6 +1067,28 @@ mod tests {
             client.set_account_quota("acct-1", 2048).await,
             Err(MailError::Protocol(_))
         ));
+
+        // Live 18 Dec 2026: Stalwart strength gate refuses a
+        // repeated-word secret. That maps to WeakPassword with
+        // the server description, not Protocol.
+        let weak = fake_admin_server(
+            200,
+            account_set_response(json!({"updated": {}, "notUpdated": {
+                "acct-1": {
+                    "type": "invalidProperties",
+                    "description": "Password is too weak. Repeats are only slightly harder to guess.",
+                    "properties": ["secret"]
+                }
+            }})),
+        )
+        .await;
+        let client = AdminClient::new(weak, "admin".into(), "secret".into());
+        match client.set_account_quota("acct-1", 2048).await {
+            Err(MailError::WeakPassword(message)) => {
+                assert!(message.contains("too weak"), "{message}");
+            }
+            other => panic!("expected WeakPassword, got {other:?}"),
+        }
     }
 
     /// Fake admin server that records request bodies.

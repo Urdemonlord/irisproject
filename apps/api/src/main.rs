@@ -212,6 +212,10 @@ impl From<MailError> for ApiError {
             // (bad JMAP response, undecodable blob): reachable yet
             // misbehaving, a different cause from a transport failure.
             MailError::Protocol(_) => ApiError(StatusCode::BAD_GATEWAY, "mail_server_error"),
+            // Weak password is user-fixable. The accept handler
+            // intercepts it first to attach the server message;
+            // this arm is the safe fallback elsewhere.
+            MailError::WeakPassword(_) => ApiError(StatusCode::BAD_REQUEST, "weak_password"),
         }
     }
 }

@@ -1,9 +1,14 @@
-/** Shared password field pieces: show/hide toggle and live
- * requirement state for the login and invite/reset accept pages.
- * Requirement text always carries the state in words, never color
- * alone. */
+/** Shared password field pieces: show/hide toggle, live
+ * requirement state, and a local strength scorer for the login
+ * and invite/reset accept pages. Requirement text always carries
+ * the state in words, never color alone.
+ *
+ * Standard (Arya, 18 Dec 2026): minimum 12 characters, and the
+ * mail server enforces zxcvbn-style strength on top. The scorer
+ * mirrors that gate: length, character classes, repeated
+ * patterns, sequences, and common passwords all count. */
 
-export const MIN_PASSWORD_LENGTH = 10
+export const MIN_PASSWORD_LENGTH = 12
 
 export type PasswordLengthState = { count: number; ok: boolean; text: string }
 
@@ -34,37 +39,216 @@ export function passwordMatchState(
   return { state: 'mismatch', text: 'Passwords do not match yet.' }
 }
 
-const EYE =
-  '<path d="M2 12c2.5-4.5 6-7 10-7s7.5 2.5 10 7c-2.5 4.5-6 7-10 7S4.5 16.5 2 12Z"/><circle cx="12" cy="12" r="3"/>'
-const EYE_OFF =
-  '<path d="M4 4l16 16"/><path d="M9.9 5.2A9.6 9.6 0 0 1 12 5c4 0 7.5 2.5 10 7a17.6 17.6 0 0 1-3.1 3.9M6.1 6.6A17.3 17.3 0 0 0 2 12c2.5 4.5 6 7 10 7 1.2 0 2.4-.2 3.5-.7"/><path d="M9.9 9.9a3 3 0 0 0 4.2 4.2"/>'
+/** Small embedded common-password list. Normalized comparison
+ * strips trailing digits and symbols, so password123456 and
+ * Password! both hit "password". */
+const COMMON_PASSWORDS = new Set([
+  'password',
+  'passwd',
+  'letmein',
+  'welcome',
+  'admin',
+  'login',
+  'qwerty',
+  'abc123',
+  'iloveyou',
+  'monkey',
+  'dragon',
+  'football',
+  'baseball',
+  'sunshine',
+  'master',
+  'shadow',
+  'superman',
+  'batman',
+  'princess',
+  'starwars',
+  'whatever',
+  'freedom',
+  'trustno1',
+  'kucing',
+  'sayang',
+  'indonesia',
+  'jakarta',
+  'bismillah',
+  '123456',
+  '12345678',
+  '123456789',
+  '1234567890',
+  '111111',
+  '123123',
+  '654321',
+  '7777777',
+  'qwerty123',
+  '1q2w3e4r',
+])
 
-function eyeIcon(off: boolean): SVGSVGElement {
+function isCommon(value: string): boolean {
+  const lower = value.toLowerCase()
+  if (COMMON_PASSWORDS.has(lower)) return true
+  const stripped = lower.replace(/[^a-z]+$/g, '').replace(/^[^a-z]+/g, '')
+  return COMMON_PASSWORDS.has(stripped)
+}
+
+/** Repeated pattern: whole value is one block repeated
+ * (pilotpilot, abcabcabc), a word repeats, or one character
+ * runs 3 or more times (aaaa). */
+function hasRepeat(value: string): boolean {
+  const lower = value.toLowerCase()
+  if (/(.)\1{2,}/.test(lower)) return true
+  for (let size = 2; size <= lower.length / 2; size++) {
+    const block = lower.slice(0, size)
+    if (block.repeat(Math.ceil(lower.length / size)).startsWith(lower)) {
+      return true
+    }
+  }
+  const words = lower.split(/[^a-z0-9]+/).filter((w) => w.length >= 3)
+  return new Set(words).size !== words.length
+}
+
+/** Sequential run of 4 or more: abcd, 1234, dcba, keyboard row. */
+function hasSequence(value: string): boolean {
+  const lower = value.toLowerCase()
+  const rows = [
+    'abcdefghijklmnopqrstuvwxyz',
+    '0123456789',
+    'qwertyuiop',
+    'asdfghjkl',
+    'zxcvbnm',
+  ]
+  for (const row of rows) {
+    for (let i = 0; i + 4 <= row.length; i++) {
+      const run = row.slice(i, i + 4)
+      if (lower.includes(run) || lower.includes([...run].reverse().join(''))) {
+        return true
+      }
+    }
+  }
+  return false
+}
+
+export type PasswordCheck = { id: string; label: string; ok: boolean }
+export type PasswordStrength = {
+  score: 0 | 1 | 2 | 3 | 4
+  label: 'Weak' | 'Fair' | 'Good' | 'Strong'
+  checks: PasswordCheck[]
+  acceptable: boolean
+  feedback: string
+}
+
+export function passwordStrength(
+  value: string,
+  userInputs: string[] = [],
+): PasswordStrength {
+  const count = [...value].length
+  const hasLetter = /[a-zA-Z]/.test(value)
+  const hasDigit = /[0-9]/.test(value)
+  const hasSymbol = /[^a-zA-Z0-9\s]/.test(value)
+  const hasUpper = /[A-Z]/.test(value)
+  const hasLower = /[a-z]/.test(value)
+  const words = value.trim().split(/\s+/).filter(Boolean)
+  const passphrase = count >= 20 || words.length >= 3
+  const repeat = count > 0 && hasRepeat(value)
+  const sequence = count > 0 && hasSequence(value)
+  const common = count > 0 && isCommon(value)
+  const containsInput = userInputs.some((input) => {
+    const local = input.split('@')[0].toLowerCase()
+    return local.length >= 3 && value.toLowerCase().includes(local)
+  })
+
+  const checks: PasswordCheck[] = [
+    {
+      id: 'length',
+      label: `At least ${MIN_PASSWORD_LENGTH} characters`,
+      ok: count >= MIN_PASSWORD_LENGTH,
+    },
+    {
+      id: 'mix',
+      label: 'Letters and numbers, or a long passphrase',
+      ok: (hasLetter && hasDigit) || passphrase,
+    },
+    {
+      id: 'repeat',
+      label: 'No repeated word or pattern',
+      ok: count > 0 && !repeat && !containsInput,
+    },
+    {
+      id: 'common',
+      label: 'Not a common password',
+      ok: count > 0 && !common,
+    },
+  ]
+  const acceptable = checks.every((c) => c.ok)
+
+  let points = 0
+  if (count >= MIN_PASSWORD_LENGTH) points += 1
+  if (count >= 16) points += 1
+  if (count >= 20) points += 1
+  if (hasLetter && hasDigit) points += 1
+  if (hasSymbol) points += 1
+  if (hasUpper && hasLower) points += 1
+  if (words.length >= 3) points += 1
+  if (repeat) points -= 3
+  if (sequence) points -= 2
+  if (common) points -= 4
+  if (containsInput) points -= 3
+
+  let score: PasswordStrength['score']
+  if (count === 0) score = 0
+  else if (points <= 1) score = 1
+  else if (points <= 3) score = 2
+  else if (points <= 4) score = 3
+  else score = 4
+  if (!acceptable && score > 2) score = 2
+  if ((common || repeat) && count > 0) score = 1
+
+  const label = (['Weak', 'Weak', 'Fair', 'Good', 'Strong'] as const)[score]
+  const feedback = common
+    ? 'That is a common password. Pick something only you would think of.'
+    : repeat
+      ? 'Repeated words are easy to guess. Use a few different uncommon words.'
+      : containsInput
+        ? 'Do not use your email name in the password.'
+        : sequence
+          ? 'Avoid sequences like abcd or 1234.'
+          : acceptable
+            ? 'Good. This meets the standard.'
+            : 'Use a passphrase of a few uncommon words plus a number.'
+  return { score, label, checks, acceptable, feedback }
+}
+
+/** IRIS eye mark, same paths as eye-open / eye-closed in
+ * mascot-sprite.svg. Closed while hidden, open while shown. */
+const IRIS_EYE_OPEN =
+  '<path d="M2 14C10 3 38 3 46 14C38 25 10 25 2 14Z" fill="none" stroke="currentColor" stroke-width="3" stroke-linejoin="round"/>' +
+  '<circle cx="24" cy="14" r="8.5" fill="#B83232"/>' +
+  '<path d="M24 6.5C22 10 22 18 24 21.5C26 18 26 10 24 6.5Z" fill="#16130F"/>'
+const IRIS_EYE_CLOSED =
+  '<path d="M2 14C10 23 38 23 46 14" fill="none" stroke="currentColor" stroke-width="3" stroke-linecap="round"/>' +
+  '<path d="M12 19.5l-2 4M24 21.5v4.5M36 19.5l2 4" stroke="currentColor" stroke-width="2.4" stroke-linecap="round" fill="none"/>'
+
+function irisEyeIcon(shown: boolean): SVGSVGElement {
   const svg = document.createElementNS('http://www.w3.org/2000/svg', 'svg')
-  svg.setAttribute('viewBox', '0 0 24 24')
-  svg.setAttribute('class', 'icon')
+  svg.setAttribute('viewBox', '0 0 48 28')
+  svg.setAttribute('class', 'icon iris-eye-icon')
   svg.setAttribute('aria-hidden', 'true')
   svg.setAttribute('focusable', 'false')
-  svg.setAttribute('fill', 'none')
-  svg.setAttribute('stroke', 'currentColor')
-  svg.setAttribute('stroke-width', '1.8')
-  svg.setAttribute('stroke-linecap', 'round')
-  svg.setAttribute('stroke-linejoin', 'round')
-  svg.innerHTML = off ? EYE_OFF : EYE
+  svg.innerHTML = shown ? IRIS_EYE_OPEN : IRIS_EYE_CLOSED
   return svg
 }
 
 /** Eye toggle inside a password field. Type button, so it never
- * submits. Focus returns to the input with the caret kept, so
- * typing continues where it stopped. */
-export function createPasswordToggle(input: HTMLInputElement): HTMLButtonElement {
+ * submits. Focus returns to the input with the caret kept. */
+export function createPasswordToggle(
+  input: HTMLInputElement,
+): HTMLButtonElement {
   const button = document.createElement('button')
   button.type = 'button'
   button.className = 'show-pw'
   button.setAttribute('aria-label', 'Show password')
   button.setAttribute('aria-pressed', 'false')
   if (input.id) button.setAttribute('aria-controls', input.id)
-  button.append(eyeIcon(false))
+  button.append(irisEyeIcon(false))
   button.addEventListener('click', () => {
     const start = input.selectionStart
     const end = input.selectionEnd
@@ -72,7 +256,7 @@ export function createPasswordToggle(input: HTMLInputElement): HTMLButtonElement
     input.type = show ? 'text' : 'password'
     button.setAttribute('aria-label', show ? 'Hide password' : 'Show password')
     button.setAttribute('aria-pressed', String(show))
-    button.replaceChildren(eyeIcon(show))
+    button.replaceChildren(irisEyeIcon(show))
     input.focus()
     if (start != null && end != null) {
       try {
