@@ -399,28 +399,40 @@ fn normalize_schema_sql(sql: &str) -> String {
                     }
                 }
             }
-            // Quoted identifier: strip the delimiters, unescape
-            // a doubled delimiter, keep the content byte-exact.
-            '"' | '`' => {
+            // Quoted identifier: unescape a doubled delimiter and
+            // keep the content byte-exact. Delimiters are dropped
+            // only for a plain identifier, where quoting carries no
+            // meaning. An identifier holding spaces or SQL tokens
+            // keeps canonical double quotes, so `"a b"` can never
+            // normalize into the two tokens `a b` and pass as a
+            // different schema.
+            '"' | '`' | '[' => {
+                let close = if c == '[' { ']' } else { c };
+                let mut ident = String::new();
                 while let Some(next) = chars.next() {
-                    if next == c {
-                        if chars.peek() == Some(&c) {
+                    if next == close {
+                        if c != '[' && chars.peek() == Some(&close) {
                             chars.next();
-                            out.push(c);
+                            ident.push(close);
                         } else {
                             break;
                         }
                     } else {
-                        out.push(next);
+                        ident.push(next);
                     }
                 }
-            }
-            '[' => {
-                for next in chars.by_ref() {
-                    if next == ']' {
-                        break;
-                    }
-                    out.push(next);
+                let plain = !ident.is_empty()
+                    && ident
+                        .chars()
+                        .next()
+                        .is_some_and(|f| f.is_ascii_alphabetic() || f == '_')
+                    && ident.chars().all(|f| f.is_ascii_alphanumeric() || f == '_');
+                if plain {
+                    out.push_str(&ident);
+                } else {
+                    out.push('"');
+                    out.push_str(&ident.replace('"', "\"\""));
+                    out.push('"');
                 }
             }
             _ => out.push(c),
@@ -2131,7 +2143,17 @@ mod tests {
         );
         assert_eq!(
             normalize_schema_sql("CREATE TABLE \"a\"\"b\" (id TEXT)"),
-            "CREATE TABLE a\"b (id TEXT)"
+            "CREATE TABLE \"a\"\"b\" (id TEXT)"
+        );
+        // A quoted identifier with spaces or SQL tokens is not
+        // the same schema as those tokens unquoted.
+        assert_ne!(
+            normalize_schema_sql("CREATE TABLE t (\"a b\" TEXT)"),
+            normalize_schema_sql("CREATE TABLE t (a b TEXT)")
+        );
+        assert_ne!(
+            normalize_schema_sql("CREATE TABLE t (\"x TEXT, y\" TEXT)"),
+            normalize_schema_sql("CREATE TABLE t (x TEXT, y TEXT)")
         );
     }
 
