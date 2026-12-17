@@ -47,8 +47,19 @@
 //!   is also accepted), patch `credentials/<key>/secret` on the
 //!   Password entry, and null every other entry
 //!   (`credentials/<key>: null`) in the same update, so a reset
-//!   still kills app passwords and passkeys. With no Password
-//!   entry, one is added at a free key as
+//!   still kills app passwords and passkeys. The kept entry also
+//!   gets `credentials/<key>/expiresAt: null` and
+//!   `credentials/<key>/allowedIps: null` in that update: the live
+//!   entry carries both fields, and patching only `secret` would
+//!   let an old expiry or IP binding carry onto the new password,
+//!   leaving a reset expired or IP-bound. Both nulls are sent even
+//!   when a field is absent; null-clearing these fields is
+//!   UNVERIFIED live. Read and patch are separate calls, so a
+//!   credential added by another admin between them would survive
+//!   the reset; after patching, credentials are re-read and any
+//!   extra entry is nulled, bounded, failing `Protocol` if extras
+//!   keep appearing. With no Password entry, one is added at a
+//!   free key as
 //!   `credentials/<key>: {"@type": "Password", "secret": ...}`;
 //!   that add path is UNVERIFIED live, tests use a fake server.
 //! * Disk quota is `quotas.maxDiskQuota` in bytes; an absent key
@@ -538,20 +549,36 @@ impl AdminClient {
         )))
     }
 
+    /// Reads the account's credential entries. `NotFound` when the
+    /// account is gone, `Protocol` on a malformed entry.
+    async fn credential_entries_of(
+        &self,
+        account_id: &str,
+    ) -> Result<Vec<(String, String)>, MailError> {
+        let r = self
+            .call(json!([["x:Account/get", {"ids": [account_id], "properties": ["credentials"]}, "g"]]))
+            .await?;
+        let account = r[0]["list"].get(0).ok_or(MailError::NotFound)?;
+        credential_entries(&account["credentials"])
+    }
+
     /// Sets the account password and removes every other
     /// credential. See the module docs: live Stalwart refuses a
     /// whole-`credentials` replace in an update, so this reads the
-    /// existing entries and patches by JSON Pointer.
+    /// existing entries and patches by JSON Pointer. The kept
+    /// entry's `expiresAt` and `allowedIps` are nulled in the same
+    /// update so an old expiry or IP binding cannot carry onto the
+    /// new password. After patching, credentials are re-read: read
+    /// and patch are separate calls, so a credential another admin
+    /// added in between is nulled in a follow-up update, bounded;
+    /// extras still appearing after the bound fail `Protocol`
+    /// rather than silently surviving the reset.
     pub async fn set_account_password(
         &self,
         account_id: &str,
         password: &str,
     ) -> Result<(), MailError> {
-        let r = self
-            .call(json!([["x:Account/get", {"ids": [account_id], "properties": ["credentials"]}, "g"]]))
-            .await?;
-        let account = r[0]["list"].get(0).ok_or(MailError::NotFound)?;
-        let entries = credential_entries(&account["credentials"])?;
+        let entries = self.credential_entries_of(account_id).await?;
         let mut patch = serde_json::Map::new();
         let password_key = entries
             .iter()
@@ -562,17 +589,22 @@ impl AdminClient {
                 patch.insert(format!("credentials/{}", escape_pointer(key)), Value::Null);
             }
         }
-        match &password_key {
+        let kept_key = match &password_key {
             Some(key) => {
-                patch.insert(
-                    format!("credentials/{}/secret", escape_pointer(key)),
-                    json!(password),
-                );
+                let base = format!("credentials/{}", escape_pointer(key));
+                patch.insert(format!("{base}/secret"), json!(password));
+                // Fresh password, fresh entry: clear any expiry or
+                // IP binding the old secret carried. Sent even
+                // when absent; null-clearing is unverified live.
+                patch.insert(format!("{base}/expiresAt"), Value::Null);
+                patch.insert(format!("{base}/allowedIps"), Value::Null);
+                key.clone()
             }
             None => {
                 // No password credential to patch (for example an
                 // account left with only a passkey). Add one at a
                 // free numeric key; other entries are nulled above.
+                // A new entry carries no expiry or IP binding.
                 let mut n = 0;
                 while entries.iter().any(|(key, _)| key == &n.to_string()) {
                     n += 1;
@@ -581,9 +613,53 @@ impl AdminClient {
                     format!("credentials/{n}"),
                     json!({"@type": "Password", "secret": password}),
                 );
+                n.to_string()
             }
+        };
+        self.update_account(account_id, Value::Object(patch))
+            .await?;
+
+        // Close the read/patch race: an entry added between the
+        // first read and the patch was not in the patch and would
+        // survive. Re-read and null extras, a bounded number of
+        // cleanup rounds, each verified by the next re-read.
+        for _ in 0..3 {
+            let now = self.credential_entries_of(account_id).await?;
+            let kept_ok = now
+                .iter()
+                .any(|(key, kind)| key == &kept_key && kind == "Password");
+            if !kept_ok {
+                return Err(MailError::Protocol(format!(
+                    "password credential {kept_key} missing after update"
+                )));
+            }
+            let extras: Vec<&String> = now
+                .iter()
+                .map(|(key, _)| key)
+                .filter(|key| *key != &kept_key)
+                .collect();
+            if extras.is_empty() {
+                return Ok(());
+            }
+            let mut cleanup = serde_json::Map::new();
+            for key in extras {
+                cleanup.insert(format!("credentials/{}", escape_pointer(key)), Value::Null);
+            }
+            self.update_account(account_id, Value::Object(cleanup))
+                .await?;
         }
-        self.update_account(account_id, Value::Object(patch)).await
+        // Final check after the last cleanup round.
+        let now = self.credential_entries_of(account_id).await?;
+        if now
+            .iter()
+            .all(|(key, kind)| key == &kept_key && kind == "Password")
+            && now.len() == 1
+        {
+            return Ok(());
+        }
+        Err(MailError::Protocol(
+            "extra credentials keep appearing during password reset".into(),
+        ))
     }
 
     /// Sets the account `description` (the display name written at
@@ -1372,12 +1448,18 @@ mod tests {
         // the update must be pointer patches only.
         let (base, seen) = capturing_admin_server_multi(vec![
             account_get_response(json!({"id": "acct-1", "credentials": {
-                "0": {"@type": "Password", "allowedIps": null,
-                      "credentialId": "c0", "expiresAt": null},
+                "0": {"@type": "Password",
+                      "allowedIps": {"203.0.113.7": true},
+                      "credentialId": "c0",
+                      "expiresAt": "2026-01-01T00:00:00Z"},
                 "1": {"@type": "AppPassword", "credentialId": "c1"},
                 "2": {"@type": "Password", "credentialId": "c2"},
             }})),
             account_set_response(json!({"updated": {"acct-1": {}}, "notUpdated": {}})),
+            account_get_response(json!({"id": "acct-1", "credentials": {
+                "0": {"@type": "Password", "allowedIps": null,
+                      "credentialId": "c0", "expiresAt": null},
+            }})),
         ])
         .await;
         let client = AdminClient::new(base, "admin".into(), "secret".into());
@@ -1386,7 +1468,7 @@ mod tests {
             .await
             .unwrap();
         let bodies = seen.lock().unwrap().clone();
-        assert_eq!(bodies.len(), 2, "get credentials, then patch");
+        assert_eq!(bodies.len(), 3, "get credentials, patch, re-read");
         let get: Value = serde_json::from_str(&bodies[0]).unwrap();
         assert_eq!(get["methodCalls"][0][0], "x:Account/get");
         assert_eq!(
@@ -1399,10 +1481,13 @@ mod tests {
             patch,
             &json!({
                 "credentials/0/secret": "new-pass",
+                "credentials/0/expiresAt": null,
+                "credentials/0/allowedIps": null,
                 "credentials/1": null,
                 "credentials/2": null,
             }),
-            "pointer patch only, never a whole credentials map"
+            "pointer patch only, expiry and IP binding cleared, \
+             never a whole credentials map"
         );
     }
 
@@ -1415,6 +1500,9 @@ mod tests {
                 {"@type": "Password"},
             ]})),
             account_set_response(json!({"updated": {"acct-1": {}}, "notUpdated": {}})),
+            account_get_response(json!({"id": "acct-1", "credentials": {
+                "1": {"@type": "Password"},
+            }})),
         ])
         .await;
         let client = AdminClient::new(base, "admin".into(), "secret".into());
@@ -1423,10 +1511,17 @@ mod tests {
             .await
             .unwrap();
         let bodies = seen.lock().unwrap().clone();
+        assert_eq!(bodies.len(), 3, "get, patch, re-read");
         let set: Value = serde_json::from_str(&bodies[1]).unwrap();
         assert_eq!(
             set["methodCalls"][0][1]["update"]["acct-1"],
-            json!({"credentials/0": null, "credentials/1/secret": "new-pass"})
+            json!({
+                "credentials/0": null,
+                "credentials/1/secret": "new-pass",
+                "credentials/1/expiresAt": null,
+                "credentials/1/allowedIps": null,
+            }),
+            "nulls sent even when the fields were absent"
         );
 
         // No Password entry: add one at a free key, null the rest.
@@ -1435,6 +1530,9 @@ mod tests {
                 "0": {"@type": "AppPassword"},
             }})),
             account_set_response(json!({"updated": {"acct-1": {}}, "notUpdated": {}})),
+            account_get_response(json!({"id": "acct-1", "credentials": {
+                "1": {"@type": "Password"},
+            }})),
         ])
         .await;
         let client = AdminClient::new(base, "admin".into(), "secret".into());
@@ -1443,6 +1541,7 @@ mod tests {
             .await
             .unwrap();
         let bodies = seen.lock().unwrap().clone();
+        assert_eq!(bodies.len(), 3, "get, patch, re-read");
         let set: Value = serde_json::from_str(&bodies[1]).unwrap();
         assert_eq!(
             set["methodCalls"][0][1]["update"]["acct-1"],
@@ -1466,5 +1565,61 @@ mod tests {
             Err(MailError::NotFound)
         ));
         assert_eq!(seen.lock().unwrap().len(), 1);
+    }
+
+    #[tokio::test]
+    async fn set_password_nulls_credential_added_during_reset() {
+        // Read/patch race: another admin adds an app password
+        // between the first read and the patch. The re-read must
+        // see it, null it, and verify it is gone.
+        let kept = || {
+            account_get_response(json!({"id": "acct-1", "credentials": {
+                "0": {"@type": "Password", "credentialId": "c0"},
+            }}))
+        };
+        let with_extra = || {
+            account_get_response(json!({"id": "acct-1", "credentials": {
+                "0": {"@type": "Password", "credentialId": "c0"},
+                "1": {"@type": "AppPassword", "credentialId": "c1"},
+            }}))
+        };
+        let updated = || account_set_response(json!({"updated": {"acct-1": {}}, "notUpdated": {}}));
+        let (base, seen) =
+            capturing_admin_server_multi(vec![kept(), updated(), with_extra(), updated(), kept()])
+                .await;
+        let client = AdminClient::new(base, "admin".into(), "secret".into());
+        client
+            .set_account_password("acct-1", "new-pass")
+            .await
+            .unwrap();
+        let bodies = seen.lock().unwrap().clone();
+        assert_eq!(bodies.len(), 5, "get, patch, re-read, cleanup, re-read");
+        let cleanup: Value = serde_json::from_str(&bodies[3]).unwrap();
+        assert_eq!(
+            cleanup["methodCalls"][0][1]["update"]["acct-1"],
+            json!({"credentials/1": null}),
+            "the raced-in credential is nulled"
+        );
+
+        // Extras that keep appearing past the bound fail Protocol
+        // instead of looping forever or silently surviving.
+        let (base, seen) = capturing_admin_server_multi(vec![
+            kept(),
+            updated(),
+            with_extra(),
+            updated(),
+            with_extra(),
+            updated(),
+            with_extra(),
+            updated(),
+            with_extra(),
+        ])
+        .await;
+        let client = AdminClient::new(base, "admin".into(), "secret".into());
+        assert!(matches!(
+            client.set_account_password("acct-1", "new-pass").await,
+            Err(MailError::Protocol(_))
+        ));
+        assert_eq!(seen.lock().unwrap().len(), 9, "bounded cleanup rounds");
     }
 }
