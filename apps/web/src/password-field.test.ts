@@ -3,6 +3,7 @@ import {
   createPasswordToggle,
   passwordLengthState,
   passwordMatchState,
+  passwordStrength,
 } from './password-field'
 
 describe('password length state', () => {
@@ -10,21 +11,21 @@ describe('password length state', () => {
     expect(passwordLengthState('')).toEqual({
       count: 0,
       ok: false,
-      text: '0 of 10 characters. Add 10 more.',
+      text: '0 of 12 characters. Add 12 more.',
     })
     expect(passwordLengthState('abc')).toEqual({
       count: 3,
       ok: false,
-      text: '3 of 10 characters. Add 7 more.',
+      text: '3 of 12 characters. Add 9 more.',
     })
   })
 
-  it('marks 10 or more as long enough', () => {
-    expect(passwordLengthState('0123456789').ok).toBe(true)
-    expect(passwordLengthState('0123456789').text).toBe(
-      '10 characters. Long enough.',
+  it('marks 12 or more as long enough', () => {
+    expect(passwordLengthState('0123456789ab').ok).toBe(true)
+    expect(passwordLengthState('0123456789ab').text).toBe(
+      '12 characters. Long enough.',
     )
-    expect(passwordLengthState('0123456789x').count).toBe(11)
+    expect(passwordLengthState('0123456789').ok).toBe(false)
   })
 })
 
@@ -58,6 +59,12 @@ describe('show/hide toggle', () => {
     expect(toggle.getAttribute('aria-label')).toBe('Show password')
     expect(toggle.getAttribute('aria-pressed')).toBe('false')
     expect(toggle.getAttribute('aria-controls')).toBe('pw')
+    expect(toggle.querySelector('svg')?.getAttribute('viewBox')).toBe(
+      '0 0 48 28',
+    )
+    expect(
+      toggle.querySelector('svg')?.classList.contains('iris-eye-icon'),
+    ).toBe(true)
 
     toggle.click()
     expect(input.type).toBe('text')
@@ -70,5 +77,42 @@ describe('show/hide toggle', () => {
     expect(toggle.getAttribute('aria-label')).toBe('Show password')
     expect(toggle.getAttribute('aria-pressed')).toBe('false')
     form.remove()
+  })
+})
+
+describe('password strength standard', () => {
+  it('rejects the live pilot repeat as weak', () => {
+    const s = passwordStrength('pilotpilot')
+    expect(s.label).toBe('Weak')
+    expect(s.acceptable).toBe(false)
+    expect(s.checks.find((c) => c.id === 'repeat')?.ok).toBe(false)
+    expect(s.checks.find((c) => c.id === 'length')?.ok).toBe(false)
+  })
+
+  it('blocks common passwords even when long', () => {
+    const s = passwordStrength('password123456')
+    expect(s.acceptable).toBe(false)
+    expect(s.checks.find((c) => c.id === 'common')?.ok).toBe(false)
+    expect(s.label).toBe('Weak')
+  })
+
+  it('accepts a passphrase with a number as strong', () => {
+    const s = passwordStrength('kuda coklat terbang 7')
+    expect(s.acceptable).toBe(true)
+    expect(s.label).toBe('Strong')
+    expect(s.score).toBe(4)
+  })
+
+  it('penalizes sequences and email names', () => {
+    expect(passwordStrength('abcd1234efgh').acceptable).toBe(true)
+    expect(passwordStrength('abcd1234efgh').score).toBeLessThan(4)
+    const named = passwordStrength('pilot-terbang-99', ['pilot@meowlabs.id'])
+    expect(named.acceptable).toBe(false)
+  })
+
+  it('empty is score 0 and not acceptable', () => {
+    const s = passwordStrength('')
+    expect(s.score).toBe(0)
+    expect(s.acceptable).toBe(false)
   })
 })

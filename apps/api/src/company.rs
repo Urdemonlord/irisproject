@@ -835,7 +835,10 @@ async fn accept(
 ) -> ApiResult {
     let ip = client_ip(peer, headers);
     accept_rate_limited(s, &ip).await?;
-    if body.password.chars().count() < 10 || body.password.len() > 256 {
+    // Minimum 12 (Arya, 18 Dec 2026). Stalwart zxcvbn is the
+    // real strength gate; 12 is the floor the client checklist
+    // teaches. Existing passwords are unaffected.
+    if body.password.chars().count() < 12 || body.password.len() > 256 {
         return Err(ApiError(StatusCode::BAD_REQUEST, "weak_password"));
     }
     if body.token.is_empty() || body.token.len() > 128 {
@@ -888,6 +891,16 @@ async fn accept(
             .bind(&claim_at)
             .execute(&s.pool)
             .await;
+            // Weak password: 400 with the Stalwart description so
+            // the page can say which pattern failed. The claim
+            // was released above, the link still works.
+            if let MailError::WeakPassword(message) = e {
+                return Ok((
+                    StatusCode::BAD_REQUEST,
+                    Json(json!({ "error": "weak_password", "message": message })),
+                )
+                    .into_response());
+            }
             return Err(e.into());
         }
         // Persist the recovery state before finishing. A few

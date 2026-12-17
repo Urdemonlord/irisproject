@@ -1,5 +1,5 @@
 import { SITE, footerLinks, initSite, setPage } from './site'
-import { createPasswordToggle, passwordLengthState, passwordMatchState } from './password-field'
+import { createPasswordToggle, passwordLengthState, passwordMatchState, passwordStrength } from './password-field'
 import { INTEGRATION_DOCS_HTML } from './docs-integrations'
 import { createPeopleSearchControls, peopleSearchError } from './people-search'
 import { fetchAllPeoplePages, PICKER_PAGE_SIZE } from './people-picker'
@@ -39,7 +39,7 @@ function takeEarly(path: string) {
   return p
 }
 
-class HttpError extends Error { constructor(public status: number, public code: string) { super(code) } }
+class HttpError extends Error { constructor(public status: number, public code: string, public messageText = '') { super(code) } }
 
 const csrfCookie = () => document.cookie.split('; ').find((c) => c.startsWith('iris_csrf='))?.slice(10)
 async function api<T>(path: string, init: RequestInit = {}): Promise<T> {
@@ -52,7 +52,7 @@ async function api<T>(path: string, init: RequestInit = {}): Promise<T> {
   let res: Response
   const early = method === 'GET' ? takeEarly(path) : undefined
   try { res = await (early ?? fetch(path, { credentials: 'same-origin', ...init, headers })) } catch { throw new HttpError(0, 'network') }
-  if (!res.ok) { const body = await res.json().catch(() => ({})); throw new HttpError(res.status, body.error ?? 'request_failed') }
+  if (!res.ok) { const body = await res.json().catch(() => ({})) as { error?: string; message?: string }; throw new HttpError(res.status, body.error ?? 'request_failed', typeof body.message === 'string' ? body.message : '') }
   return res.status === 204 ? (undefined as T) : res.json()
 }
 
@@ -3489,14 +3489,38 @@ function renderAccept(purpose: 'invite' | 'password_reset', token: string) {
   const cfHint = h('p', { className: 'field-hint', id: 'accept-confirm-hint', 'aria-live': 'polite' })
   const pwF = field('accept-password', 'New password', 'lock', password, createPasswordToggle(password), pwHint)
   const cfF = field('accept-confirm', 'Repeat password', 'lock', confirm, createPasswordToggle(confirm), cfHint)
+  // Strength meter, checklist, and guidance. State is in words
+  // and check marks, never color alone.
+  const meterSegs = [0, 1, 2, 3].map(() => h('span', { className: 'pw-meter-seg' }))
+  const meterLabel = h('span', { className: 'pw-meter-label' }, 'Password strength')
+  const meter = h('div', { className: 'pw-meter', role: 'img', 'aria-label': 'Password strength: not entered yet' },
+    h('div', { className: 'pw-meter-bar', 'aria-hidden': 'true' }, ...meterSegs), meterLabel)
+  const checklist = h('ul', { className: 'pw-checks' })
+  const guidance = h('p', { className: 'field-hint', 'aria-live': 'polite' },
+    'Use a passphrase of a few uncommon words plus a number. Example shape: three words you can picture, then a number only you know.')
+  const strengthBlock = h('div', { className: 'pw-strength' }, meter, checklist, guidance)
+  pwF.wrap.append(strengthBlock)
   const updateHints = () => {
     const len = passwordLengthState(password.value)
     pwHint.textContent = len.text
     pwHint.dataset.state = len.ok ? 'ok' : 'todo'
+    const strength = passwordStrength(password.value)
+    meterSegs.forEach((seg, i) => { seg.dataset.on = String(i < strength.score) })
+    meter.dataset.score = String(strength.score)
+    meterLabel.textContent = password.value ? `Password strength: ${strength.label}` : 'Password strength'
+    meter.setAttribute('aria-label', password.value ? `Password strength: ${strength.label}` : 'Password strength: not entered yet')
+    checklist.replaceChildren(...strength.checks.map((check) =>
+      h('li', { className: 'pw-check', 'data-ok': String(check.ok) },
+        h('span', { className: 'pw-check-mark', 'aria-hidden': 'true' }, check.ok ? '✓' : '○'),
+        h('span', {}, check.label),
+        h('span', { className: 'visually-hidden' }, check.ok ? 'done' : 'not yet'))))
+    guidance.textContent = password.value
+      ? strength.feedback
+      : 'Use a passphrase of a few uncommon words plus a number. Example shape: three words you can picture, then a number only you know.'
     const match = passwordMatchState(password.value, confirm.value)
     cfHint.textContent = match.text
     cfHint.dataset.state = match.state === 'match' ? 'ok' : match.state === 'mismatch' ? 'bad' : 'todo'
-    if (len.ok) pwF.set('')
+    if (passwordStrength(password.value).acceptable) pwF.set('')
     if (match.state === 'match') cfF.set('')
   }
   password.addEventListener('input', () => { status.replaceChildren(); updateHints() })
@@ -3509,7 +3533,8 @@ function renderAccept(purpose: 'invite' | 'password_reset', token: string) {
     e.preventDefault()
     if (submitting) return
     status.replaceChildren()
-    const pwMsg = passwordLengthState(password.value).ok ? '' : 'Use at least 10 characters.'
+    const strength = passwordStrength(password.value)
+    const pwMsg = strength.acceptable ? '' : strength.feedback
     const cfMsg = password.value === confirm.value ? '' : 'The passwords do not match.'
     pwF.set(pwMsg)
     cfF.set(cfMsg)
@@ -3543,7 +3568,9 @@ function renderAccept(purpose: 'invite' | 'password_reset', token: string) {
         || code === 'database_unavailable'
         || code === 'internal_error'
       if (code === 'weak_password') {
-        pwF.set('Use at least 10 characters.')
+        // Server strength gate refused it. Show its reason
+        // inline; the link still works.
+        pwF.set((err as HttpError).messageText || 'That password is too weak. Use a passphrase of a few uncommon words plus a number.')
         password.focus()
         submitting = false
         restore()
