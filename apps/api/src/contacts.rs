@@ -116,22 +116,24 @@ pub(crate) async fn list(
 
 /// Company directory for compose autocomplete: active people and shared
 /// mailboxes, searchable by every signed-in member. Names and addresses
-/// only, never roles or status beyond the active filter.
+/// only, never roles or status beyond the active filter. A search term
+/// is required and results cap at 8, so the endpoint cannot dump the
+/// whole company address book in one call.
 pub(crate) async fn directory(
     State(s): S,
     Extension(u): Extension<CurrentUser>,
     Query(p): Query<ListQuery>,
 ) -> ApiResult {
-    let limit = p
-        .limit
-        .unwrap_or(DEFAULT_CONTACTS_LIMIT)
-        .clamp(1, MAX_CONTACTS_LIMIT);
+    let limit = p.limit.unwrap_or(8).clamp(1, 8);
     let q =
         p.q.as_deref()
             .map(str::trim)
             .filter(|q| !q.is_empty())
             .map(|q| q.chars().take(MAX_CONTACT_SEARCH_CHARS).collect::<String>());
-    let pattern = q.as_ref().map(|q| like_pattern(&q.to_lowercase()));
+    let Some(q) = q else {
+        return Ok(Json(json!({ "people": [] })).into_response());
+    };
+    let pattern = like_pattern(&q.to_lowercase());
     let rows: Vec<(String, String)> = sqlx::query_as(
         "SELECT name, email FROM ( \
            SELECT display_name AS name, email AS email FROM app_users \
@@ -139,11 +141,10 @@ pub(crate) async fn directory(
            UNION ALL \
            SELECT display_name, email_address FROM permanent_mailboxes \
             WHERE kind = 'shared' AND status = 'active') \
-         WHERE (? IS NULL OR lower(name) LIKE ? ESCAPE '\\' OR lower(email) LIKE ? ESCAPE '\\') \
+         WHERE (lower(name) LIKE ? ESCAPE '\\' OR lower(email) LIKE ? ESCAPE '\\') \
          ORDER BY lower(name), lower(email) LIMIT ?",
     )
     .bind(&u.user_id)
-    .bind(&pattern)
     .bind(&pattern)
     .bind(&pattern)
     .bind(i64::from(limit))
@@ -377,27 +378,61 @@ mod tests {
         .execute(&s.pool)
         .await
         .unwrap();
-        let resp = directory(
-            State(s.clone()),
-            Extension(user("alice")),
-            Query(ListQuery {
-                q: None,
-                limit: None,
-            }),
-        )
-        .await
-        .unwrap();
-        let body = axum::body::to_bytes(resp.into_body(), usize::MAX)
+        for (id, email, status, kind) in [
+            ("mb2", "old@example.test", "disabled", "shared"),
+            ("mb3", "alice2@example.test", "active", "personal"),
+        ] {
+            sqlx::query(
+                "INSERT INTO permanent_mailboxes \
+                   (id, user_id, email_address, mail_server_account_id, status, kind, \
+                    display_name, created_at, updated_at) \
+                 VALUES (?, ?, ?, 'g2', ?, ?, 'Box', \
+                         '2026-01-01T00:00:00Z', '2026-01-01T00:00:00Z')",
+            )
+            .bind(id)
+            .bind(if kind == "personal" {
+                Some("alice")
+            } else {
+                None
+            })
+            .bind(email)
+            .bind(status)
+            .bind(kind)
+            .execute(&s.pool)
             .await
             .unwrap();
-        let v: serde_json::Value = serde_json::from_slice(&body).unwrap();
-        let emails: Vec<&str> = v["people"]
-            .as_array()
-            .unwrap()
-            .iter()
-            .map(|p| p["email"].as_str().unwrap())
-            .collect();
-        assert_eq!(emails, vec!["bob@example.test", "support@example.test"]);
+        }
+        async fn emails(s: &Arc<AppState>, q: Option<&str>) -> Vec<String> {
+            let resp = directory(
+                State(s.clone()),
+                Extension(user("alice")),
+                Query(ListQuery {
+                    q: q.map(str::to_string),
+                    limit: None,
+                }),
+            )
+            .await
+            .unwrap();
+            let body = axum::body::to_bytes(resp.into_body(), usize::MAX)
+                .await
+                .unwrap();
+            let v: serde_json::Value = serde_json::from_slice(&body).unwrap();
+            v["people"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .map(|p| p["email"].as_str().unwrap().to_string())
+                .collect()
+        }
+        // No term, no dump. Search finds active people and shared only:
+        // pending, disabled shared, personal boxes and caller stay out.
+        assert!(emails(&s, None).await.is_empty());
+        assert_eq!(
+            emails(&s, Some("example")).await,
+            vec!["bob@example.test", "support@example.test"]
+        );
+        assert_eq!(emails(&s, Some("supp")).await, vec!["support@example.test"]);
+        assert!(emails(&s, Some("pending")).await.is_empty());
     }
 
     #[tokio::test]
