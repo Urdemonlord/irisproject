@@ -104,7 +104,7 @@ describe('password strength standard', () => {
   })
 
   it('penalizes sequences and email names', () => {
-    expect(passwordStrength('abcd1234efgh').acceptable).toBe(true)
+    expect(passwordStrength('abcd1234efgh').acceptable).toBe(false)
     expect(passwordStrength('abcd1234efgh').score).toBeLessThan(4)
     const named = passwordStrength('pilot-terbang-99', ['pilot@meowlabs.id'])
     expect(named.acceptable).toBe(false)
@@ -123,8 +123,20 @@ describe('password strength standard', () => {
       expect(s.acceptable, pw).toBe(false)
       expect(s.checks.find((c) => c.id === 'sequence')?.ok, pw).toBe(false)
       expect(s.label, pw).toBe('Weak')
-      expect(s.feedback, pw).toContain('long sequence')
+      expect(s.feedback, pw).toContain('Sequences like')
     }
+  })
+
+  it('blocks sequence-dominated passwords, spares lone short runs', () => {
+    for (const pw of ['abcd1234efgh', 'abcde12345xy', 'qwer1234asdf']) {
+      const s = passwordStrength(pw)
+      expect(s.acceptable, pw).toBe(false)
+      expect(s.checks.find((c) => c.id === 'sequence')?.ok, pw).toBe(false)
+    }
+    // One short run inside a long passphrase: score penalty only.
+    const legit = passwordStrength('kuda coklat abcd terbang 7')
+    expect(legit.checks.find((c) => c.id === 'sequence')?.ok).toBe(true)
+    expect(legit.acceptable).toBe(true)
   })
 
   it('empty is score 0 and not acceptable', () => {
