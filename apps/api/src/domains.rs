@@ -651,7 +651,39 @@ fn record_matches(kind: &str, expected: &str, found: &str) -> bool {
     if kind == "dmarc" && !dmarc_version_first(found) {
         return false;
     }
-    if matches!(kind, "dkim" | "dmarc" | "mta_sts" | "tls_rpt") {
+    // SPF through a relay: the published record may authorize
+    // extra senders (include:) beyond this server. It satisfies
+    // the expected record when every expected mechanism is
+    // present and the policy still ends in -all. Exact equality
+    // would force removing the relay and break outbound mail.
+    if kind == "spf" {
+        let tokens = |v: &str| {
+            normalize(v)
+                .split_whitespace()
+                .map(|t| t.trim_start_matches('+').to_string())
+                .collect::<Vec<_>>()
+        };
+        let want = tokens(expected);
+        let got = tokens(found);
+        return got.first().map(String::as_str) == Some("v=spf1")
+            && got.last().map(String::as_str) == Some("-all")
+            && want
+                .iter()
+                .filter(|t| *t != "v=spf1" && *t != "-all")
+                .all(|t| got.contains(t));
+    }
+    // DMARC policy strength is the company's choice: p=none is
+    // a valid monitoring policy, not a wrong record. Ready
+    // means a receiver can parse it, version first, policy set.
+    if kind == "dmarc" {
+        return tag_map(kind, found).is_some_and(|got| {
+            matches!(
+                got.get("p").map(String::as_str),
+                Some("none" | "quarantine" | "reject")
+            )
+        });
+    }
+    if matches!(kind, "dkim" | "mta_sts" | "tls_rpt") {
         if let (Some(want), Some(got)) = (tag_map(kind, expected), tag_map(kind, found)) {
             return want == got;
         }
@@ -720,9 +752,30 @@ pub(crate) async fn check_records(
             Err(_) => ("error", Vec::new()),
             Ok(found) if found.is_empty() => ("missing", found),
             Ok(found) => {
-                let matches = found
+                let mut matches = found
                     .iter()
                     .any(|f| record_matches(&record.kind, &record.value, f));
+                // MX through an alias host: another name for the
+                // same server (same A records) delivers mail to
+                // the same place. Exact-name equality would call
+                // a working setup wrong.
+                if !matches && record.kind == "mx" {
+                    if let Some(want_host) = record.value.split_whitespace().last() {
+                        let want_host = want_host.trim_end_matches('.');
+                        if let Ok(want_ips) = resolver.query(want_host, "A").await {
+                            for f in &found {
+                                if let Some(host) = f.split_whitespace().last() {
+                                    let host = host.trim_end_matches('.');
+                                    if let Ok(ips) = resolver.query(host, "A").await {
+                                        if ips.iter().any(|ip| want_ips.contains(ip)) {
+                                            matches = true;
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
                 let duplicates = kind_signature(&record.kind).is_some_and(|sig| {
                     found
                         .iter()
@@ -1242,6 +1295,29 @@ _dmarc IN TXT \"v=DMARC1; p=reject\"
             "v=DMARC1; p=reject",
             "v=dmarc1; p=reject"
         ));
+        // Relay SPF: extra include keeps the expected mechanisms.
+        assert!(record_matches(
+            "spf",
+            "v=spf1 mx -all",
+            "v=spf1 mx include:_spf.resend.com -all"
+        ));
+        assert!(!record_matches(
+            "spf",
+            "v=spf1 mx -all",
+            "v=spf1 include:x -all"
+        ));
+        assert!(!record_matches("spf", "v=spf1 mx -all", "v=spf1 mx ~all"));
+        // DMARC monitoring policy is valid, missing policy is not.
+        assert!(record_matches(
+            "dmarc",
+            "v=DMARC1; p=reject; rua=mailto:postmaster@x.id",
+            "v=DMARC1; p=none; rua=mailto:admin@x.id"
+        ));
+        assert!(!record_matches(
+            "dmarc",
+            "v=DMARC1; p=reject",
+            "v=DMARC1; rua=mailto:a@x.id"
+        ));
         // Base64 key differing only in case is a different key.
         assert!(!record_matches(
             "dkim",
@@ -1343,7 +1419,7 @@ _dmarc IN TXT \"v=DMARC1; p=reject\"
             "TXT",
             &["v=DKIM1; k=rsa; h=sha256; p=MIIBfakeKeyMaterial"],
         );
-        // ed25519 DKIM missing, DMARC wrong policy, MTA-STS resolver error.
+        // ed25519 DKIM missing, DMARC monitoring policy, MTA-STS resolver error.
         put(
             &mut map,
             "_dmarc.company.id",
@@ -1389,7 +1465,7 @@ _dmarc IN TXT \"v=DMARC1; p=reject\"
         assert_eq!(status("spf", "company.id"), "ok");
         assert_eq!(status("dkim", "rsa"), "ok");
         assert_eq!(status("dkim", "ed25519"), "missing");
-        assert_eq!(status("dmarc", "_dmarc"), "wrong");
+        assert_eq!(status("dmarc", "_dmarc"), "ok", "p=none is a valid policy");
         // Resolver failure is error, never wrong.
         assert_eq!(status("mta_sts", "_mta-sts"), "error");
         assert_eq!(status("tls_rpt", "_smtp"), "ok");
@@ -1897,7 +1973,7 @@ _dmarc IN TXT \"v=DMARC1; p=reject\"
         .await
         .unwrap();
         let body = body_json(resp).await;
-        // ed25519 DKIM missing and DMARC wrong: not ready.
+        // ed25519 DKIM missing: not ready.
         assert_eq!(body["check"]["ready"], false);
         let listed = list_domains(
             State(s.clone()),

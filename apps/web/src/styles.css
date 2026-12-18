@@ -3740,12 +3740,12 @@ dialog.confirm h2 {
   letter-spacing: var(--iris-tracking-label);
 }
 .dns-status-ok {
-  color: var(--iris-success, green);
+  color: var(--iris-success);
 }
 .dns-status-wrong,
 .dns-status-missing,
 .dns-status-error {
-  color: var(--iris-danger, #b3261e);
+  color: var(--iris-danger);
 }
 
 /* ---------- IMAP import (Organize) ---------- */
