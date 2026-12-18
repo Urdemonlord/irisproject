@@ -115,9 +115,14 @@ const SEQUENCE_ROWS = [
 ]
 
 /** Longest sequential run: abcd, 1234, dcba, keyboard row.
- * A run of 6 or more (abcdef, 123456, qwerty) is a checklist
- * failure: zxcvbn on the mail server rejects those, so the
- * client gate must too. Shorter runs only cost score. */
+ * Checklist failure rule: a run of 6 or more always fails, and
+ * shorter runs fail when sequences dominate the password, meaning
+ * run segments of 4 or more cover at least 40 percent of its
+ * non-space characters (abcd1234efgh is all sequence, abcde12345
+ * mostly). A lone short run inside a long passphrase only costs
+ * score, so a legit passphrase is not false-blocked. zxcvbn on
+ * the mail server rejects sequence-dominated passwords, so the
+ * client gate must too. */
 function longestSequenceRun(value: string): number {
   const lower = value.toLowerCase()
   let longest = 0
@@ -139,6 +144,44 @@ function longestSequenceRun(value: string): number {
 
 function hasSequence(value: string): boolean {
   return longestSequenceRun(value) >= 4
+}
+
+/** Characters covered by sequential segments of 4 or more,
+ * greedy longest first, non-overlapping. */
+function sequenceCoverage(value: string): number {
+  const lower = value.toLowerCase()
+  const covered = new Array<boolean>(lower.length).fill(false)
+  const segments: { start: number; len: number }[] = []
+  for (const row of SEQUENCE_ROWS) {
+    for (const direction of [row, [...row].reverse().join('')]) {
+      for (let i = 0; i < direction.length; i++) {
+        for (let len = 4; i + len <= direction.length; len++) {
+          const at = lower.indexOf(direction.slice(i, i + len))
+          if (at >= 0) segments.push({ start: at, len })
+          else break
+        }
+      }
+    }
+  }
+  segments.sort((a, b) => b.len - a.len)
+  let total = 0
+  for (const seg of segments) {
+    let free = true
+    for (let k = seg.start; k < seg.start + seg.len; k++) {
+      if (covered[k]) free = false
+    }
+    if (!free) continue
+    for (let k = seg.start; k < seg.start + seg.len; k++) covered[k] = true
+    total += seg.len
+  }
+  return total
+}
+
+function sequenceDominates(value: string): boolean {
+  if (longestSequenceRun(value) >= 6) return true
+  const nonSpace = value.replace(/\s/g, '').length
+  if (nonSpace === 0) return false
+  return sequenceCoverage(value) / nonSpace >= 0.4
 }
 
 export type PasswordCheck = { id: string; label: string; ok: boolean }
@@ -164,11 +207,14 @@ export function passwordStrength(
   const passphrase = count >= 20 || words.length >= 3
   const repeat = count > 0 && hasRepeat(value)
   const sequence = count > 0 && hasSequence(value)
-  const longSequence = count > 0 && longestSequenceRun(value) >= 6
+  const longSequence = count > 0 && sequenceDominates(value)
   const common = count > 0 && isCommon(value)
   const containsInput = userInputs.some((input) => {
     const local = input.split('@')[0].toLowerCase()
-    return local.length >= 3 && value.toLowerCase().includes(local)
+    const parts = [local, ...local.split(/[^a-z0-9]+/)]
+    return parts.some(
+      (part) => part.length >= 3 && value.toLowerCase().includes(part),
+    )
   })
 
   const checks: PasswordCheck[] = [
@@ -194,7 +240,7 @@ export function passwordStrength(
     },
     {
       id: 'sequence',
-      label: 'No long sequence like abcdef or 123456',
+      label: 'No sequence like abcdef or abcd1234',
       ok: count > 0 && !longSequence,
     },
   ]
@@ -230,7 +276,7 @@ export function passwordStrength(
       : containsInput
         ? 'Do not use your email name in the password.'
         : longSequence
-          ? 'That has a long sequence like abcdef or 123456. Break it up with uncommon words.'
+          ? 'Sequences like abcdef or abcd1234 are easy to guess. Break it up with uncommon words.'
           : sequence
             ? 'Avoid sequences like abcd or 1234.'
             : acceptable

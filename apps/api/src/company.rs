@@ -613,7 +613,14 @@ pub(crate) struct AcceptBody {
 fn password_contains_name(password: &str, email: &str, display_name: &str) -> bool {
     let lower = password.to_lowercase();
     let local = email.split('@').next().unwrap_or_default();
+    // Whole local part plus its word parts: nama.belakang and
+    // nama_belakang must block a password holding just "belakang".
     let mut parts: Vec<String> = vec![local.to_lowercase()];
+    parts.extend(
+        local
+            .split(|c: char| !c.is_alphanumeric())
+            .map(|part| part.to_lowercase()),
+    );
     parts.extend(
         display_name
             .split(|c: char| !c.is_alphanumeric())
@@ -1956,6 +1963,22 @@ mod tests {
         assert!(!password_contains_name(
             "kuda coklat terbang 7",
             "alice@x.id",
+            "New Person"
+        ));
+        // Local part split on separators: one word part is enough.
+        assert!(password_contains_name(
+            "belakang-terbang-99",
+            "nama.belakang@x.id",
+            "New Person"
+        ));
+        assert!(password_contains_name(
+            "terbang-NAMA-99",
+            "nama_belakang@x.id",
+            "New Person"
+        ));
+        assert!(!password_contains_name(
+            "kuda coklat terbang 7",
+            "nama.belakang@x.id",
             "New Person"
         ));
 
