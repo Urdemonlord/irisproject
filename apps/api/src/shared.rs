@@ -756,7 +756,11 @@ mod tests {
                                         }
                                     }
                                 }
-                                json!({"updated": {}, "notUpdated": {}})
+                                // Live Stalwart confirms each
+                                // updated id with a null value.
+                                let updated: serde_json::Map<String, serde_json::Value> =
+                                    update.keys().map(|id| (id.clone(), json!(null))).collect();
+                                json!({"updated": updated, "notUpdated": {}})
                             }
                         } else {
                             json!({})

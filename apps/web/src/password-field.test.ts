@@ -110,6 +110,23 @@ describe('password strength standard', () => {
     expect(named.acceptable).toBe(false)
   })
 
+  it('blocks long sequences the mail server would reject', () => {
+    for (const pw of [
+      'abcdefghijkl',
+      '123456789012',
+      'abcdefghijk1',
+      '12345678901a',
+      'qwertyuiop12',
+      'lkjihgfedcba1',
+    ]) {
+      const s = passwordStrength(pw)
+      expect(s.acceptable, pw).toBe(false)
+      expect(s.checks.find((c) => c.id === 'sequence')?.ok, pw).toBe(false)
+      expect(s.label, pw).toBe('Weak')
+      expect(s.feedback, pw).toContain('long sequence')
+    }
+  })
+
   it('empty is score 0 and not acceptable', () => {
     const s = passwordStrength('')
     expect(s.score).toBe(0)
