@@ -1075,7 +1075,7 @@ function attachContactSuggest(f: { el: HTMLInputElement; row: HTMLDivElement }, 
   let active = -1
   let seq = 0
   let timer = 0
-  const close = () => { box.hidden = true; items = []; active = -1 }
+  const close = () => { seq++; clearTimeout(timer); box.hidden = true; items = []; active = -1 }
   // The address being typed: the comma/semicolon-separated token around the caret.
   const token = () => {
     const v = f.el.value
@@ -1135,7 +1135,9 @@ function attachContactSuggest(f: { el: HTMLInputElement; row: HTMLDivElement }, 
         if (ADDRESS.test(typed) && !items.some((c) => c.email.toLowerCase() === typed)) {
           items = [{ id: typed, name: 'Use this address', email: typed }, ...items].slice(0, 8)
         }
-        active = items.length ? 0 : -1
+        // Nothing is preselected: Tab must move fields, never pick a
+        // recipient the user only half-typed. Tap or arrow keys choose.
+        active = -1
         render()
       } catch { if (my === seq) close() }
     }, 120)
