@@ -158,6 +158,7 @@ pub struct InviteRow {
     pub password_written_at: Option<String>,
     pub completed_at: Option<String>,
     pub email: String,
+    pub display_name: String,
     pub role: String,
     pub status: String,
     pub mailbox_id: Option<String>,
@@ -172,7 +173,7 @@ pub async fn load_invite_by_hash(
 ) -> Result<Option<InviteRow>, SqlxError> {
     sqlx::query_as(
         "SELECT i.id, i.user_id, i.purpose, i.expires_at, i.used_at, i.created_by, i.password_written_at, i.completed_at, \
-                u.email, u.role, u.status, \
+                u.email, u.display_name, u.role, u.status, \
                 m.id AS mailbox_id, m.mail_server_account_id \
          FROM account_invites i \
          JOIN app_users u ON u.id = i.user_id \

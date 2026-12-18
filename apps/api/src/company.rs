@@ -605,6 +605,25 @@ pub(crate) struct AcceptBody {
     password: String,
 }
 
+/// True when the password contains the email local part or a
+/// display-name part, case-insensitive, parts of 3 or more
+/// alphanumeric characters. Mirrors the client scorer's
+/// user-input check, which the accept page cannot run because
+/// it only holds the token.
+fn password_contains_name(password: &str, email: &str, display_name: &str) -> bool {
+    let lower = password.to_lowercase();
+    let local = email.split('@').next().unwrap_or_default();
+    let mut parts: Vec<String> = vec![local.to_lowercase()];
+    parts.extend(
+        display_name
+            .split(|c: char| !c.is_alphanumeric())
+            .map(|part| part.to_lowercase()),
+    );
+    parts
+        .iter()
+        .any(|part| part.chars().count() >= 3 && lower.contains(part.as_str()))
+}
+
 async fn accept_rate_limited(s: &AppState, ip: &str) -> Result<(), ApiError> {
     let subject = auth::hash_token(&format!("invite-accept-ip:{ip}"));
     let since = (chrono::Utc::now() - chrono::Duration::minutes(1)).to_rfc3339();
@@ -869,6 +888,21 @@ async fn accept(
         return Err(ApiError(StatusCode::BAD_REQUEST, "invalid_token"));
     };
     let account_id = invite.mail_server_account_id.clone().unwrap_or_default();
+    // The accept page only holds the token, never the email, so
+    // the client checklist cannot check the name. The server
+    // knows both: reject a password containing the email local
+    // part or a display-name part before claiming the token, so
+    // the link stays alive for a stronger retry.
+    if !recovering && password_contains_name(&body.password, &invite.email, &invite.display_name) {
+        return Ok((
+            StatusCode::BAD_REQUEST,
+            Json(json!({
+                "error": "weak_password",
+                "message": "Do not use your email name or your own name in the password. Use a passphrase of a few uncommon words plus a number."
+            })),
+        )
+            .into_response());
+    }
     if !recovering {
         let client = admin_client(s)?;
         // Claim the token first: exactly one accept can pass here.
@@ -1142,7 +1176,11 @@ mod tests {
                                         }
                                     }
                                 }
-                                json!({"updated": {}, "notUpdated": {}})
+                                // Live Stalwart confirms each
+                                // updated id with a null value.
+                                let updated: serde_json::Map<String, serde_json::Value> =
+                                    update.keys().map(|id| (id.clone(), json!(null))).collect();
+                                json!({"updated": updated, "notUpdated": {}})
                             }
                         } else {
                             json!({})
@@ -1898,6 +1936,68 @@ mod tests {
             (err.0, err.1),
             (StatusCode::TOO_MANY_REQUESTS, "too_many_attempts")
         );
+    }
+
+    #[tokio::test]
+    async fn accept_rejects_password_containing_email_or_display_name() {
+        // The accept page only holds the token, so this check is
+        // server-side. Alice's email is alice@x.id and her display
+        // name is "New Person" (create_body).
+        assert!(password_contains_name(
+            "alice-terbang-99",
+            "alice@x.id",
+            "New Person"
+        ));
+        assert!(password_contains_name(
+            "terbang-PERSON-99",
+            "alice@x.id",
+            "New Person"
+        ));
+        assert!(!password_contains_name(
+            "kuda coklat terbang 7",
+            "alice@x.id",
+            "New Person"
+        ));
+
+        let fake = fake_mgmt().await;
+        let s = test_state(&fake).await;
+        let created = create_alice(&s).await;
+        let token = created["invite_token"].as_str().unwrap().to_string();
+
+        for password in ["alice-terbang-99", "terbang-person-99"] {
+            let resp = accept_invite(
+                State(s.clone()),
+                peer(),
+                HeaderMap::new(),
+                Json(AcceptBody {
+                    token: token.clone(),
+                    password: password.into(),
+                }),
+            )
+            .await
+            .unwrap();
+            assert_eq!(resp.status(), StatusCode::BAD_REQUEST);
+            let body = body_json(resp).await;
+            assert_eq!(body["error"], "weak_password");
+            assert!(
+                body["message"].as_str().unwrap().contains("email name"),
+                "{body}"
+            );
+        }
+
+        // Token was never claimed: a strong password still works.
+        let resp = accept_invite(
+            State(s.clone()),
+            peer(),
+            HeaderMap::new(),
+            Json(AcceptBody {
+                token,
+                password: "kuda coklat terbang 7".into(),
+            }),
+        )
+        .await
+        .unwrap();
+        assert_eq!(resp.status(), StatusCode::OK);
     }
 
     #[tokio::test]

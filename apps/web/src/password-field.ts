@@ -106,25 +106,39 @@ function hasRepeat(value: string): boolean {
   return new Set(words).size !== words.length
 }
 
-/** Sequential run of 4 or more: abcd, 1234, dcba, keyboard row. */
-function hasSequence(value: string): boolean {
+const SEQUENCE_ROWS = [
+  'abcdefghijklmnopqrstuvwxyz',
+  '0123456789',
+  'qwertyuiop',
+  'asdfghjkl',
+  'zxcvbnm',
+]
+
+/** Longest sequential run: abcd, 1234, dcba, keyboard row.
+ * A run of 6 or more (abcdef, 123456, qwerty) is a checklist
+ * failure: zxcvbn on the mail server rejects those, so the
+ * client gate must too. Shorter runs only cost score. */
+function longestSequenceRun(value: string): number {
   const lower = value.toLowerCase()
-  const rows = [
-    'abcdefghijklmnopqrstuvwxyz',
-    '0123456789',
-    'qwertyuiop',
-    'asdfghjkl',
-    'zxcvbnm',
-  ]
-  for (const row of rows) {
-    for (let i = 0; i + 4 <= row.length; i++) {
-      const run = row.slice(i, i + 4)
-      if (lower.includes(run) || lower.includes([...run].reverse().join(''))) {
-        return true
+  let longest = 0
+  for (const row of SEQUENCE_ROWS) {
+    for (const direction of [row, [...row].reverse().join('')]) {
+      for (let i = 0; i < direction.length; i++) {
+        for (let len = 4; i + len <= direction.length; len++) {
+          if (lower.includes(direction.slice(i, i + len))) {
+            longest = Math.max(longest, len)
+          } else {
+            break
+          }
+        }
       }
     }
   }
-  return false
+  return longest
+}
+
+function hasSequence(value: string): boolean {
+  return longestSequenceRun(value) >= 4
 }
 
 export type PasswordCheck = { id: string; label: string; ok: boolean }
@@ -150,6 +164,7 @@ export function passwordStrength(
   const passphrase = count >= 20 || words.length >= 3
   const repeat = count > 0 && hasRepeat(value)
   const sequence = count > 0 && hasSequence(value)
+  const longSequence = count > 0 && longestSequenceRun(value) >= 6
   const common = count > 0 && isCommon(value)
   const containsInput = userInputs.some((input) => {
     const local = input.split('@')[0].toLowerCase()
@@ -177,6 +192,11 @@ export function passwordStrength(
       label: 'Not a common password',
       ok: count > 0 && !common,
     },
+    {
+      id: 'sequence',
+      label: 'No long sequence like abcdef or 123456',
+      ok: count > 0 && !longSequence,
+    },
   ]
   const acceptable = checks.every((c) => c.ok)
 
@@ -200,7 +220,7 @@ export function passwordStrength(
   else if (points <= 4) score = 3
   else score = 4
   if (!acceptable && score > 2) score = 2
-  if ((common || repeat) && count > 0) score = 1
+  if ((common || repeat || longSequence) && count > 0) score = 1
 
   const label = (['Weak', 'Weak', 'Fair', 'Good', 'Strong'] as const)[score]
   const feedback = common
@@ -209,11 +229,13 @@ export function passwordStrength(
       ? 'Repeated words are easy to guess. Use a few different uncommon words.'
       : containsInput
         ? 'Do not use your email name in the password.'
-        : sequence
-          ? 'Avoid sequences like abcd or 1234.'
-          : acceptable
-            ? 'Good. This meets the standard.'
-            : 'Use a passphrase of a few uncommon words plus a number.'
+        : longSequence
+          ? 'That has a long sequence like abcdef or 123456. Break it up with uncommon words.'
+          : sequence
+            ? 'Avoid sequences like abcd or 1234.'
+            : acceptable
+              ? 'Good. This meets the standard.'
+              : 'Use a passphrase of a few uncommon words plus a number.'
   return { score, label, checks, acceptable, feedback }
 }
 

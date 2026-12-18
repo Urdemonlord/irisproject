@@ -711,8 +711,26 @@ impl AdminClient {
         let r = self
             .call(json!([["x:Account/set", {"update": {account_id: patch}}, "u"]]))
             .await?;
-        let refusal = &r[0]["notUpdated"][account_id];
-        if !refusal.is_null() {
+        // Success needs positive confirmation: `updated` must be
+        // an object holding this account id (live Stalwart sends
+        // {"m": null}), and `notUpdated` must be absent, null, or
+        // an empty object. Anything else is a refusal or a
+        // malformed answer and must never pass silently: a
+        // notUpdated keyed by another account, a non-object
+        // notUpdated, or a missing updated entry all fail here.
+        let not_updated = &r[0]["notUpdated"];
+        let refusals = match not_updated {
+            Value::Null => None,
+            Value::Object(map) if map.is_empty() => None,
+            Value::Object(map) => Some(map),
+            _ => {
+                return Err(MailError::Protocol(format!(
+                    "account update malformed notUpdated: {not_updated}"
+                )))
+            }
+        };
+        if let Some(refusals) = refusals {
+            let refusal = refusals.get(account_id).unwrap_or(&Value::Null);
             // Stalwart enforces password strength itself. Live
             // 18 Dec 2026: secret "pilotpilot" refused
             // invalidProperties, properties ["secret"], with a
@@ -739,7 +757,12 @@ impl AdminClient {
                 r[0]["notUpdated"]
             )));
         }
-        Ok(())
+        match &r[0]["updated"] {
+            Value::Object(map) if map.contains_key(account_id) => Ok(()),
+            other => Err(MailError::Protocol(format!(
+                "account update unconfirmed, updated: {other}"
+            ))),
+        }
     }
 
     /// Creates a domain with server defaults (automatic DKIM,
@@ -1088,6 +1111,60 @@ mod tests {
                 assert!(message.contains("too weak"), "{message}");
             }
             other => panic!("expected WeakPassword, got {other:?}"),
+        }
+
+        // No refusal shape may pass silently, and a valid update
+        // confirmed live-style ({"acct-1": null}, notUpdated null
+        // or absent) must not be rejected.
+        for (shape, ok) in [
+            (
+                json!({"updated": {"acct-1": null}, "notUpdated": null}),
+                true,
+            ),
+            (json!({"updated": {"acct-1": null}}), true),
+            (json!({"updated": {"acct-1": null}, "notUpdated": {}}), true),
+            // Refusal keyed by another account.
+            (
+                json!({"updated": {}, "notUpdated": {"other": {"type": "forbidden"}}}),
+                false,
+            ),
+            // Malformed notUpdated.
+            (
+                json!({"updated": {"acct-1": null}, "notUpdated": "no"}),
+                false,
+            ),
+            (
+                json!({"updated": {"acct-1": null}, "notUpdated": []}),
+                false,
+            ),
+            // Refusal entry without a type.
+            (
+                json!({"updated": {}, "notUpdated": {"acct-1": {"description": "x"}}}),
+                false,
+            ),
+            // invalidProperties without secret stays Protocol.
+            (
+                json!({"updated": {}, "notUpdated": {"acct-1": {
+                    "type": "invalidProperties", "properties": ["quotas"]}}}),
+                false,
+            ),
+            // No confirmation at all.
+            (json!({"updated": {}, "notUpdated": {}}), false),
+            (json!({"notUpdated": {}}), false),
+            (json!({"updated": null, "notUpdated": {}}), false),
+            (json!({"updated": {"other": null}, "notUpdated": {}}), false),
+        ] {
+            let server = fake_admin_server(200, account_set_response(shape.clone())).await;
+            let client = AdminClient::new(server, "admin".into(), "secret".into());
+            let result = client.set_account_quota("acct-1", 2048).await;
+            if ok {
+                assert!(result.is_ok(), "{shape}: {result:?}");
+            } else {
+                assert!(
+                    matches!(result, Err(MailError::Protocol(_))),
+                    "{shape}: {result:?}"
+                );
+            }
         }
     }
 
