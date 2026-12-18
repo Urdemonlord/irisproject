@@ -114,6 +114,48 @@ pub(crate) async fn list(
     Ok(Json(json!({ "contacts": contacts })).into_response())
 }
 
+/// Company directory for compose autocomplete: active people and shared
+/// mailboxes, searchable by every signed-in member. Names and addresses
+/// only, never roles or status beyond the active filter.
+pub(crate) async fn directory(
+    State(s): S,
+    Extension(u): Extension<CurrentUser>,
+    Query(p): Query<ListQuery>,
+) -> ApiResult {
+    let limit = p
+        .limit
+        .unwrap_or(DEFAULT_CONTACTS_LIMIT)
+        .clamp(1, MAX_CONTACTS_LIMIT);
+    let q =
+        p.q.as_deref()
+            .map(str::trim)
+            .filter(|q| !q.is_empty())
+            .map(|q| q.chars().take(MAX_CONTACT_SEARCH_CHARS).collect::<String>());
+    let pattern = q.as_ref().map(|q| like_pattern(&q.to_lowercase()));
+    let rows: Vec<(String, String)> = sqlx::query_as(
+        "SELECT name, email FROM ( \
+           SELECT display_name AS name, email AS email FROM app_users \
+            WHERE status = 'active' AND id <> ? \
+           UNION ALL \
+           SELECT display_name, email_address FROM permanent_mailboxes \
+            WHERE kind = 'shared' AND status = 'active') \
+         WHERE (? IS NULL OR lower(name) LIKE ? ESCAPE '\\' OR lower(email) LIKE ? ESCAPE '\\') \
+         ORDER BY lower(name), lower(email) LIMIT ?",
+    )
+    .bind(&u.user_id)
+    .bind(&pattern)
+    .bind(&pattern)
+    .bind(&pattern)
+    .bind(i64::from(limit))
+    .fetch_all(&s.pool)
+    .await?;
+    let people: Vec<_> = rows
+        .into_iter()
+        .map(|(name, email)| json!({ "name": name, "email": email }))
+        .collect();
+    Ok(Json(json!({ "people": people })).into_response())
+}
+
 #[derive(Deserialize)]
 pub(crate) struct ContactBody {
     name: String,
@@ -310,6 +352,52 @@ mod tests {
         assert_eq!(like_pattern("a_b"), "%a\\_b%");
         assert_eq!(like_pattern("100%"), "%100\\%%");
         assert_eq!(like_pattern("a\\b"), "%a\\\\b%");
+    }
+
+    #[tokio::test]
+    async fn directory_lists_active_people_and_shared_only() {
+        let s = test_state().await;
+        // Pending person and a shared mailbox: only active people and
+        // active shared addresses may be suggested, never the caller.
+        sqlx::query(
+            "INSERT INTO app_users (id, email, display_name, status, created_at, updated_at) \
+             VALUES ('pending', 'pending@example.test', 'Pending', 'pending', \
+                     '2026-01-01T00:00:00Z', '2026-01-01T00:00:00Z')",
+        )
+        .execute(&s.pool)
+        .await
+        .unwrap();
+        sqlx::query(
+            "INSERT INTO permanent_mailboxes \
+               (id, user_id, email_address, mail_server_account_id, status, kind, \
+                display_name, created_at, updated_at) \
+             VALUES ('mb1', NULL, 'support@example.test', 'g1', 'active', 'shared', \
+                     'Support', '2026-01-01T00:00:00Z', '2026-01-01T00:00:00Z')",
+        )
+        .execute(&s.pool)
+        .await
+        .unwrap();
+        let resp = directory(
+            State(s.clone()),
+            Extension(user("alice")),
+            Query(ListQuery {
+                q: None,
+                limit: None,
+            }),
+        )
+        .await
+        .unwrap();
+        let body = axum::body::to_bytes(resp.into_body(), usize::MAX)
+            .await
+            .unwrap();
+        let v: serde_json::Value = serde_json::from_slice(&body).unwrap();
+        let emails: Vec<&str> = v["people"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|p| p["email"].as_str().unwrap())
+            .collect();
+        assert_eq!(emails, vec!["bob@example.test", "support@example.test"]);
     }
 
     #[tokio::test]

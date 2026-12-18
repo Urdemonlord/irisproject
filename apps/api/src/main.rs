@@ -568,6 +568,7 @@ async fn main() {
             "/api/v1/contacts",
             get(contacts::list).post(contacts::create),
         )
+        .route("/api/v1/directory", get(contacts::directory))
         .route(
             "/api/v1/contacts/:contact_id",
             axum::routing::patch(contacts::update).delete(contacts::delete),

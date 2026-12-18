@@ -1115,19 +1115,43 @@ function attachContactSuggest(f: { el: HTMLInputElement; row: HTMLDivElement }, 
   }
   f.el.addEventListener('input', () => {
     clearTimeout(timer)
-    if (token().text.length < 2) { close(); return }
+    if (token().text.length < 1) { close(); return }
     const my = ++seq
     timer = window.setTimeout(async () => {
       try {
-        const { contacts } = await api<{ contacts: Contact[] }>(`/api/v1/contacts?q=${encodeURIComponent(token().text)}&limit=8`)
+        const q = encodeURIComponent(token().text)
+        const [mine, company] = await Promise.all([
+          api<{ contacts: Contact[] }>(`/api/v1/contacts?q=${q}&limit=8`).catch(() => ({ contacts: [] as Contact[] })),
+          api<{ people: { name: string; email: string }[] }>(`/api/v1/directory?q=${q}&limit=8`).catch(() => ({ people: [] as { name: string; email: string }[] })),
+        ])
         if (my !== seq) return
-        items = contacts
-        active = -1
+        const seen = new Set<string>()
+        items = [...mine.contacts, ...company.people.map((person) => ({ id: person.email, ...person }))]
+          .filter((c) => !seen.has(c.email.toLowerCase()) && seen.add(c.email.toLowerCase()))
+          .slice(0, 8)
+        // A complete typed address is detected at once, no Enter needed:
+        // it becomes the first suggestion when nothing matches it exactly.
+        const typed = token().text.toLowerCase()
+        if (ADDRESS.test(typed) && !items.some((c) => c.email.toLowerCase() === typed)) {
+          items = [{ id: typed, name: 'Use this address', email: typed }, ...items].slice(0, 8)
+        }
+        active = items.length ? 0 : -1
         render()
       } catch { if (my === seq) close() }
-    }, 200)
+    }, 120)
   })
   f.el.addEventListener('keydown', (e) => {
+    if (e.key === ' ' && ADDRESS.test(token().text)) {
+      // Space after a complete address commits it, Gmail style.
+      e.preventDefault()
+      const { end } = token()
+      f.el.value = f.el.value.slice(0, end) + ', ' + f.el.value.slice(end).replace(/^[,;\s]*/, '')
+      const caret = end + 2
+      f.el.setSelectionRange(caret, caret)
+      close()
+      onPick()
+      return
+    }
     if (box.hidden) return
     if (e.key === 'ArrowDown' || e.key === 'ArrowUp') {
       e.preventDefault()
@@ -1140,7 +1164,11 @@ function attachContactSuggest(f: { el: HTMLInputElement; row: HTMLDivElement }, 
       e.preventDefault(); e.stopPropagation(); close()
     }
   })
-  f.el.addEventListener('blur', close)
+  f.el.addEventListener('blur', () => {
+    close()
+    const { text, end } = token()
+    if (ADDRESS.test(text) && end === f.el.value.length) f.el.value += ', '
+  })
 }
 
 async function openComposer(base: string, d: ComposeDraft, onChange: () => void, onDiscard?: (id: string) => void) {
@@ -4165,7 +4193,7 @@ async function renderAdmin() {
     // Sent for the whole team.
     const sharedName = h('input', { id: 'shared-name', type: 'text', autocomplete: 'off', placeholder: 'Support' }) as HTMLInputElement
     const sharedEmail = h('input', { id: 'shared-email', type: 'email', autocomplete: 'off', spellcheck: false, placeholder: 'support@company.id' }) as HTMLInputElement
-    const sharedQuota = h('input', { id: 'shared-quota', type: 'number', min: '0.1', max: '10240', step: '0.5', value: '1', autocomplete: 'off' }) as HTMLInputElement
+    const sharedQuota = h('input', { id: 'shared-quota', type: 'number', min: '0.1', max: '10240', step: 'any', value: '1', autocomplete: 'off' }) as HTMLInputElement
     const sharedError = h('div', { className: 'form-error', role: 'alert' })
     const sharedForm = h('form', { className: 'org-form' },
       h('div', { className: 'field' }, h('label', { htmlFor: 'shared-name' }, 'Name'), sharedName),
