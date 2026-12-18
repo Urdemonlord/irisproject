@@ -1,5 +1,10 @@
 import { SITE, footerLinks, initSite, setPage } from './site'
-import { createPasswordToggle, passwordLengthState, passwordMatchState, passwordStrength } from './password-field'
+import {
+  createPasswordToggle,
+  passwordLengthState,
+  passwordMatchState,
+  passwordStrength,
+} from './password-field'
 import { INTEGRATION_DOCS_HTML } from './docs-integrations'
 import { createPeopleSearchControls, peopleSearchError } from './people-search'
 import { fetchAllPeoplePages, PICKER_PAGE_SIZE } from './people-picker'
@@ -22,43 +27,123 @@ import {
   type ImportJob,
 } from './import-imap'
 
-type Summary = { id: string; from: string; to: string[]; subject: string; preview: string; received_at: string; is_read: boolean; is_draft?: boolean; has_attachment?: boolean; is_starred?: boolean; labels?: string[]; thread_id?: string | null }
-type Attachment = { part_id: string; blob_id: string; name: string; content_type: string; size: number; disposition?: string | null }
-type MimePart = { part_id: string; content_type: string; name?: string | null; disposition?: string | null; size: number }
-type Detail = Summary & { text_body: string | null; html_body: string | null; cc?: string[]; message_id?: string | null; references?: string[]; attachments?: Attachment[]; mime_parts?: MimePart[]; body_source?: string }
-type TempInbox = { id: string; address: string; access_token: string; expires_at: string; extensions_left?: number }
+type Summary = {
+  id: string
+  from: string
+  to: string[]
+  subject: string
+  preview: string
+  received_at: string
+  is_read: boolean
+  is_draft?: boolean
+  has_attachment?: boolean
+  is_starred?: boolean
+  labels?: string[]
+  thread_id?: string | null
+}
+type Attachment = {
+  part_id: string
+  blob_id: string
+  name: string
+  content_type: string
+  size: number
+  disposition?: string | null
+}
+type MimePart = {
+  part_id: string
+  content_type: string
+  name?: string | null
+  disposition?: string | null
+  size: number
+}
+type Detail = Summary & {
+  text_body: string | null
+  html_body: string | null
+  cc?: string[]
+  message_id?: string | null
+  references?: string[]
+  attachments?: Attachment[]
+  mime_parts?: MimePart[]
+  body_source?: string
+}
+type TempInbox = {
+  id: string
+  address: string
+  access_token: string
+  expires_at: string
+  extensions_left?: number
+}
 type Contact = { id: string; name: string; email: string }
 
 const app = document.querySelector<HTMLDivElement>('#app')!
 
 // Requests started by /early.js before this bundle loaded.
-declare global { interface Window { __early?: Record<string, Promise<Response>> } }
+declare global {
+  interface Window {
+    __early?: Record<string, Promise<Response>>
+  }
+}
 function takeEarly(path: string) {
   const p = window.__early?.[path]
   if (p) delete window.__early![path]
   return p
 }
 
-class HttpError extends Error { constructor(public status: number, public code: string, public messageText = '') { super(code) } }
+class HttpError extends Error {
+  constructor(
+    public status: number,
+    public code: string,
+    public messageText = '',
+  ) {
+    super(code)
+  }
+}
 
-const csrfCookie = () => document.cookie.split('; ').find((c) => c.startsWith('iris_csrf='))?.slice(10)
+const csrfCookie = () =>
+  document.cookie
+    .split('; ')
+    .find((c) => c.startsWith('iris_csrf='))
+    ?.slice(10)
 async function api<T>(path: string, init: RequestInit = {}): Promise<T> {
   const method = (init.method ?? 'GET').toUpperCase()
-  const headers: Record<string, string> = { 'content-type': 'application/json', ...(init.headers as Record<string, string>) }
+  const headers: Record<string, string> = {
+    'content-type': 'application/json',
+    ...(init.headers as Record<string, string>),
+  }
   if (method !== 'GET' && method !== 'HEAD') {
-    if (!csrfCookie()) await fetch('/auth/csrf', { credentials: 'same-origin' }).catch(() => {})
+    if (!csrfCookie())
+      await fetch('/auth/csrf', { credentials: 'same-origin' }).catch(() => {})
     headers['x-csrf-token'] = csrfCookie() ?? ''
   }
   let res: Response
   const early = method === 'GET' ? takeEarly(path) : undefined
-  try { res = await (early ?? fetch(path, { credentials: 'same-origin', ...init, headers })) } catch { throw new HttpError(0, 'network') }
-  if (!res.ok) { const body = await res.json().catch(() => ({})) as { error?: string; message?: string }; throw new HttpError(res.status, body.error ?? 'request_failed', typeof body.message === 'string' ? body.message : '') }
+  try {
+    res = await (early ??
+      fetch(path, { credentials: 'same-origin', ...init, headers }))
+  } catch {
+    throw new HttpError(0, 'network')
+  }
+  if (!res.ok) {
+    const body = (await res.json().catch(() => ({}))) as {
+      error?: string
+      message?: string
+    }
+    throw new HttpError(
+      res.status,
+      body.error ?? 'request_failed',
+      typeof body.message === 'string' ? body.message : '',
+    )
+  }
   return res.status === 204 ? (undefined as T) : res.json()
 }
 
 // ---------- DOM helpers ----------
 type Props = Record<string, unknown>
-function h<K extends keyof HTMLElementTagNameMap>(tag: K, props: Props = {}, ...kids: (Node | string)[]) {
+function h<K extends keyof HTMLElementTagNameMap>(
+  tag: K,
+  props: Props = {},
+  ...kids: (Node | string)[]
+) {
   const el = document.createElement(tag)
   for (const [k, v] of Object.entries(props)) {
     if (v == null || v === false) continue
@@ -87,56 +172,95 @@ const eyeMark = (cls = 'eye-mark') => {
   s.setAttribute('class', cls)
   s.setAttribute('aria-hidden', 'true')
   s.setAttribute('focusable', 'false')
-  s.innerHTML = '<path d="M2 14 C8 3 40 3 46 14 C40 25 8 25 2 14 Z" fill="var(--iris-vermilion)" stroke="var(--iris-cream)" stroke-width="1.5" stroke-linejoin="round" paint-order="stroke fill"/><path d="M24 8 C21 11 21 17 24 20 C27 17 27 11 24 8 Z" fill="var(--iris-ink)"/>'
+  s.innerHTML =
+    '<path d="M2 14 C8 3 40 3 46 14 C40 25 8 25 2 14 Z" fill="var(--iris-vermilion)" stroke="var(--iris-cream)" stroke-width="1.5" stroke-linejoin="round" paint-order="stroke fill"/><path d="M24 8 C21 11 21 17 24 20 C27 17 27 11 24 8 Z" fill="var(--iris-ink)"/>'
   return s
 }
-const mascot = (id: 'cat-peek' | 'cat-sleep', cls = 'mascot') => svgUse(id, id === 'cat-peek' ? '0 -4 160 82' : '0 0 260 150', cls)
+const mascot = (id: 'cat-peek' | 'cat-sleep', cls = 'mascot') =>
+  svgUse(id, id === 'cat-peek' ? '0 -4 160 82' : '0 0 260 150', cls)
 
 /** Text button with optional icon. Icon-only variants keep the label for screen readers. */
 const btn = (cls: string, label: string, ic?: string, props: Props = {}) => {
   const iconOnly = /\bbtn-icon(-sm)?\b/.test(cls)
-  return h('button', { type: 'button', className: cls, ...(iconOnly ? { ariaLabel: label, title: label } : {}), ...props },
+  return h(
+    'button',
+    {
+      type: 'button',
+      className: cls,
+      ...(iconOnly ? { ariaLabel: label, title: label } : {}),
+      ...props,
+    },
     ...(ic ? [icon(ic)] : []),
-    ...(iconOnly ? [] : [h('span', { className: 'btn-label' }, label)]))
+    ...(iconOnly ? [] : [h('span', { className: 'btn-label' }, label)]),
+  )
 }
 /** Put a button into a busy state (spinner + label) and return a restore function. */
 function busy(b: HTMLButtonElement, label: string) {
   const before = [...b.childNodes]
   b.disabled = true
   b.setAttribute('aria-busy', 'true')
-  b.replaceChildren(h('span', { className: 'spinner', 'aria-hidden': 'true' }), h('span', { className: 'btn-label' }, label))
-  return () => { b.disabled = false; b.removeAttribute('aria-busy'); b.replaceChildren(...before) }
+  b.replaceChildren(
+    h('span', { className: 'spinner', 'aria-hidden': 'true' }),
+    h('span', { className: 'btn-label' }, label),
+  )
+  return () => {
+    b.disabled = false
+    b.removeAttribute('aria-busy')
+    b.replaceChildren(...before)
+  }
 }
 
-const fmtDate = (iso: string) => new Date(iso).toLocaleString(undefined, { dateStyle: 'medium', timeStyle: 'short' })
-const fmtTime = (d: Date) => d.toLocaleTimeString(undefined, { timeStyle: 'short' })
+const fmtDate = (iso: string) =>
+  new Date(iso).toLocaleString(undefined, {
+    dateStyle: 'medium',
+    timeStyle: 'short',
+  })
+const fmtTime = (d: Date) =>
+  d.toLocaleTimeString(undefined, { timeStyle: 'short' })
 const fmtShort = (iso: string) => {
   const d = new Date(iso)
-  return d.toDateString() === new Date().toDateString() ? fmtTime(d) : d.toLocaleDateString(undefined, { month: 'short', day: 'numeric' })
+  return d.toDateString() === new Date().toDateString()
+    ? fmtTime(d)
+    : d.toLocaleDateString(undefined, { month: 'short', day: 'numeric' })
 }
-const senderName = (from: string) => from.replace(/\s*<[^>]*>$/, '').replace(/^"|"$/g, '') || from || '(unknown sender)'
+const senderName = (from: string) =>
+  from.replace(/\s*<[^>]*>$/, '').replace(/^"|"$/g, '') ||
+  from ||
+  '(unknown sender)'
 
 const errorText: Record<string, string> = {
   invalid_credentials: 'Email or password is incorrect.',
-  totp_required: 'Enter the code from your authenticator app, or one recovery code.',
-  totp_invalid: 'That code is not correct. Check the time on your authenticator and try again.',
+  totp_required:
+    'Enter the code from your authenticator app, or one recovery code.',
+  totp_invalid:
+    'That code is not correct. Check the time on your authenticator and try again.',
   too_many_attempts: 'Too many attempts. Try again in 15 minutes.',
   too_many_reads: 'Too many reads. Wait a moment and try again.',
   mail_server_unavailable: 'Mail server is unavailable. Try again shortly.',
-  mail_server_error: 'The mail server returned an unexpected response. Try again shortly.',
+  mail_server_error:
+    'The mail server returned an unexpected response. Try again shortly.',
   database_unavailable: 'IRIS is temporarily unavailable. Try again shortly.',
   turnstile_failed: 'Verification failed. Please try again.',
-  turnstile_unavailable: 'Verification is temporarily unavailable. Please try again shortly.',
+  turnstile_unavailable:
+    'Verification is temporarily unavailable. Please try again shortly.',
   network: 'Can’t reach IRIS. Check your connection and try again.',
 }
 const tempErrors: Record<string, string> = {
-  rate_limited: 'Too many addresses created from your network. Try again later.',
-  quota_exceeded: 'You already have 3 active temporary addresses. Wait for one to expire.',
+  rate_limited:
+    'Too many addresses created from your network. Try again later.',
+  quota_exceeded:
+    'You already have 3 active temporary addresses. Wait for one to expire.',
   extension_limit_reached: 'This address cannot be extended any more.',
   network: errorText.network,
 }
 
-const brand = (sub: string) => h('a', { href: '#/', className: 'brand', ariaLabel: 'IRIS home' }, h('span', { className: 'brand-mark' }, eyeMark(), 'IRIS'), h('span', { className: 'brand-sub' }, sub))
+const brand = (sub: string) =>
+  h(
+    'a',
+    { href: '#/', className: 'brand', ariaLabel: 'IRIS home' },
+    h('span', { className: 'brand-mark' }, eyeMark(), 'IRIS'),
+    h('span', { className: 'brand-sub' }, sub),
+  )
 
 // ---------- cat with trackable eyes ----------
 const CAT_BODY = `
@@ -169,9 +293,13 @@ function trackEyes(email: HTMLInputElement, wrap: HTMLElement) {
     const v = email.value
     const ratio = v.length ? (email.selectionStart ?? v.length) / v.length : 0.5
     const x = Math.max(-6, Math.min(6, ratio * 12 - 6))
-    wrap.querySelectorAll<SVGPathElement>('.pupil').forEach((p) => { p.style.transform = `translateX(${x}px)` })
+    wrap.querySelectorAll<SVGPathElement>('.pupil').forEach((p) => {
+      p.style.transform = `translateX(${x}px)`
+    })
   }
-  ;['input', 'keyup', 'click'].forEach((ev) => email.addEventListener(ev, update))
+  ;['input', 'keyup', 'click'].forEach((ev) =>
+    email.addEventListener(ev, update),
+  )
 }
 
 // ---------- Turnstile (login bot gate) ----------
@@ -199,7 +327,8 @@ declare global {
   }
 }
 
-const TURNSTILE_SCRIPT = 'https://challenges.cloudflare.com/turnstile/v0/api.js?render=explicit'
+const TURNSTILE_SCRIPT =
+  'https://challenges.cloudflare.com/turnstile/v0/api.js?render=explicit'
 let turnstileScript: Promise<void> | null = null
 function loadTurnstileScript(): Promise<void> {
   if (window.turnstile) return Promise.resolve()
@@ -211,7 +340,10 @@ function loadTurnstileScript(): Promise<void> {
       s.onload = () => resolve()
       // Clear the cache so a later visit to the login route retries
       // the load instead of reusing this rejected promise forever.
-      s.onerror = () => { turnstileScript = null; reject(new Error('turnstile script failed to load')) }
+      s.onerror = () => {
+        turnstileScript = null
+        reject(new Error('turnstile script failed to load'))
+      }
       document.head.append(s)
     })
   }
@@ -219,10 +351,34 @@ function loadTurnstileScript(): Promise<void> {
 }
 
 // ---------- Login ----------
-function field(id: string, label: string, ic: string, input: HTMLInputElement, extra?: HTMLElement, hint?: HTMLElement) {
-  const err = h('p', { className: 'field-error', id: `${id}-error`, 'aria-live': 'polite' })
+function field(
+  id: string,
+  label: string,
+  ic: string,
+  input: HTMLInputElement,
+  extra?: HTMLElement,
+  hint?: HTMLElement,
+) {
+  const err = h('p', {
+    className: 'field-error',
+    id: `${id}-error`,
+    'aria-live': 'polite',
+  })
   input.setAttribute('aria-describedby', hint ? `${hint.id} ${err.id}` : err.id)
-  const wrap = h('div', { className: 'field' }, h('label', { htmlFor: id }, label), h('div', { className: 'input-wrap' }, icon(ic), input, ...(extra ? [extra] : [])), ...(hint ? [hint] : []), err)
+  const wrap = h(
+    'div',
+    { className: 'field' },
+    h('label', { htmlFor: id }, label),
+    h(
+      'div',
+      { className: 'input-wrap' },
+      icon(ic),
+      input,
+      ...(extra ? [extra] : []),
+    ),
+    ...(hint ? [hint] : []),
+    err,
+  )
   const set = (msg: string) => {
     err.replaceChildren(...(msg ? [icon('alert', 'icon icon-sm'), msg] : []))
     if (msg) input.setAttribute('aria-invalid', 'true')
@@ -232,18 +388,51 @@ function field(id: string, label: string, ic: string, input: HTMLInputElement, e
 }
 
 function renderLogin() {
-  setPage({ title: 'Sign in', description: 'Sign in to IRIS, the self-hosted mailbox from Meow Labs — or grab a 1-hour temporary inbox, no sign-up needed.', path: '/' })
+  setPage({
+    title: 'Sign in',
+    description:
+      'Sign in to IRIS, the self-hosted mailbox from Meow Labs — or grab a 1-hour temporary inbox, no sign-up needed.',
+    path: '/',
+  })
   const status = h('div', { className: 'form-error', role: 'alert' })
-  const email = h('input', { type: 'email', name: 'email', id: 'email', autocomplete: 'username', inputMode: 'email', placeholder: 'you@example.com', spellcheck: false }) as HTMLInputElement
-  const password = h('input', { type: 'password', name: 'password', id: 'password', className: 'has-pw-toggle', autocomplete: 'current-password', autocapitalize: 'off', spellcheck: false }) as HTMLInputElement
-  const submit = h('button', { type: 'submit', className: 'btn btn-ink btn-block' }, h('span', { className: 'btn-label' }, 'Sign in')) as HTMLButtonElement
+  const email = h('input', {
+    type: 'email',
+    name: 'email',
+    id: 'email',
+    autocomplete: 'username',
+    inputMode: 'email',
+    placeholder: 'you@example.com',
+    spellcheck: false,
+  }) as HTMLInputElement
+  const password = h('input', {
+    type: 'password',
+    name: 'password',
+    id: 'password',
+    className: 'has-pw-toggle',
+    autocomplete: 'current-password',
+    autocapitalize: 'off',
+    spellcheck: false,
+  }) as HTMLInputElement
+  const submit = h(
+    'button',
+    { type: 'submit', className: 'btn btn-ink btn-block' },
+    h('span', { className: 'btn-label' }, 'Sign in'),
+  ) as HTMLButtonElement
   const showPw = createPasswordToggle(password)
   const emailF = field('email', 'Email', 'mail', email)
   const pwF = field('password', 'Password', 'lock', password, showPw)
   // Second factor: hidden until the server answers totp_required
   // after the password checks out. Accepts a 6-digit authenticator
   // code or one recovery code in the same field.
-  const totpCode = h('input', { type: 'text', name: 'totp-code', id: 'totp-code', autocomplete: 'one-time-code', inputMode: 'numeric', spellcheck: false, placeholder: '123456' }) as HTMLInputElement
+  const totpCode = h('input', {
+    type: 'text',
+    name: 'totp-code',
+    id: 'totp-code',
+    autocomplete: 'one-time-code',
+    inputMode: 'numeric',
+    spellcheck: false,
+    placeholder: '123456',
+  }) as HTMLInputElement
   const totpF = field('totp-code', 'Authentication code', 'shield', totpCode)
   totpF.wrap.hidden = true
   let totpRequired = false
@@ -264,7 +453,8 @@ function renderLogin() {
   const turnstileBox = h('div', { className: 'turnstile-box' })
   const resetTurnstile = () => {
     turnstileToken = null
-    if (turnstileWidgetId && window.turnstile) window.turnstile.reset(turnstileWidgetId)
+    if (turnstileWidgetId && window.turnstile)
+      window.turnstile.reset(turnstileWidgetId)
   }
   if (SITE.turnstileSiteKey) {
     loadTurnstileScript()
@@ -274,48 +464,139 @@ function renderLogin() {
           sitekey: SITE.turnstileSiteKey,
           action: 'login',
           theme: 'light',
-          callback: (token) => { turnstileToken = token; turnstileFailed = false },
+          callback: (token) => {
+            turnstileToken = token
+            turnstileFailed = false
+          },
           'expired-callback': resetTurnstile,
           'error-callback': () => {
             turnstileToken = null
             // Mark the failure so a submit shows the actionable
             // refresh message instead of "wait for verification".
             turnstileFailed = true
-            status.replaceChildren(icon('alert'), h('span', {}, 'Verification failed to load. Refresh the page and try again.'))
+            status.replaceChildren(
+              icon('alert'),
+              h(
+                'span',
+                {},
+                'Verification failed to load. Refresh the page and try again.',
+              ),
+            )
           },
         })
       })
       .catch(() => {
         turnstileFailed = true
-        turnstileBox.replaceChildren(h('p', { className: 'field-error' }, 'Verification could not load. Check your connection and refresh.'))
+        turnstileBox.replaceChildren(
+          h(
+            'p',
+            { className: 'field-error' },
+            'Verification could not load. Check your connection and refresh.',
+          ),
+        )
       })
   }
 
-  const left = h('div', { className: 'login-left' },
-    h('div', { className: 'topline' }, h('span', { className: 'wordmark' }, eyeMark('eye-mark wordmark-eye'), 'IRIS'), h('span', {}, 'Meow Labs')),
-    h('p', { className: 'login-tagline' }, h('span', {}, 'Every'), h('span', {}, 'message'), h('span', {}, 'finds'), h('span', {}, 'its way.')),
-    h('div', { className: 'login-route', 'aria-hidden': 'true' }, h('div', { className: 'route-line' }), h('div', { className: 'route-nodes' }, h('span', { className: 'route-node-sq' }), h('span', { className: 'route-node-sq' }), h('span', { className: 'route-node-rd' })), catWrap),
-    h('div', { className: 'login-footer' }, h('span', {}, 'MX → Auth → Inbox'), h('span', {}, location.hostname)))
-  const form = h('form', { className: 'login-form', noValidate: true },
-    emailF.wrap, pwF.wrap, totpF.wrap, ...(SITE.turnstileSiteKey ? [turnstileBox] : []), status, submit,
-    h('p', { className: 'login-foot' }, 'Need a throwaway? ', h('a', { href: '#/temp', className: 'link' }, 'Temporary inbox →')))
-  const right = h('main', { className: 'login-right' },
+  const left = h(
+    'div',
+    { className: 'login-left' },
+    h(
+      'div',
+      { className: 'topline' },
+      h(
+        'span',
+        { className: 'wordmark' },
+        eyeMark('eye-mark wordmark-eye'),
+        'IRIS',
+      ),
+      h('span', {}, 'Meow Labs'),
+    ),
+    h(
+      'p',
+      { className: 'login-tagline' },
+      h('span', {}, 'Every'),
+      h('span', {}, 'message'),
+      h('span', {}, 'finds'),
+      h('span', {}, 'its way.'),
+    ),
+    h(
+      'div',
+      { className: 'login-route', 'aria-hidden': 'true' },
+      h('div', { className: 'route-line' }),
+      h(
+        'div',
+        { className: 'route-nodes' },
+        h('span', { className: 'route-node-sq' }),
+        h('span', { className: 'route-node-sq' }),
+        h('span', { className: 'route-node-rd' }),
+      ),
+      catWrap,
+    ),
+    h(
+      'div',
+      { className: 'login-footer' },
+      h('span', {}, 'MX → Auth → Inbox'),
+      h('span', {}, location.hostname),
+    ),
+  )
+  const form = h(
+    'form',
+    { className: 'login-form', noValidate: true },
+    emailF.wrap,
+    pwF.wrap,
+    totpF.wrap,
+    ...(SITE.turnstileSiteKey ? [turnstileBox] : []),
+    status,
+    submit,
+    h(
+      'p',
+      { className: 'login-foot' },
+      'Need a throwaway? ',
+      h('a', { href: '#/temp', className: 'link' }, 'Temporary inbox →'),
+    ),
+  )
+  const right = h(
+    'main',
+    { className: 'login-right' },
     h('div', { className: 'login-panel' }, h('h1', {}, 'Sign in'), form),
-    footerLinks())
+    footerLinks(),
+  )
 
   const clearStatus = () => status.replaceChildren()
-  email.addEventListener('input', () => { emailF.set(''); clearStatus() })
-  password.addEventListener('input', () => { pwF.set(''); clearStatus() })
-  totpCode.addEventListener('input', () => { totpF.set(''); clearStatus() })
-  password.addEventListener('focus', () => catWrap.replaceChildren(catSitSVG(true)))
-  password.addEventListener('blur', () => catWrap.replaceChildren(catSitSVG(false)))
+  email.addEventListener('input', () => {
+    emailF.set('')
+    clearStatus()
+  })
+  password.addEventListener('input', () => {
+    pwF.set('')
+    clearStatus()
+  })
+  totpCode.addEventListener('input', () => {
+    totpF.set('')
+    clearStatus()
+  })
+  password.addEventListener('focus', () =>
+    catWrap.replaceChildren(catSitSVG(true)),
+  )
+  password.addEventListener('blur', () =>
+    catWrap.replaceChildren(catSitSVG(false)),
+  )
 
   const validate = () => {
     const e = email.value.trim()
-    const eMsg = !e ? 'Enter your email address.' : !/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(e) ? 'That doesn’t look like an email address.' : ''
+    const eMsg = !e
+      ? 'Enter your email address.'
+      : !/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(e)
+        ? 'That doesn’t look like an email address.'
+        : ''
     const pMsg = password.value ? '' : 'Enter your password.'
-    const cMsg = totpRequired && !totpCode.value.trim() ? 'Enter the code from your authenticator app, or one recovery code.' : ''
-    emailF.set(eMsg); pwF.set(pMsg); totpF.set(cMsg)
+    const cMsg =
+      totpRequired && !totpCode.value.trim()
+        ? 'Enter the code from your authenticator app, or one recovery code.'
+        : ''
+    emailF.set(eMsg)
+    pwF.set(pMsg)
+    totpF.set(cMsg)
     ;(eMsg ? email : pMsg ? password : cMsg ? totpCode : null)?.focus()
     return !eMsg && !pMsg && !cMsg
   }
@@ -328,12 +609,29 @@ function renderLogin() {
     // has not finished (or the script failed to load): say so instead
     // of spending a login attempt the server would reject.
     if (SITE.turnstileSiteKey && !turnstileToken) {
-      status.replaceChildren(icon('alert'), h('span', {}, turnstileFailed ? 'Verification could not load. Check your connection and refresh.' : 'Please wait for the verification to finish.'))
+      status.replaceChildren(
+        icon('alert'),
+        h(
+          'span',
+          {},
+          turnstileFailed
+            ? 'Verification could not load. Check your connection and refresh.'
+            : 'Please wait for the verification to finish.',
+        ),
+      )
       return
     }
     const restore = busy(submit, 'Signing in…')
     try {
-      await api('/auth/login', { method: 'POST', body: JSON.stringify({ email: email.value.trim(), password: password.value, turnstile_token: turnstileToken ?? undefined, totp_code: totpRequired ? totpCode.value.trim() : undefined }) })
+      await api('/auth/login', {
+        method: 'POST',
+        body: JSON.stringify({
+          email: email.value.trim(),
+          password: password.value,
+          turnstile_token: turnstileToken ?? undefined,
+          totp_code: totpRequired ? totpCode.value.trim() : undefined,
+        }),
+      })
       // The token was spent by the request: reset so the widget mints
       // a fresh one (single-use tokens cannot be replayed).
       resetTurnstile()
@@ -344,7 +642,12 @@ function renderLogin() {
       // minted one): reset so the next attempt gets a fresh token.
       // No-op when the widget is off.
       resetTurnstile()
-      if (code === 'invalid_credentials') { [email, password].forEach((i) => i.setAttribute('aria-invalid', 'true')); password.select() }
+      if (code === 'invalid_credentials') {
+        ;[email, password].forEach((i) =>
+          i.setAttribute('aria-invalid', 'true'),
+        )
+        password.select()
+      }
       if (code === 'totp_required') {
         // Password was right. Reveal the code field and ask for it;
         // the password stays filled for the retry.
@@ -352,8 +655,14 @@ function renderLogin() {
         totpF.wrap.hidden = false
         totpCode.focus()
       }
-      if (code === 'totp_invalid') { totpCode.setAttribute('aria-invalid', 'true'); totpCode.select() }
-      status.replaceChildren(icon('alert'), h('span', {}, errorText[code] ?? 'Sign-in failed. Please try again.'))
+      if (code === 'totp_invalid') {
+        totpCode.setAttribute('aria-invalid', 'true')
+        totpCode.select()
+      }
+      status.replaceChildren(
+        icon('alert'),
+        h('span', {}, errorText[code] ?? 'Sign-in failed. Please try again.'),
+      )
       restore()
     }
   })
@@ -364,43 +673,127 @@ function renderLogin() {
 
 // ---------- Shared pieces ----------
 function skeleton(rows = 6) {
-  return h('div', { className: 'skel-list', 'aria-busy': 'true', ariaLabel: 'Loading messages', role: 'status' },
-    ...Array.from({ length: rows }, () => h('div', { className: 'skel-row' },
-      h('span', { className: 'skel skel-from' }), h('span', { className: 'skel skel-date' }), h('span', { className: 'skel skel-subject' }), h('span', { className: 'skel skel-preview' }))))
+  return h(
+    'div',
+    {
+      className: 'skel-list',
+      'aria-busy': 'true',
+      ariaLabel: 'Loading messages',
+      role: 'status',
+    },
+    ...Array.from({ length: rows }, () =>
+      h(
+        'div',
+        { className: 'skel-row' },
+        h('span', { className: 'skel skel-from' }),
+        h('span', { className: 'skel skel-date' }),
+        h('span', { className: 'skel skel-subject' }),
+        h('span', { className: 'skel skel-preview' }),
+      ),
+    ),
+  )
 }
-const readerSkeleton = () => h('div', { className: 'reader-skel', 'aria-busy': 'true', role: 'status', ariaLabel: 'Loading message' },
-  h('span', { className: 'skel skel-title' }), h('span', { className: 'skel skel-from' }), h('span', { className: 'skel skel-subject' }), h('span', { className: 'skel skel-preview' }), h('span', { className: 'skel skel-preview' }))
+const readerSkeleton = () =>
+  h(
+    'div',
+    {
+      className: 'reader-skel',
+      'aria-busy': 'true',
+      role: 'status',
+      ariaLabel: 'Loading message',
+    },
+    h('span', { className: 'skel skel-title' }),
+    h('span', { className: 'skel skel-from' }),
+    h('span', { className: 'skel skel-subject' }),
+    h('span', { className: 'skel skel-preview' }),
+    h('span', { className: 'skel skel-preview' }),
+  )
 
-const navItem = (href: string, ic: string, label: string, current = false, count?: HTMLElement) =>
-  h('a', { href, className: 'nav-item', ...(current ? { 'aria-current': 'page' } : {}) }, icon(ic), h('span', { className: 'nav-label' }, label), ...(count ? [count] : []))
-const navSection = (label: string) => h('div', { className: 'nav-section' }, label)
+const navItem = (
+  href: string,
+  ic: string,
+  label: string,
+  current = false,
+  count?: HTMLElement,
+) =>
+  h(
+    'a',
+    {
+      href,
+      className: 'nav-item',
+      ...(current ? { 'aria-current': 'page' } : {}),
+    },
+    icon(ic),
+    h('span', { className: 'nav-label' }, label),
+    ...(count ? [count] : []),
+  )
+const navSection = (label: string) =>
+  h('div', { className: 'nav-section' }, label)
 
 /** Account chip: opens the Mailboxes dialog. A button everywhere (not a
  *  plain label) so the multi-mailbox UI is reachable from every page,
  *  including on phones where the chip is icon-only (see styles.css). */
 const accountChip = (email: string) =>
-  h('button', { type: 'button', className: 'account-chip', title: email, onclick: () => { manageMailboxes().catch(() => toast('Could not load mailboxes. Try again.')) } }, icon('account'), h('span', { className: 'account-email' }, email))
+  h(
+    'button',
+    {
+      type: 'button',
+      className: 'account-chip',
+      title: email,
+      onclick: () => {
+        manageMailboxes().catch(() =>
+          toast('Could not load mailboxes. Try again.'),
+        )
+      },
+    },
+    icon('account'),
+    h('span', { className: 'account-email' }, email),
+  )
 
 /** Bottom navigation for pages without the mail sidebar (Organize, DMARC,
  *  Admin). Same destinations as the mailbox bottom bar; only shown on
  *  phones (see styles.css), where those pages otherwise have no nav. */
 const mobileNav = (current: string, isAdmin: boolean) =>
-  h('nav', { className: 'mobile-nav', ariaLabel: 'Sections' },
+  h(
+    'nav',
+    { className: 'mobile-nav', ariaLabel: 'Sections' },
     navItem('#/', 'inbox', 'Mail', current === 'mail'),
     navItem('#/temp', 'timer', 'Temp', current === 'temp'),
     navItem('#/organize', 'filter', 'Organize', current === 'organize'),
     navItem('#/dmarc', 'shield', 'DMARC', current === 'dmarc'),
-    ...(isAdmin ? [navItem('#/admin', 'account', 'Admin', current === 'admin')] : []))
+    ...(isAdmin
+      ? [navItem('#/admin', 'account', 'Admin', current === 'admin')]
+      : []),
+  )
 
 function emptyState(ic: string, title: string, text: string) {
-  return h('div', { className: 'empty' }, h('span', { className: 'empty-art' }, icon(ic, 'icon icon-xl')), h('p', { className: 'empty-title' }, title), h('p', { className: 'empty-text' }, text))
+  return h(
+    'div',
+    { className: 'empty' },
+    h('span', { className: 'empty-art' }, icon(ic, 'icon icon-xl')),
+    h('p', { className: 'empty-title' }, title),
+    h('p', { className: 'empty-text' }, text),
+  )
 }
-const errorState = (text: string, retry?: () => void) => h('div', { className: 'error-state', role: 'alert' },
-  h('p', { className: 'form-error' }, icon('alert'), text), ...(retry ? [btn('btn btn-secondary', 'Try again', 'refresh', { onclick: retry })] : []))
+const errorState = (text: string, retry?: () => void) =>
+  h(
+    'div',
+    { className: 'error-state', role: 'alert' },
+    h('p', { className: 'form-error' }, icon('alert'), text),
+    ...(retry
+      ? [btn('btn btn-secondary', 'Try again', 'refresh', { onclick: retry })]
+      : []),
+  )
 
 const REMOTE_IMG = /<img\b[^>]*\bsrc\s*=\s*["']?\s*(https?:)?\/\//i
-const fmtBytes = (n: number) => n < 1024 ? `${n} B` : n < 1024 * 1024 ? `${(n / 1024).toFixed(1)} KB` : `${(n / 1024 / 1024).toFixed(1)} MB`
-const previewable = (a: Attachment) => /\.gz$|\.zip$|\.xml$/i.test(a.name) || /gzip|zip|xml/i.test(a.content_type)
+const fmtBytes = (n: number) =>
+  n < 1024
+    ? `${n} B`
+    : n < 1024 * 1024
+      ? `${(n / 1024).toFixed(1)} KB`
+      : `${(n / 1024 / 1024).toFixed(1)} MB`
+const previewable = (a: Attachment) =>
+  /\.gz$|\.zip$|\.xml$/i.test(a.name) || /gzip|zip|xml/i.test(a.content_type)
 /** Mint a one-time render URL for `src` mode, or null when the separate
  *  content origin is off / minting failed. Supplied by the caller
  *  (permanent mailboxes only); temp inboxes pass nothing and stay on srcdoc. */
@@ -414,10 +807,13 @@ const htmlBodyMinter = (messageUrl: string): HtmlBodyMinter | undefined =>
   SITE.mailContentOrigin
     ? async (allowRemote) => {
         try {
-          const { url } = await api<{ url: string }>(`${messageUrl}/html-body-token`, {
-            method: 'POST',
-            body: JSON.stringify({ allow_remote: allowRemote }),
-          })
+          const { url } = await api<{ url: string }>(
+            `${messageUrl}/html-body-token`,
+            {
+              method: 'POST',
+              body: JSON.stringify({ allow_remote: allowRemote }),
+            },
+          )
           return url
         } catch {
           return null
@@ -426,7 +822,10 @@ const htmlBodyMinter = (messageUrl: string): HtmlBodyMinter | undefined =>
     : undefined
 
 async function messageBody(m: Detail, mintUrl?: HtmlBodyMinter) {
-  if (!m.html_body) return m.text_body ? [h('pre', { className: 'mail-text' }, m.text_body)] : []
+  if (!m.html_body)
+    return m.text_body
+      ? [h('pre', { className: 'mail-text' }, m.text_body)]
+      : []
   const frame = (allowRemote: boolean) => {
     // The srcdoc frame is sandboxed (no scripts, no same-origin, no top
     // navigation) and this meta CSP is its only policy. The directives
@@ -437,7 +836,12 @@ async function messageBody(m: Detail, mintUrl?: HtmlBodyMinter) {
     // inline styles, and dropping it would break rendering of most HTML
     // messages. frame-ancestors/sandbox cannot be set via <meta>.
     const csp = `<meta http-equiv="Content-Security-Policy" content="default-src 'none'; script-src 'none'; object-src 'none'; media-src 'none'; font-src 'none'; connect-src 'none'; worker-src 'none'; manifest-src 'none'; frame-src 'none'; base-uri 'none'; form-action 'none'; style-src 'unsafe-inline'; img-src data: cid:${allowRemote ? ' https:' : ''}">`
-    const f = h('iframe', { className: 'mail-frame', title: 'Message body', srcdoc: csp + m.html_body, loading: 'lazy' })
+    const f = h('iframe', {
+      className: 'mail-frame',
+      title: 'Message body',
+      srcdoc: csp + m.html_body,
+      loading: 'lazy',
+    })
     f.setAttribute('sandbox', '')
     f.setAttribute('referrerpolicy', 'no-referrer')
     return f
@@ -445,13 +849,20 @@ async function messageBody(m: Detail, mintUrl?: HtmlBodyMinter) {
   // Separate-origin mode: the HTML is served from MAIL_CONTENT_ORIGIN
   // under a one-time token URL, so it never executes in the app origin.
   // Any mint failure falls back to the srcdoc frame below.
-  const srcFrame = async (allowRemote: boolean): Promise<HTMLElement | null> => {
+  const srcFrame = async (
+    allowRemote: boolean,
+  ): Promise<HTMLElement | null> => {
     if (!mintUrl) return null
     const src = await mintUrl(allowRemote).catch(() => null)
     if (!src) return null
     // sandbox without allow-same-origin / allow-scripts: the frame stays
     // an opaque origin even if the content origin is ever misconfigured.
-    const f = h('iframe', { className: 'mail-frame', title: 'Message body', src, loading: 'lazy' })
+    const f = h('iframe', {
+      className: 'mail-frame',
+      title: 'Message body',
+      src,
+      loading: 'lazy',
+    })
     f.setAttribute('sandbox', '')
     f.setAttribute('referrerpolicy', 'no-referrer')
     return f
@@ -459,8 +870,24 @@ async function messageBody(m: Detail, mintUrl?: HtmlBodyMinter) {
   let body: HTMLElement = (await srcFrame(false)) ?? frame(false)
   if (!REMOTE_IMG.test(m.html_body)) return [body]
   const load = btn('btn btn-secondary btn-sm', 'Load images once')
-  const bar = h('div', { className: 'remote-bar' }, icon('eye'), h('span', {}, h('strong', {}, 'Remote images blocked'), ' to protect your privacy.'), load)
-  load.onclick = async () => { const next = (await srcFrame(true)) ?? frame(true); body.replaceWith(next); body = next; bar.remove() }
+  const bar = h(
+    'div',
+    { className: 'remote-bar' },
+    icon('eye'),
+    h(
+      'span',
+      {},
+      h('strong', {}, 'Remote images blocked'),
+      ' to protect your privacy.',
+    ),
+    load,
+  )
+  load.onclick = async () => {
+    const next = (await srcFrame(true)) ?? frame(true)
+    body.replaceWith(next)
+    body = next
+    bar.remove()
+  }
   return [bar, body]
 }
 
@@ -473,13 +900,26 @@ function messageExtras(url: string, init: RequestInit | undefined, m: Detail) {
   const nodes: HTMLElement[] = []
   const hasBody = !!(m.html_body || m.text_body)
   if (!hasBody) {
-    const parts = [...new Set((m.mime_parts ?? []).map((p) => p.content_type))].join(', ')
-    nodes.push(h('div', { className: 'mail-empty-note', role: 'note' },
-      h('p', {}, 'This message has no readable text body.'),
-      h('p', {}, m.attachments?.length
-        ? `It carries ${m.attachments.length} attachment${m.attachments.length > 1 ? 's' : ''} instead — open one below, or check View original to see the raw message.`
-        : 'It has no text part and no attachment, so there is nothing to render.'),
-      ...(parts ? [h('p', { className: 'mail-parts' }, `MIME parts: ${parts}`)] : [])))
+    const parts = [
+      ...new Set((m.mime_parts ?? []).map((p) => p.content_type)),
+    ].join(', ')
+    nodes.push(
+      h(
+        'div',
+        { className: 'mail-empty-note', role: 'note' },
+        h('p', {}, 'This message has no readable text body.'),
+        h(
+          'p',
+          {},
+          m.attachments?.length
+            ? `It carries ${m.attachments.length} attachment${m.attachments.length > 1 ? 's' : ''} instead — open one below, or check View original to see the raw message.`
+            : 'It has no text part and no attachment, so there is nothing to render.',
+        ),
+        ...(parts
+          ? [h('p', { className: 'mail-parts' }, `MIME parts: ${parts}`)]
+          : []),
+      ),
+    )
   }
   if (m.attachments?.length) {
     const rows = m.attachments.map((a) => {
@@ -488,61 +928,138 @@ function messageExtras(url: string, init: RequestInit | undefined, m: Detail) {
       dl.onclick = async () => {
         const restore = busy(dl, 'Downloading…')
         try {
-          const res = await fetch(`${url}/attachments/${encodeURIComponent(a.part_id)}`, { credentials: 'same-origin', ...init })
+          const res = await fetch(
+            `${url}/attachments/${encodeURIComponent(a.part_id)}`,
+            { credentials: 'same-origin', ...init },
+          )
           if (!res.ok) throw new Error(`download failed (${res.status})`)
           const blob = await res.blob()
           const href = URL.createObjectURL(blob)
           const link = h('a', { href, download: a.name })
-          document.body.append(link); link.click(); link.remove()
+          document.body.append(link)
+          link.click()
+          link.remove()
           setTimeout(() => URL.revokeObjectURL(href), 5000)
-        } catch { box.replaceChildren(h('p', { className: 'form-error' }, 'Could not download this attachment.')) }
+        } catch {
+          box.replaceChildren(
+            h(
+              'p',
+              { className: 'form-error' },
+              'Could not download this attachment.',
+            ),
+          )
+        }
         restore()
       }
       const actions = [dl]
       if (previewable(a)) {
         const pv = btn('btn btn-secondary btn-sm', 'Preview')
         pv.onclick = async () => {
-          if (box.childNodes.length) { box.replaceChildren(); return }
+          if (box.childNodes.length) {
+            box.replaceChildren()
+            return
+          }
           const restore = busy(pv, 'Loading…')
           try {
-            const p = await api<{ inner_name: string; text: string; truncated: boolean }>(`${url}/attachments/${encodeURIComponent(a.part_id)}/preview`, init)
+            const p = await api<{
+              inner_name: string
+              text: string
+              truncated: boolean
+            }>(
+              `${url}/attachments/${encodeURIComponent(a.part_id)}/preview`,
+              init,
+            )
             box.replaceChildren(
               h('p', { className: 'attach-inner' }, p.inner_name),
               h('pre', { className: 'attach-text' }, p.text),
-              ...(p.truncated ? [h('p', { className: 'mail-parts' }, 'Preview truncated — download the attachment for the full file.')] : []))
+              ...(p.truncated
+                ? [
+                    h(
+                      'p',
+                      { className: 'mail-parts' },
+                      'Preview truncated — download the attachment for the full file.',
+                    ),
+                  ]
+                : []),
+            )
           } catch (err) {
-            box.replaceChildren(h('p', { className: 'form-error' },
-              (err as HttpError).code === 'not_previewable'
-                ? 'Preview is not available for this file type — download it instead.'
-                : 'Could not preview this attachment. Try downloading it instead.'))
+            box.replaceChildren(
+              h(
+                'p',
+                { className: 'form-error' },
+                (err as HttpError).code === 'not_previewable'
+                  ? 'Preview is not available for this file type — download it instead.'
+                  : 'Could not preview this attachment. Try downloading it instead.',
+              ),
+            )
           }
           restore()
         }
         actions.push(pv)
       }
-      return h('div', { className: 'attach-row' },
-        h('div', { className: 'attach-meta' }, h('strong', {}, a.name), h('span', {}, `${a.content_type} · ${fmtBytes(a.size)}`)),
-        h('div', { className: 'attach-actions' }, ...actions), box)
+      return h(
+        'div',
+        { className: 'attach-row' },
+        h(
+          'div',
+          { className: 'attach-meta' },
+          h('strong', {}, a.name),
+          h('span', {}, `${a.content_type} · ${fmtBytes(a.size)}`),
+        ),
+        h('div', { className: 'attach-actions' }, ...actions),
+        box,
+      )
     })
-    nodes.push(h('section', { className: 'attach-section' }, h('h2', {}, 'Attachments'), ...rows))
+    nodes.push(
+      h(
+        'section',
+        { className: 'attach-section' },
+        h('h2', {}, 'Attachments'),
+        ...rows,
+      ),
+    )
   }
   const rawBox = h('div', { className: 'raw-box' })
   const rawBtn = btn('btn btn-secondary btn-sm', 'View original')
   rawBtn.onclick = async () => {
-    if (rawBox.childNodes.length) { rawBox.replaceChildren(); rawBtn.replaceChildren(h('span', { className: 'btn-label' }, 'View original')); return }
+    if (rawBox.childNodes.length) {
+      rawBox.replaceChildren()
+      rawBtn.replaceChildren(
+        h('span', { className: 'btn-label' }, 'View original'),
+      )
+      return
+    }
     const restore = busy(rawBtn, 'Loading…')
     try {
-      const res = await fetch(`${url}/raw`, { credentials: 'same-origin', ...init })
+      const res = await fetch(`${url}/raw`, {
+        credentials: 'same-origin',
+        ...init,
+      })
       if (!res.ok) throw new Error(`raw failed (${res.status})`)
       const text = await res.text()
       const copy = btn('btn btn-secondary btn-sm', 'Copy')
-      copy.onclick = async () => { try { await navigator.clipboard.writeText(text) } catch { /* clipboard unavailable */ } copy.replaceChildren(h('span', { className: 'btn-label' }, 'Copied')) }
+      copy.onclick = async () => {
+        try {
+          await navigator.clipboard.writeText(text)
+        } catch {
+          /* clipboard unavailable */
+        }
+        copy.replaceChildren(h('span', { className: 'btn-label' }, 'Copied'))
+      }
       rawBox.replaceChildren(copy, h('pre', { className: 'mail-raw' }, text))
       restore()
-      rawBtn.replaceChildren(h('span', { className: 'btn-label' }, 'Hide original'))
+      rawBtn.replaceChildren(
+        h('span', { className: 'btn-label' }, 'Hide original'),
+      )
     } catch {
       restore()
-      rawBox.replaceChildren(h('p', { className: 'form-error' }, 'Could not load the original message.'))
+      rawBox.replaceChildren(
+        h(
+          'p',
+          { className: 'form-error' },
+          'Could not load the original message.',
+        ),
+      )
     }
   }
   nodes.push(h('div', { className: 'raw-section' }, rawBtn, rawBox))
@@ -566,7 +1083,10 @@ function messageExtras(url: string, init: RequestInit | undefined, m: Detail) {
 // mailbox+message ids and bodies don't depend on the folder.
 const MESSAGE_CACHE_MAX = 100
 const MESSAGE_CACHE_TTL_MS = 30 * 60 * 1000
-const messageCache = new Map<string, { at: number; p: Promise<{ message: Detail }> }>()
+const messageCache = new Map<
+  string,
+  { at: number; p: Promise<{ message: Detail }> }
+>()
 function prefetchMessage(url: string, init?: RequestInit) {
   const hit = messageCache.get(url)
   if (hit) {
@@ -574,8 +1094,11 @@ function prefetchMessage(url: string, init?: RequestInit) {
     messageCache.delete(url) // expired: refetch below
   }
   const p = api<{ message: Detail }>(url, init)
-  p.catch(() => { if (messageCache.get(url)?.p === p) messageCache.delete(url) })
-  while (messageCache.size >= MESSAGE_CACHE_MAX) messageCache.delete(messageCache.keys().next().value!)
+  p.catch(() => {
+    if (messageCache.get(url)?.p === p) messageCache.delete(url)
+  })
+  while (messageCache.size >= MESSAGE_CACHE_MAX)
+    messageCache.delete(messageCache.keys().next().value!)
   messageCache.set(url, { at: Date.now(), p })
   return p
 }
@@ -595,110 +1118,343 @@ function prefetchMessage(url: string, init?: RequestInit) {
 const LIST_KEY = 'iris_list_cache'
 const LIST_CACHE_TTL_MS = 10 * 60 * 1000
 const LIST_CACHE_MAX_MESSAGES = 200
-type ListCache = { email: string; mb: string; savedAt: number; folders: Record<string, Summary[]> }
-function readListCache(email: string, mb: string, folder: string): Summary[] | null {
+type ListCache = {
+  email: string
+  mb: string
+  savedAt: number
+  folders: Record<string, Summary[]>
+}
+function readListCache(
+  email: string,
+  mb: string,
+  folder: string,
+): Summary[] | null {
   try {
-    const c = JSON.parse(sessionStorage.getItem(LIST_KEY) ?? 'null') as ListCache | null
+    const c = JSON.parse(
+      sessionStorage.getItem(LIST_KEY) ?? 'null',
+    ) as ListCache | null
     if (!c || c.email !== email || c.mb !== mb) return null
     if (!c.savedAt || Date.now() - c.savedAt > LIST_CACHE_TTL_MS) return null
     return c.folders?.[folder] ?? null
-  } catch { return null }
+  } catch {
+    return null
+  }
 }
-function writeListCache(email: string, mb: string, folder: string, messages: Summary[]) {
+function writeListCache(
+  email: string,
+  mb: string,
+  folder: string,
+  messages: Summary[],
+) {
   try {
-    const c = JSON.parse(sessionStorage.getItem(LIST_KEY) ?? 'null') as ListCache | null
-    const folders = c && c.email === email && c.mb === mb ? c.folders ?? {} : {}
+    const c = JSON.parse(
+      sessionStorage.getItem(LIST_KEY) ?? 'null',
+    ) as ListCache | null
+    const folders =
+      c && c.email === email && c.mb === mb ? (c.folders ?? {}) : {}
     folders[folder] = messages.slice(0, LIST_CACHE_MAX_MESSAGES)
-    sessionStorage.setItem(LIST_KEY, JSON.stringify({ email, mb, savedAt: Date.now(), folders }))
-  } catch { /* storage full or blocked */ }
+    sessionStorage.setItem(
+      LIST_KEY,
+      JSON.stringify({ email, mb, savedAt: Date.now(), folders }),
+    )
+  } catch {
+    /* storage full or blocked */
+  }
 }
-function clearMailCache() { messageCache.clear(); try { sessionStorage.removeItem(LIST_KEY) } catch { /* ignore */ } }
+function clearMailCache() {
+  messageCache.clear()
+  try {
+    sessionStorage.removeItem(LIST_KEY)
+  } catch {
+    /* ignore */
+  }
+}
 
-async function openMessageAt(url: string, reader: HTMLElement, init: RequestInit | undefined, onAuthFail: () => void, position: string, toolbar?: (d: Detail) => HTMLElement, htmlBodyToken?: HtmlBodyMinter) {
+async function openMessageAt(
+  url: string,
+  reader: HTMLElement,
+  init: RequestInit | undefined,
+  onAuthFail: () => void,
+  position: string,
+  toolbar?: (d: Detail) => HTMLElement,
+  htmlBodyToken?: HtmlBodyMinter,
+) {
   if (!messageCache.has(url)) reader.replaceChildren(readerSkeleton())
   try {
     const { message: m } = await prefetchMessage(url, init)
-    const initial = (senderName(m.from).replace(/[^\p{L}\p{N}]/gu, '')[0] ?? '?').toUpperCase()
+    const initial = (
+      senderName(m.from).replace(/[^\p{L}\p{N}]/gu, '')[0] ?? '?'
+    ).toUpperCase()
     reader.replaceChildren(
       ...(toolbar ? [toolbar(m)] : []),
       h('p', { className: 'reader-pos' }, position),
       h('h1', { className: 'reader-subject' }, m.subject || '(no subject)'),
-      h('div', { className: 'reader-head' }, h('span', { className: 'avatar', 'aria-hidden': 'true' }, initial),
-        h('dl', { className: 'reader-meta' },
-          h('dt', {}, 'From'), h('dd', { className: 'reader-from' }, m.from),
-          h('dt', {}, 'To'), h('dd', {}, m.to.join(', ') || '—'),
-          ...(m.cc?.length ? [h('dt', {}, 'Cc'), h('dd', {}, m.cc.join(', '))] : []),
-          h('dt', {}, 'Date'), h('dd', {}, h('time', { dateTime: m.received_at }, fmtDate(m.received_at))))),
+      h(
+        'div',
+        { className: 'reader-head' },
+        h('span', { className: 'avatar', 'aria-hidden': 'true' }, initial),
+        h(
+          'dl',
+          { className: 'reader-meta' },
+          h('dt', {}, 'From'),
+          h('dd', { className: 'reader-from' }, m.from),
+          h('dt', {}, 'To'),
+          h('dd', {}, m.to.join(', ') || '—'),
+          ...(m.cc?.length
+            ? [h('dt', {}, 'Cc'), h('dd', {}, m.cc.join(', '))]
+            : []),
+          h('dt', {}, 'Date'),
+          h(
+            'dd',
+            {},
+            h('time', { dateTime: m.received_at }, fmtDate(m.received_at)),
+          ),
+        ),
+      ),
       ...(await messageBody(m, htmlBodyToken)),
-      ...messageExtras(url, init, m))
+      ...messageExtras(url, init, m),
+    )
     reader.focus({ preventScroll: true })
   } catch (err) {
     if ([401, 410].includes((err as HttpError).status)) return onAuthFail()
     messageCache.delete(url)
-    reader.replaceChildren(errorState('Could not open this message.', () => openMessageAt(url, reader, init, onAuthFail, position, toolbar, htmlBodyToken)))
+    reader.replaceChildren(
+      errorState('Could not open this message.', () =>
+        openMessageAt(
+          url,
+          reader,
+          init,
+          onAuthFail,
+          position,
+          toolbar,
+          htmlBodyToken,
+        ),
+      ),
+    )
   }
 }
 
 /** Three-pane layout: sidebar · list · reader (+ optional right rail). Mobile shows one pane at a time. */
-function mailShell(o: { topbar: HTMLElement; nav: HTMLElement[]; listTop: HTMLElement[]; idle: HTMLElement; rail?: HTMLElement; listBottom?: HTMLElement }) {
+function mailShell(o: {
+  topbar: HTMLElement
+  nav: HTMLElement[]
+  listTop: HTMLElement[]
+  idle: HTMLElement
+  rail?: HTMLElement
+  listBottom?: HTMLElement
+}) {
   const list = h('div', { className: 'list-body' }, skeleton())
-  const readerBody = h('div', { className: 'reader-body', tabIndex: -1, 'aria-live': 'polite' }, o.idle)
+  const readerBody = h(
+    'div',
+    { className: 'reader-body', tabIndex: -1, 'aria-live': 'polite' },
+    o.idle,
+  )
   const back = btn('btn btn-ghost reader-back', 'Back to list', 'back')
-  const reader = h('section', { className: 'reader', ariaLabel: 'Message' }, back, readerBody)
-  const layout = h('div', { className: `mail-layout${o.rail ? ' has-rail' : ''}` },
+  const reader = h(
+    'section',
+    { className: 'reader', ariaLabel: 'Message' },
+    back,
+    readerBody,
+  )
+  const layout = h(
+    'div',
+    { className: `mail-layout${o.rail ? ' has-rail' : ''}` },
     h('nav', { className: 'sidebar', ariaLabel: 'Mail' }, ...o.nav),
-    h('section', { className: 'list-pane', ariaLabel: 'Message list' }, ...o.listTop, list, ...(o.listBottom ? [o.listBottom] : [])),
-    reader, ...(o.rail ? [o.rail] : []))
+    h(
+      'section',
+      { className: 'list-pane', ariaLabel: 'Message list' },
+      ...o.listTop,
+      list,
+      ...(o.listBottom ? [o.listBottom] : []),
+    ),
+    reader,
+    ...(o.rail ? [o.rail] : []),
+  )
   layout.dataset.view = 'list'
-  back.onclick = () => { layout.dataset.view = 'list'; list.querySelector<HTMLElement>('[aria-current="true"]')?.focus() }
+  back.onclick = () => {
+    layout.dataset.view = 'list'
+    list.querySelector<HTMLElement>('[aria-current="true"]')?.focus()
+  }
   app.className = 'app-shell'
   app.replaceChildren(o.topbar, h('main', { className: 'app-main' }, layout))
-  return { list, readerBody, show: () => { layout.dataset.view = 'reader'; reader.scrollTop = 0 }, hide: (idle: HTMLElement) => { layout.dataset.view = 'list'; readerBody.replaceChildren(idle) } }
+  return {
+    list,
+    readerBody,
+    show: () => {
+      layout.dataset.view = 'reader'
+      reader.scrollTop = 0
+    },
+    hide: (idle: HTMLElement) => {
+      layout.dataset.view = 'list'
+      readerBody.replaceChildren(idle)
+    },
+  }
 }
 
 /** Render message rows. Rows are buttons; an optional OTP copy button sits beside each row (never nested). */
-function fillList(list: HTMLElement, messages: Summary[], o: { current: string; empty: HTMLElement; compact?: boolean; showTo?: boolean; footer?: HTMLElement; onOpen: (m: Summary, index: number, wasUnread: boolean) => void; onIntent?: (m: Summary) => void; onStar?: (m: Summary) => void }) {
+function fillList(
+  list: HTMLElement,
+  messages: Summary[],
+  o: {
+    current: string
+    empty: HTMLElement
+    compact?: boolean
+    showTo?: boolean
+    footer?: HTMLElement
+    onOpen: (m: Summary, index: number, wasUnread: boolean) => void
+    onIntent?: (m: Summary) => void
+    onStar?: (m: Summary) => void
+  },
+) {
   if (!messages.length) return list.replaceChildren(o.empty)
   const prevList = list.querySelector('.message-list')
-  const seen = new Set([...list.querySelectorAll<HTMLElement>('.msg-item')].map((li) => li.dataset.id))
-  list.replaceChildren(h('ul', { className: `message-list${prevList ? '' : ' stagger'}`, ariaLabel: 'Messages' }, ...messages.map((m, i) => {
-    const mark = m.is_read ? [] : [h('span', { className: 'iris-mark', title: 'Unread' }, h('span', { className: 'sr-only' }, 'Unread: '))]
-    const row = h('button', { type: 'button', className: `msg${m.is_read ? '' : ' unread'}${o.compact ? ' compact' : ''}` },
-      h('span', { className: 'msg-from' }, ...mark,
-        ...(m.is_draft ? [h('span', { className: 'draft-tag' }, 'Draft')] : []),
-        h('span', { className: 'msg-from-name' }, o.showTo ? (m.to.length ? `To: ${m.to.map(senderName).join(', ')}` : '(no recipients)') : senderName(m.from)),
-        ...(m.has_attachment ? [icon('clip', 'icon icon-sm msg-clip')] : [])),
-      h('time', { className: 'msg-date', dateTime: m.received_at, title: fmtDate(m.received_at) }, fmtShort(m.received_at)),
-      h('span', { className: 'msg-subject' }, m.subject || '(no subject)'),
-      ...(m.preview ? [h('span', { className: 'msg-preview' }, m.preview)] : []),
-      ...(m.labels?.length ? [h('span', { className: 'msg-labels' }, ...m.labels.map((l) => h('span', { className: 'label-chip' }, icon('tag', 'icon icon-xs'), l)))] : []))
-    if (m.id === o.current) row.setAttribute('aria-current', 'true')
-    if (o.onIntent) { const intent = () => o.onIntent!(m); row.addEventListener('pointerenter', intent, { once: true }); row.addEventListener('focus', intent, { once: true }); row.addEventListener('touchstart', intent, { once: true, passive: true }) }
-    row.onclick = () => {
-      list.querySelectorAll('.msg').forEach((b) => b.removeAttribute('aria-current'))
-      row.setAttribute('aria-current', 'true')
-      row.classList.remove('unread')
-      row.querySelector('.iris-mark')?.remove()
-      const wasUnread = !m.is_read
-      m.is_read = true
-      o.onOpen(m, i, wasUnread)
-    }
-    const li = h('li', { className: `msg-item${prevList && !seen.has(m.id) ? ' is-new' : ''}` }, row)
-    li.dataset.id = m.id
-    li.style.setProperty('--i', String(Math.min(i, 12)))
-    const code = o.compact ? `${m.subject} ${m.preview}`.match(/\b(\d{4,8})\b/)?.[1] : undefined
-    if (code) li.append(copyButton(code, `Copy code ${code}`, 'otp-chip', code))
-    if (o.onStar) {
-      const label = m.is_starred ? 'Unstar' : 'Star'
-      li.append(h('button', { type: 'button', className: `star-btn${m.is_starred ? ' is-on' : ''}`, ariaLabel: `${label}: ${m.subject || '(no subject)'}`, title: label, 'aria-pressed': String(!!m.is_starred), onclick: () => o.onStar!(m) },
-        icon(m.is_starred ? 'star-fill' : 'star', 'icon icon-sm')))
-    }
-    return li
-  })), ...(o.footer ? [o.footer] : []))
+  const seen = new Set(
+    [...list.querySelectorAll<HTMLElement>('.msg-item')].map(
+      (li) => li.dataset.id,
+    ),
+  )
+  list.replaceChildren(
+    h(
+      'ul',
+      {
+        className: `message-list${prevList ? '' : ' stagger'}`,
+        ariaLabel: 'Messages',
+      },
+      ...messages.map((m, i) => {
+        const mark = m.is_read
+          ? []
+          : [
+              h(
+                'span',
+                { className: 'iris-mark', title: 'Unread' },
+                h('span', { className: 'sr-only' }, 'Unread: '),
+              ),
+            ]
+        const row = h(
+          'button',
+          {
+            type: 'button',
+            className: `msg${m.is_read ? '' : ' unread'}${o.compact ? ' compact' : ''}`,
+          },
+          h(
+            'span',
+            { className: 'msg-from' },
+            ...mark,
+            ...(m.is_draft
+              ? [h('span', { className: 'draft-tag' }, 'Draft')]
+              : []),
+            h(
+              'span',
+              { className: 'msg-from-name' },
+              o.showTo
+                ? m.to.length
+                  ? `To: ${m.to.map(senderName).join(', ')}`
+                  : '(no recipients)'
+                : senderName(m.from),
+            ),
+            ...(m.has_attachment
+              ? [icon('clip', 'icon icon-sm msg-clip')]
+              : []),
+          ),
+          h(
+            'time',
+            {
+              className: 'msg-date',
+              dateTime: m.received_at,
+              title: fmtDate(m.received_at),
+            },
+            fmtShort(m.received_at),
+          ),
+          h('span', { className: 'msg-subject' }, m.subject || '(no subject)'),
+          ...(m.preview
+            ? [h('span', { className: 'msg-preview' }, m.preview)]
+            : []),
+          ...(m.labels?.length
+            ? [
+                h(
+                  'span',
+                  { className: 'msg-labels' },
+                  ...m.labels.map((l) =>
+                    h(
+                      'span',
+                      { className: 'label-chip' },
+                      icon('tag', 'icon icon-xs'),
+                      l,
+                    ),
+                  ),
+                ),
+              ]
+            : []),
+        )
+        if (m.id === o.current) row.setAttribute('aria-current', 'true')
+        if (o.onIntent) {
+          const intent = () => o.onIntent!(m)
+          row.addEventListener('pointerenter', intent, { once: true })
+          row.addEventListener('focus', intent, { once: true })
+          row.addEventListener('touchstart', intent, {
+            once: true,
+            passive: true,
+          })
+        }
+        row.onclick = () => {
+          list
+            .querySelectorAll('.msg')
+            .forEach((b) => b.removeAttribute('aria-current'))
+          row.setAttribute('aria-current', 'true')
+          row.classList.remove('unread')
+          row.querySelector('.iris-mark')?.remove()
+          const wasUnread = !m.is_read
+          m.is_read = true
+          o.onOpen(m, i, wasUnread)
+        }
+        const li = h(
+          'li',
+          {
+            className: `msg-item${prevList && !seen.has(m.id) ? ' is-new' : ''}`,
+          },
+          row,
+        )
+        li.dataset.id = m.id
+        li.style.setProperty('--i', String(Math.min(i, 12)))
+        const code = o.compact
+          ? `${m.subject} ${m.preview}`.match(/\b(\d{4,8})\b/)?.[1]
+          : undefined
+        if (code)
+          li.append(copyButton(code, `Copy code ${code}`, 'otp-chip', code))
+        if (o.onStar) {
+          const label = m.is_starred ? 'Unstar' : 'Star'
+          li.append(
+            h(
+              'button',
+              {
+                type: 'button',
+                className: `star-btn${m.is_starred ? ' is-on' : ''}`,
+                ariaLabel: `${label}: ${m.subject || '(no subject)'}`,
+                title: label,
+                'aria-pressed': String(!!m.is_starred),
+                onclick: () => o.onStar!(m),
+              },
+              icon(m.is_starred ? 'star-fill' : 'star', 'icon icon-sm'),
+            ),
+          )
+        }
+        return li
+      }),
+    ),
+    ...(o.footer ? [o.footer] : []),
+  )
 }
 
 /** One conversation in the list: all loaded messages sharing a threadId. */
-type ThreadGroup = { id: string; subject: string; participants: string[]; count: number; latest: Summary; unread: boolean; messages: Summary[] }
+type ThreadGroup = {
+  id: string
+  subject: string
+  participants: string[]
+  count: number
+  latest: Summary
+  unread: boolean
+  messages: Summary[]
+}
 type ThreadDetail = { thread_id: string; subject: string; messages: Detail[] }
 
 /** Group loaded summaries into conversations, newest thread first.
@@ -715,172 +1471,437 @@ function groupThreads(messages: Summary[], showTo = false): ThreadGroup[] {
   }
   const groups: ThreadGroup[] = []
   for (const [id, ms] of byId) {
-    const sorted = [...ms].sort((a, b) => b.received_at.localeCompare(a.received_at))
+    const sorted = [...ms].sort((a, b) =>
+      b.received_at.localeCompare(a.received_at),
+    )
     const latest = sorted[0]
     groups.push({
       id,
       subject: sorted.find((m) => m.subject.trim())?.subject ?? '',
-      participants: uniq(ms.flatMap((m) => showTo ? m.to.map(senderName) : [senderName(m.from)])),
+      participants: uniq(
+        ms.flatMap((m) =>
+          showTo ? m.to.map(senderName) : [senderName(m.from)],
+        ),
+      ),
       count: ms.length,
       latest,
       unread: ms.some((m) => !m.is_read),
       messages: ms,
     })
   }
-  return groups.sort((a, b) => b.latest.received_at.localeCompare(a.latest.received_at))
+  return groups.sort((a, b) =>
+    b.latest.received_at.localeCompare(a.latest.received_at),
+  )
 }
 
 /** Render one row per conversation. Expanding a row shows its messages
  * oldest first (the full thread when fetched, else the loaded page's
  * slice) using the same rows as the flat list. */
-function fillThreadList(list: HTMLElement, groups: ThreadGroup[], o: {
-  current: string
-  empty: HTMLElement
-  footer?: HTMLElement
-  showTo?: boolean
-  expanded: Set<string>
-  threads: Map<string, ThreadDetail>
-  onToggle: (g: ThreadGroup) => void
-  onOpen: (m: Summary, index: number, wasUnread: boolean, total: number) => void
-  onIntent?: (m: Summary) => void
-  onStar?: (m: Summary) => void
-}) {
+function fillThreadList(
+  list: HTMLElement,
+  groups: ThreadGroup[],
+  o: {
+    current: string
+    empty: HTMLElement
+    footer?: HTMLElement
+    showTo?: boolean
+    expanded: Set<string>
+    threads: Map<string, ThreadDetail>
+    onToggle: (g: ThreadGroup) => void
+    onOpen: (
+      m: Summary,
+      index: number,
+      wasUnread: boolean,
+      total: number,
+    ) => void
+    onIntent?: (m: Summary) => void
+    onStar?: (m: Summary) => void
+  },
+) {
   if (!groups.length) return list.replaceChildren(o.empty)
-  list.replaceChildren(h('ul', { className: 'message-list thread-list', ariaLabel: 'Conversations' }, ...groups.map((g) => {
-    const isOpen = o.expanded.has(g.id)
-    const countLabel = g.count === 1 ? '1 message' : `${g.count} messages`
-    const row = h('button', { type: 'button', className: `thread-row${g.unread ? ' unread' : ''}`, 'aria-expanded': String(isOpen), title: countLabel },
-      h('span', { className: 'msg-from' },
-        ...(g.unread ? [h('span', { className: 'iris-mark', title: 'Unread' }, h('span', { className: 'sr-only' }, 'Unread: '))] : []),
-        h('span', { className: 'msg-from-name' }, g.participants.join(', ') || '(unknown sender)'),
-        ...(g.count > 1 ? [h('span', { className: 'thread-count' }, String(g.count))] : [])),
-      h('time', { className: 'msg-date', dateTime: g.latest.received_at, title: fmtDate(g.latest.received_at) }, fmtShort(g.latest.received_at)),
-      h('span', { className: 'msg-subject' }, g.subject || '(no subject)'),
-      ...(g.latest.preview ? [h('span', { className: 'msg-preview' }, g.latest.preview)] : []))
-    row.onclick = () => o.onToggle(g)
-    const head = h('div', { className: 'thread-head' }, row)
-    if (o.onStar) {
-      const latest = g.latest
-      head.append(h('button', {
-        type: 'button', className: `star-btn${latest.is_starred ? ' is-on' : ''}`,
-        ariaLabel: `${latest.is_starred ? 'Unstar' : 'Star'}: ${g.subject || '(no subject)'}`, title: latest.is_starred ? 'Unstar' : 'Star',
-        'aria-pressed': String(!!latest.is_starred), onclick: () => o.onStar!(latest),
-      }, icon(latest.is_starred ? 'star-fill' : 'star', 'icon icon-sm')))
-    }
-    const li = h('li', { className: 'thread-item' }, head)
-    if (isOpen) {
-      const cached = o.threads.get(g.id)
-      const msgs = [...(cached?.messages ?? g.messages)].sort((a, b) => a.received_at.localeCompare(b.received_at))
-      const box = h('div', { className: 'thread-messages' })
-      fillList(box, msgs, {
-        current: o.current,
-        showTo: o.showTo,
-        empty: h('div'),
-        onOpen: (m, i, wasUnread) => o.onOpen(m, i, wasUnread, msgs.length),
-        ...(o.onIntent ? { onIntent: o.onIntent } : {}),
-        ...(o.onStar ? { onStar: o.onStar } : {}),
-      })
-      li.append(box)
-    }
-    return li
-  })), ...(o.footer ? [o.footer] : []))
+  list.replaceChildren(
+    h(
+      'ul',
+      { className: 'message-list thread-list', ariaLabel: 'Conversations' },
+      ...groups.map((g) => {
+        const isOpen = o.expanded.has(g.id)
+        const countLabel = g.count === 1 ? '1 message' : `${g.count} messages`
+        const row = h(
+          'button',
+          {
+            type: 'button',
+            className: `thread-row${g.unread ? ' unread' : ''}`,
+            'aria-expanded': String(isOpen),
+            title: countLabel,
+          },
+          h(
+            'span',
+            { className: 'msg-from' },
+            ...(g.unread
+              ? [
+                  h(
+                    'span',
+                    { className: 'iris-mark', title: 'Unread' },
+                    h('span', { className: 'sr-only' }, 'Unread: '),
+                  ),
+                ]
+              : []),
+            h(
+              'span',
+              { className: 'msg-from-name' },
+              g.participants.join(', ') || '(unknown sender)',
+            ),
+            ...(g.count > 1
+              ? [h('span', { className: 'thread-count' }, String(g.count))]
+              : []),
+          ),
+          h(
+            'time',
+            {
+              className: 'msg-date',
+              dateTime: g.latest.received_at,
+              title: fmtDate(g.latest.received_at),
+            },
+            fmtShort(g.latest.received_at),
+          ),
+          h('span', { className: 'msg-subject' }, g.subject || '(no subject)'),
+          ...(g.latest.preview
+            ? [h('span', { className: 'msg-preview' }, g.latest.preview)]
+            : []),
+        )
+        row.onclick = () => o.onToggle(g)
+        const head = h('div', { className: 'thread-head' }, row)
+        if (o.onStar) {
+          const latest = g.latest
+          head.append(
+            h(
+              'button',
+              {
+                type: 'button',
+                className: `star-btn${latest.is_starred ? ' is-on' : ''}`,
+                ariaLabel: `${latest.is_starred ? 'Unstar' : 'Star'}: ${g.subject || '(no subject)'}`,
+                title: latest.is_starred ? 'Unstar' : 'Star',
+                'aria-pressed': String(!!latest.is_starred),
+                onclick: () => o.onStar!(latest),
+              },
+              icon(latest.is_starred ? 'star-fill' : 'star', 'icon icon-sm'),
+            ),
+          )
+        }
+        const li = h('li', { className: 'thread-item' }, head)
+        if (isOpen) {
+          const cached = o.threads.get(g.id)
+          const msgs = [...(cached?.messages ?? g.messages)].sort((a, b) =>
+            a.received_at.localeCompare(b.received_at),
+          )
+          const box = h('div', { className: 'thread-messages' })
+          fillList(box, msgs, {
+            current: o.current,
+            showTo: o.showTo,
+            empty: h('div'),
+            onOpen: (m, i, wasUnread) => o.onOpen(m, i, wasUnread, msgs.length),
+            ...(o.onIntent ? { onIntent: o.onIntent } : {}),
+            ...(o.onStar ? { onStar: o.onStar } : {}),
+          })
+          li.append(box)
+        }
+        return li
+      }),
+    ),
+    ...(o.footer ? [o.footer] : []),
+  )
 }
 
-function copyButton(text: string, label: string, cls: string, visible?: string) {
-  const b = h('button', { type: 'button', className: cls, ariaLabel: label, title: label }, ...(visible ? [h('span', {}, visible)] : []), icon('copy', 'icon icon-sm')) as HTMLButtonElement
+function copyButton(
+  text: string,
+  label: string,
+  cls: string,
+  visible?: string,
+) {
+  const b = h(
+    'button',
+    { type: 'button', className: cls, ariaLabel: label, title: label },
+    ...(visible ? [h('span', {}, visible)] : []),
+    icon('copy', 'icon icon-sm'),
+  ) as HTMLButtonElement
   b.onclick = async () => {
-    const ok = await navigator.clipboard?.writeText(text).then(() => true, () => false)
+    const ok = await navigator.clipboard?.writeText(text).then(
+      () => true,
+      () => false,
+    )
     b.classList.toggle('is-done', !!ok)
-    b.lastElementChild!.replaceWith(icon(ok ? 'check' : 'alert', 'icon icon-sm'))
+    b.lastElementChild!.replaceWith(
+      icon(ok ? 'check' : 'alert', 'icon icon-sm'),
+    )
     b.setAttribute('aria-label', ok ? 'Copied' : 'Copy failed')
-    setTimeout(() => { b.classList.remove('is-done'); b.lastElementChild!.replaceWith(icon('copy', 'icon icon-sm')); b.setAttribute('aria-label', label) }, 2000)
+    setTimeout(() => {
+      b.classList.remove('is-done')
+      b.lastElementChild!.replaceWith(icon('copy', 'icon icon-sm'))
+      b.setAttribute('aria-label', label)
+    }, 2000)
   }
   return b
 }
 
 function searchBox(onSearch: (q: string) => void) {
-  const input = h('input', { type: 'search', placeholder: 'Search messages', ariaLabel: 'Search messages', autocomplete: 'off' }) as HTMLInputElement
-  input.addEventListener('input', () => onSearch(input.value.trim().toLowerCase()))
+  const input = h('input', {
+    type: 'search',
+    placeholder: 'Search messages',
+    ariaLabel: 'Search messages',
+    autocomplete: 'off',
+  }) as HTMLInputElement
+  input.addEventListener('input', () =>
+    onSearch(input.value.trim().toLowerCase()),
+  )
   return h('label', { className: 'topbar-search' }, icon('search'), input)
 }
-const matches = (m: Summary, q: string) => !q || `${m.from} ${m.subject} ${m.preview}`.toLowerCase().includes(q)
+const matches = (m: Summary, q: string) =>
+  !q || `${m.from} ${m.subject} ${m.preview}`.toLowerCase().includes(q)
 
 // ---------- Mailbox ----------
 type FolderRole = 'inbox' | 'sent' | 'drafts' | 'archive' | 'trash'
-type FolderInfo = { id: string; role: FolderRole | 'custom'; name: string; total: number; unread: number }
+type FolderInfo = {
+  id: string
+  role: FolderRole | 'custom'
+  name: string
+  total: number
+  unread: number
+}
 /** What a mailbox page lists: a standard folder, a custom folder, Starred, or one label. */
-type MailView = { kind: 'role'; role: FolderRole } | { kind: 'folder'; id: string } | { kind: 'starred' } | { kind: 'label'; name: string }
+type MailView =
+  | { kind: 'role'; role: FolderRole }
+  | { kind: 'folder'; id: string }
+  | { kind: 'starred' }
+  | { kind: 'label'; name: string }
 type MoveTarget = { folder: FolderRole } | { folder_id: string }
-type FilterRule = { id: string; field: 'from' | 'to' | 'subject'; value: string; action: 'move' | 'label' | 'star' | 'read'; target: string | null }
-const FOLDERS: { role: FolderRole; label: string; icon: string; empty: [string, string] }[] = [
-  { role: 'inbox', label: 'Inbox', icon: 'inbox', empty: ['Your inbox is clear', 'New mail for this address will appear here.'] },
-  { role: 'sent', label: 'Sent', icon: 'send', empty: ['Nothing sent yet', 'Messages you send appear here.'] },
-  { role: 'drafts', label: 'Drafts', icon: 'draft', empty: ['No drafts', 'Messages you start but don’t send are saved here.'] },
-  { role: 'archive', label: 'Archive', icon: 'archive', empty: ['Archive is empty', 'Archive mail to clear your inbox without deleting it.'] },
-  { role: 'trash', label: 'Trash', icon: 'trash', empty: ['Trash is empty', 'Deleted messages stay here until you delete them forever.'] },
+type FilterRule = {
+  id: string
+  field: 'from' | 'to' | 'subject'
+  value: string
+  action: 'move' | 'label' | 'star' | 'read'
+  target: string | null
+}
+const FOLDERS: {
+  role: FolderRole
+  label: string
+  icon: string
+  empty: [string, string]
+}[] = [
+  {
+    role: 'inbox',
+    label: 'Inbox',
+    icon: 'inbox',
+    empty: [
+      'Your inbox is clear',
+      'New mail for this address will appear here.',
+    ],
+  },
+  {
+    role: 'sent',
+    label: 'Sent',
+    icon: 'send',
+    empty: ['Nothing sent yet', 'Messages you send appear here.'],
+  },
+  {
+    role: 'drafts',
+    label: 'Drafts',
+    icon: 'draft',
+    empty: ['No drafts', 'Messages you start but don’t send are saved here.'],
+  },
+  {
+    role: 'archive',
+    label: 'Archive',
+    icon: 'archive',
+    empty: [
+      'Archive is empty',
+      'Archive mail to clear your inbox without deleting it.',
+    ],
+  },
+  {
+    role: 'trash',
+    label: 'Trash',
+    icon: 'trash',
+    empty: [
+      'Trash is empty',
+      'Deleted messages stay here until you delete them forever.',
+    ],
+  },
 ]
 const folderHash = (r: FolderRole) => (r === 'inbox' ? '#/' : `#/${r}`)
 const folderMeta = (r: FolderRole) => FOLDERS.find((f) => f.role === r)!
 
 /** Custom folders and labels, kept across navigation so the sidebar draws at once. */
-let org: { folders: FolderInfo[]; labels: string[] } = { folders: [], labels: [] }
+let org: { folders: FolderInfo[]; labels: string[] } = {
+  folders: [],
+  labels: [],
+}
 const customFolders = () => org.folders.filter((f) => f.role === 'custom')
-const viewHash = (v: MailView) => v.kind === 'role' ? folderHash(v.role) : v.kind === 'starred' ? '#/starred'
-  : v.kind === 'folder' ? `#/folder/${encodeURIComponent(v.id)}` : `#/label/${encodeURIComponent(v.name)}`
+const viewHash = (v: MailView) =>
+  v.kind === 'role'
+    ? folderHash(v.role)
+    : v.kind === 'starred'
+      ? '#/starred'
+      : v.kind === 'folder'
+        ? `#/folder/${encodeURIComponent(v.id)}`
+        : `#/label/${encodeURIComponent(v.name)}`
 /** Key for the list cache and for marking the current nav item. */
-const viewKey = (v: MailView) => v.kind === 'role' ? v.role : v.kind === 'starred' ? 'starred' : v.kind === 'folder' ? `folder:${v.id}` : `label:${v.name}`
-const viewParams = (v: MailView): Record<string, string> => v.kind === 'role' ? { folder: v.role } : v.kind === 'starred' ? { view: 'starred' }
-  : v.kind === 'folder' ? { folder_id: v.id } : { label: v.name }
-function viewMeta(v: MailView): { label: string; icon: string; empty: [string, string] } {
+const viewKey = (v: MailView) =>
+  v.kind === 'role'
+    ? v.role
+    : v.kind === 'starred'
+      ? 'starred'
+      : v.kind === 'folder'
+        ? `folder:${v.id}`
+        : `label:${v.name}`
+const viewParams = (v: MailView): Record<string, string> =>
+  v.kind === 'role'
+    ? { folder: v.role }
+    : v.kind === 'starred'
+      ? { view: 'starred' }
+      : v.kind === 'folder'
+        ? { folder_id: v.id }
+        : { label: v.name }
+function viewMeta(v: MailView): {
+  label: string
+  icon: string
+  empty: [string, string]
+} {
   switch (v.kind) {
-    case 'role': return folderMeta(v.role)
-    case 'starred': return { label: 'Starred', icon: 'star', empty: ['No starred mail', 'Star a message to find it here quickly.'] }
-    case 'folder': return { label: org.folders.find((f) => f.id === v.id)?.name ?? 'Folder', icon: 'folder', empty: ['This folder is empty', 'Move messages here to keep them together.'] }
-    case 'label': return { label: v.name, icon: 'tag', empty: ['No messages with this label', 'Open a message and choose Labels to add one.'] }
+    case 'role':
+      return folderMeta(v.role)
+    case 'starred':
+      return {
+        label: 'Starred',
+        icon: 'star',
+        empty: ['No starred mail', 'Star a message to find it here quickly.'],
+      }
+    case 'folder':
+      return {
+        label: org.folders.find((f) => f.id === v.id)?.name ?? 'Folder',
+        icon: 'folder',
+        empty: [
+          'This folder is empty',
+          'Move messages here to keep them together.',
+        ],
+      }
+    case 'label':
+      return {
+        label: v.name,
+        icon: 'tag',
+        empty: [
+          'No messages with this label',
+          'Open a message and choose Labels to add one.',
+        ],
+      }
   }
 }
 
 /** A mailbox linked to this login, as the list endpoint returns it. */
-type LinkedMailbox = { id: string; email_address: string; is_primary: boolean; unlocked: boolean; kind?: string; display_name?: string }
+type LinkedMailbox = {
+  id: string
+  email_address: string
+  is_primary: boolean
+  unlocked: boolean
+  kind?: string
+  display_name?: string
+}
 
 /** Signed-in account, kept while switching folders so each switch skips two requests. `is_admin` only decides whether the Admin nav link shows; the server gates the admin endpoints. `boxes` is every mailbox linked to this login, primary first; `mb` is the active one. */
-let account: { email: string; lifetime: number; mb: string; role: string; is_admin: boolean; boxes: LinkedMailbox[] } | null = null
+let account: {
+  email: string
+  lifetime: number
+  mb: string
+  role: string
+  is_admin: boolean
+  boxes: LinkedMailbox[]
+} | null = null
 /** One id per signed-in lifetime. A fresh sign-in, even of the same
  * account, gets a new id, so a session response captured before a
  * logout cannot land on the account that signed in after it. */
 let nextAccountLifetime = 1
 
 const sendErrors: Record<string, string> = {
-  external_sending_disabled: 'IRIS can only send to local addresses for now. Sending to other domains isn’t set up yet.',
-  too_many_sends: 'You’ve reached the sending limit (100 per hour). Try again later.',
+  external_sending_disabled:
+    'IRIS can only send to local addresses for now. Sending to other domains isn’t set up yet.',
+  too_many_sends:
+    'You’ve reached the sending limit (100 per hour). Try again later.',
   invalid_recipient: 'One of the addresses isn’t valid.',
   no_recipients: 'Add at least one recipient.',
   too_many_recipients: 'Too many recipients (50 max).',
-  invalid_attachment: 'One of the attachments isn’t valid — too large, too many, or a bad file name.',
+  invalid_attachment:
+    'One of the attachments isn’t valid — too large, too many, or a bad file name.',
   send_rejected: 'The mail server refused this message.',
-  mail_server_error: 'The mail server returned an unexpected response. Try again shortly.',
+  mail_server_error:
+    'The mail server returned an unexpected response. Try again shortly.',
   database_unavailable: 'IRIS is temporarily unavailable. Try again shortly.',
   network: errorText.network,
 }
 
 // ----- toast + confirm -----
-function toast(text: string, action?: { label: string; run: () => void }, ms?: number) {
+function toast(
+  text: string,
+  action?: { label: string; run: () => void },
+  ms?: number,
+) {
   document.querySelector('.toast')?.remove()
-  const t = h('div', { className: 'toast', role: 'status' }, h('span', {}, text))
-  if (action) t.append(h('button', { type: 'button', className: 'toast-action', onclick: () => { t.remove(); action.run() } }, action.label))
+  const t = h(
+    'div',
+    { className: 'toast', role: 'status' },
+    h('span', {}, text),
+  )
+  if (action)
+    t.append(
+      h(
+        'button',
+        {
+          type: 'button',
+          className: 'toast-action',
+          onclick: () => {
+            t.remove()
+            action.run()
+          },
+        },
+        action.label,
+      ),
+    )
   document.body.append(t)
   setTimeout(() => t.remove(), ms ?? (action ? 7000 : 4000))
 }
 
-function confirmDialog(title: string, text: string, confirmLabel: string): Promise<boolean> {
+function confirmDialog(
+  title: string,
+  text: string,
+  confirmLabel: string,
+): Promise<boolean> {
   return new Promise((resolve) => {
-    const ok = h('button', { type: 'button', className: 'btn btn-primary' }, h('span', { className: 'btn-label' }, confirmLabel))
-    const cancel = h('button', { type: 'button', className: 'btn btn-secondary' }, h('span', { className: 'btn-label' }, 'Cancel'))
-    const d = h('dialog', { className: 'confirm' }, h('h2', {}, title), h('p', { className: 'muted' }, text), h('div', { className: 'confirm-actions' }, cancel, ok)) as HTMLDialogElement
-    const done = (v: boolean) => { d.close(); d.remove(); resolve(v) }
+    const ok = h(
+      'button',
+      { type: 'button', className: 'btn btn-primary' },
+      h('span', { className: 'btn-label' }, confirmLabel),
+    )
+    const cancel = h(
+      'button',
+      { type: 'button', className: 'btn btn-secondary' },
+      h('span', { className: 'btn-label' }, 'Cancel'),
+    )
+    const d = h(
+      'dialog',
+      { className: 'confirm' },
+      h('h2', {}, title),
+      h('p', { className: 'muted' }, text),
+      h('div', { className: 'confirm-actions' }, cancel, ok),
+    ) as HTMLDialogElement
+    const done = (v: boolean) => {
+      d.close()
+      d.remove()
+      resolve(v)
+    }
     ok.onclick = () => done(true)
     cancel.onclick = () => done(false)
-    d.addEventListener('cancel', (e) => { e.preventDefault(); done(false) })
+    d.addEventListener('cancel', (e) => {
+      e.preventDefault()
+      done(false)
+    })
     document.body.append(d)
     d.showModal()
     cancel.focus()
@@ -888,17 +1909,63 @@ function confirmDialog(title: string, text: string, confirmLabel: string): Promi
 }
 
 /** Text-input dialog. `submit` returns an error to show, or null to close. Resolves true when submitted. */
-function promptDialog(o: { title: string; label: string; value?: string; confirm: string; hint?: string; type?: string; submit: (v: string) => Promise<string | null> }): Promise<boolean> {
+function promptDialog(o: {
+  title: string
+  label: string
+  value?: string
+  confirm: string
+  hint?: string
+  type?: string
+  submit: (v: string) => Promise<string | null>
+}): Promise<boolean> {
   return new Promise((resolve) => {
-    const input = h('input', { id: 'prompt-input', type: o.type ?? 'text', value: o.value ?? '', autocomplete: o.type === 'password' ? 'current-password' : 'off', spellcheck: false, 'aria-describedby': 'prompt-error' }) as HTMLInputElement
-    const err = h('p', { className: 'field-error', id: 'prompt-error', role: 'alert' })
-    const ok = h('button', { type: 'submit', className: 'btn btn-primary' }, h('span', { className: 'btn-label' }, o.confirm)) as HTMLButtonElement
-    const cancel = h('button', { type: 'button', className: 'btn btn-secondary' }, h('span', { className: 'btn-label' }, 'Cancel'))
-    const form = h('form', { className: 'prompt-form' },
-      h('div', { className: 'field' }, h('label', { htmlFor: 'prompt-input' }, o.label), input, ...(o.hint ? [h('p', { className: 'prompt-hint muted' }, o.hint)] : []), err),
-      h('div', { className: 'confirm-actions' }, cancel, ok))
-    const d = h('dialog', { className: 'confirm' }, h('h2', {}, o.title), form) as HTMLDialogElement
-    const done = (v: boolean) => { d.close(); d.remove(); resolve(v) }
+    const input = h('input', {
+      id: 'prompt-input',
+      type: o.type ?? 'text',
+      value: o.value ?? '',
+      autocomplete: o.type === 'password' ? 'current-password' : 'off',
+      spellcheck: false,
+      'aria-describedby': 'prompt-error',
+    }) as HTMLInputElement
+    const err = h('p', {
+      className: 'field-error',
+      id: 'prompt-error',
+      role: 'alert',
+    })
+    const ok = h(
+      'button',
+      { type: 'submit', className: 'btn btn-primary' },
+      h('span', { className: 'btn-label' }, o.confirm),
+    ) as HTMLButtonElement
+    const cancel = h(
+      'button',
+      { type: 'button', className: 'btn btn-secondary' },
+      h('span', { className: 'btn-label' }, 'Cancel'),
+    )
+    const form = h(
+      'form',
+      { className: 'prompt-form' },
+      h(
+        'div',
+        { className: 'field' },
+        h('label', { htmlFor: 'prompt-input' }, o.label),
+        input,
+        ...(o.hint ? [h('p', { className: 'prompt-hint muted' }, o.hint)] : []),
+        err,
+      ),
+      h('div', { className: 'confirm-actions' }, cancel, ok),
+    )
+    const d = h(
+      'dialog',
+      { className: 'confirm' },
+      h('h2', {}, o.title),
+      form,
+    ) as HTMLDialogElement
+    const done = (v: boolean) => {
+      d.close()
+      d.remove()
+      resolve(v)
+    }
     form.onsubmit = async (e) => {
       e.preventDefault()
       const restore = busy(ok, 'Saving…')
@@ -909,9 +1976,15 @@ function promptDialog(o: { title: string; label: string; value?: string; confirm
       input.setAttribute('aria-invalid', 'true')
       input.focus()
     }
-    input.oninput = () => { err.textContent = ''; input.removeAttribute('aria-invalid') }
+    input.oninput = () => {
+      err.textContent = ''
+      input.removeAttribute('aria-invalid')
+    }
     cancel.onclick = () => done(false)
-    d.addEventListener('cancel', (e) => { e.preventDefault(); done(false) })
+    d.addEventListener('cancel', (e) => {
+      e.preventDefault()
+      done(false)
+    })
     document.body.append(d)
     d.showModal()
     input.focus()
@@ -920,22 +1993,81 @@ function promptDialog(o: { title: string; label: string; value?: string; confirm
 }
 
 /** List of one-click choices (e.g. Move to). */
-function choiceDialog(title: string, items: { label: string; icon: string; run: () => void }[], extra?: { label: string; run: () => void }) {
+function choiceDialog(
+  title: string,
+  items: { label: string; icon: string; run: () => void }[],
+  extra?: { label: string; run: () => void },
+) {
   const d = h('dialog', { className: 'confirm' }) as HTMLDialogElement
-  const close = () => { if (d.open) d.close() }
-  const cancel = btn('btn btn-secondary', 'Cancel', undefined, { onclick: close })
-  d.append(h('h2', {}, title),
-    h('div', { className: 'choice-list' }, ...items.map((i) => h('button', { type: 'button', className: 'choice-item', onclick: () => { close(); i.run() } }, icon(i.icon, 'icon icon-sm'), h('span', {}, i.label)))),
-    h('div', { className: 'confirm-actions' }, ...(extra ? [btn('btn btn-ghost', extra.label, 'plus', { onclick: () => { close(); extra.run() } })] : []), cancel))
+  const close = () => {
+    if (d.open) d.close()
+  }
+  const cancel = btn('btn btn-secondary', 'Cancel', undefined, {
+    onclick: close,
+  })
+  d.append(
+    h('h2', {}, title),
+    h(
+      'div',
+      { className: 'choice-list' },
+      ...items.map((i) =>
+        h(
+          'button',
+          {
+            type: 'button',
+            className: 'choice-item',
+            onclick: () => {
+              close()
+              i.run()
+            },
+          },
+          icon(i.icon, 'icon icon-sm'),
+          h('span', {}, i.label),
+        ),
+      ),
+    ),
+    h(
+      'div',
+      { className: 'confirm-actions' },
+      ...(extra
+        ? [
+            btn('btn btn-ghost', extra.label, 'plus', {
+              onclick: () => {
+                close()
+                extra.run()
+              },
+            }),
+          ]
+        : []),
+      cancel,
+    ),
+  )
   d.addEventListener('close', () => d.remove())
   document.body.append(d)
   d.showModal()
-  ;(d.querySelector('.choice-item') as HTMLElement | null ?? cancel).focus()
+  ;((d.querySelector('.choice-item') as HTMLElement | null) ?? cancel).focus()
 }
 
 // ----- composer -----
-type ComposeAttachmentIn = { name: string; content_type: string; data: string; size: number }
-type ComposeDraft = { draftId?: string; to?: string[]; cc?: string[]; bcc?: string[]; subject?: string; text?: string; html?: string; inReplyTo?: string | null; references?: string[]; title?: string; attachments?: ComposeAttachmentIn[] }
+type ComposeAttachmentIn = {
+  name: string
+  content_type: string
+  data: string
+  size: number
+}
+type ComposeDraft = {
+  draftId?: string
+  to?: string[]
+  cc?: string[]
+  bcc?: string[]
+  subject?: string
+  text?: string
+  html?: string
+  inReplyTo?: string | null
+  references?: string[]
+  title?: string
+  attachments?: ComposeAttachmentIn[]
+}
 const MAX_COMPOSE_FILES = 5
 const MAX_COMPOSE_FILE_BYTES = 5_000_000
 const MAX_COMPOSE_TOTAL_BYTES = 10_000_000
@@ -946,26 +2078,40 @@ function bufToBase64(buf: ArrayBuffer): string {
   const bytes = new Uint8Array(buf)
   let s = ''
   const CHUNK = 0x8000
-  for (let i = 0; i < bytes.length; i += CHUNK) s += String.fromCharCode(...bytes.subarray(i, i + CHUNK))
+  for (let i = 0; i < bytes.length; i += CHUNK)
+    s += String.fromCharCode(...bytes.subarray(i, i + CHUNK))
   return btoa(s)
 }
-const emailOf = (a: string) => (a.match(/<([^>]+)>/)?.[1] ?? a).trim().toLowerCase()
-const ADDRESS = /^[^\s@<>(),;:"[\]\\]+@[^\s@<>(),;:"[\]\\]+\.[^\s@<>(),;:"[\]\\]+$/
-const splitAddrs = (v: string) => v.split(/[,;\s]+/).map((x) => x.trim()).filter(Boolean)
+const emailOf = (a: string) =>
+  (a.match(/<([^>]+)>/)?.[1] ?? a).trim().toLowerCase()
+const ADDRESS =
+  /^[^\s@<>(),;:"[\]\\]+@[^\s@<>(),;:"[\]\\]+\.[^\s@<>(),;:"[\]\\]+$/
+const splitAddrs = (v: string) =>
+  v
+    .split(/[,;\s]+/)
+    .map((x) => x.trim())
+    .filter(Boolean)
 const uniq = (xs: string[]) => [...new Set(xs)]
 
 function htmlToText(html: string) {
   // Parsing into an inert document never runs scripts; only text is read back.
   const doc = new DOMParser().parseFromString(html, 'text/html')
   doc.querySelectorAll('br').forEach((b) => b.replaceWith('\n'))
-  doc.querySelectorAll('p, div, li, tr, h1, h2, h3').forEach((b) => b.append('\n'))
+  doc
+    .querySelectorAll('p, div, li, tr, h1, h2, h3')
+    .forEach((b) => b.append('\n'))
   return (doc.body.textContent ?? '').replace(/\n{3,}/g, '\n\n').trim()
 }
-const plainBody = (d: Detail) => (d.text_body ?? htmlToText(d.html_body ?? '')).trim()
+const plainBody = (d: Detail) =>
+  (d.text_body ?? htmlToText(d.html_body ?? '')).trim()
 
 /** Plain text as simple HTML: escaped, one `<br>` per line break. */
 function textToHtml(text: string) {
-  return text.replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;').replace(/\n/g, '<br>')
+  return text
+    .replace(/&/g, '&amp;')
+    .replace(/</g, '&lt;')
+    .replace(/>/g, '&gt;')
+    .replace(/\n/g, '<br>')
 }
 
 type Signature = { text: string; html: string }
@@ -977,7 +2123,9 @@ async function loadSignature(base: string): Promise<Signature> {
     const sig = await api<Signature>(`${base}/signature`)
     signatureCache.set(base, sig)
     return sig
-  } catch { return { text: '', html: '' } }
+  } catch {
+    return { text: '', html: '' }
+  }
 }
 
 const normWs = (s: string) => s.replace(/\s+/g, ' ').trim()
@@ -1004,44 +2152,89 @@ function withSignature(text: string, sig: string): string {
  * before it is stored or sent. Pastes land as plain text, so formatted
  * content from elsewhere cannot smuggle in styles or tracking pixels. */
 function makeRichEditor(initialHtml: string, onInput: () => void) {
-  const ed = h('div', { className: 'compose-rich', contentEditable: 'true', ariaLabel: 'Message', spellcheck: true }) as HTMLDivElement
+  const ed = h('div', {
+    className: 'compose-rich',
+    contentEditable: 'true',
+    ariaLabel: 'Message',
+    spellcheck: true,
+  }) as HTMLDivElement
   ed.innerHTML = initialHtml
   ed.addEventListener('input', onInput)
   ed.addEventListener('paste', (e) => {
     e.preventDefault()
-    document.execCommand('insertText', false, e.clipboardData?.getData('text/plain') ?? '')
+    document.execCommand(
+      'insertText',
+      false,
+      e.clipboardData?.getData('text/plain') ?? '',
+    )
   })
   const tool = (label: string, cmd: string, arg?: string) => {
-    const b = h('button', { type: 'button', className: 'btn btn-ghost btn-sm rich-tool' }, label) as HTMLButtonElement
-    b.onclick = (e) => { e.preventDefault(); ed.focus(); document.execCommand(cmd, false, arg); onInput() }
+    const b = h(
+      'button',
+      { type: 'button', className: 'btn btn-ghost btn-sm rich-tool' },
+      label,
+    ) as HTMLButtonElement
+    b.onclick = (e) => {
+      e.preventDefault()
+      ed.focus()
+      document.execCommand(cmd, false, arg)
+      onInput()
+    }
     return b
   }
-  const link = h('button', { type: 'button', className: 'btn btn-ghost btn-sm rich-tool' }, 'Link') as HTMLButtonElement
+  const link = h(
+    'button',
+    { type: 'button', className: 'btn btn-ghost btn-sm rich-tool' },
+    'Link',
+  ) as HTMLButtonElement
   link.onclick = async () => {
     ed.focus()
     await promptDialog({
-      title: 'Add link', label: 'Link address', confirm: 'Add link', hint: 'A web address or email address.',
+      title: 'Add link',
+      label: 'Link address',
+      confirm: 'Add link',
+      hint: 'A web address or email address.',
       submit: async (v) => {
         const url = v.trim()
-        if (!/^(https?:\/\/|mailto:)/i.test(url)) return 'Use a web address starting with http:// or https://, or a mailto: address.'
+        if (!/^(https?:\/\/|mailto:)/i.test(url))
+          return 'Use a web address starting with http:// or https://, or a mailto: address.'
         document.execCommand('createLink', false, url)
         onInput()
         return null
       },
     })
   }
-  const toolbar = h('div', { className: 'rich-toolbar', role: 'toolbar', ariaLabel: 'Formatting' },
-    tool('Bold', 'bold'), tool('Italic', 'italic'), tool('Underline', 'underline'), link,
-    tool('Bullets', 'insertUnorderedList'), tool('Numbered', 'insertOrderedList'))
+  const toolbar = h(
+    'div',
+    { className: 'rich-toolbar', role: 'toolbar', ariaLabel: 'Formatting' },
+    tool('Bold', 'bold'),
+    tool('Italic', 'italic'),
+    tool('Underline', 'underline'),
+    link,
+    tool('Bullets', 'insertUnorderedList'),
+    tool('Numbered', 'insertOrderedList'),
+  )
   const wrap = h('div', { className: 'rich-wrap' }, toolbar, ed)
-  return { wrap, el: ed, getHtml: () => ed.innerHTML, setHtml: (html: string) => { ed.innerHTML = html } }
+  return {
+    wrap,
+    el: ed,
+    getHtml: () => ed.innerHTML,
+    setHtml: (html: string) => {
+      ed.innerHTML = html
+    },
+  }
 }
 
-function replyDraft(d: Detail, kind: 'reply' | 'all' | 'forward', me: string): ComposeDraft {
+function replyDraft(
+  d: Detail,
+  kind: 'reply' | 'all' | 'forward',
+  me: string,
+): ComposeDraft {
   const subject = d.subject || ''
   if (kind === 'forward') {
     return {
-      title: 'Forward', subject: /^fwd?:/i.test(subject) ? subject : `Fwd: ${subject}`,
+      title: 'Forward',
+      subject: /^fwd?:/i.test(subject) ? subject : `Fwd: ${subject}`,
       text: `\n\n---------- Forwarded message ----------\nFrom: ${d.from}\nDate: ${fmtDate(d.received_at)}\nSubject: ${subject}\nTo: ${d.to.join(', ')}\n\n${plainBody(d)}`,
     }
   }
@@ -1050,32 +2243,57 @@ function replyDraft(d: Detail, kind: 'reply' | 'all' | 'forward', me: string): C
   let cc: string[] = []
   if (kind === 'all') {
     to = uniq([...to, ...d.to.map(emailOf)]).filter((a) => a !== me)
-    cc = uniq((d.cc ?? []).map(emailOf)).filter((a) => a !== me && !to.includes(a))
+    cc = uniq((d.cc ?? []).map(emailOf)).filter(
+      (a) => a !== me && !to.includes(a),
+    )
   }
-  const quoted = plainBody(d).split('\n').map((l) => `> ${l}`).join('\n')
+  const quoted = plainBody(d)
+    .split('\n')
+    .map((l) => `> ${l}`)
+    .join('\n')
   return {
-    title: kind === 'all' ? 'Reply all' : 'Reply', to, cc,
+    title: kind === 'all' ? 'Reply all' : 'Reply',
+    to,
+    cc,
     subject: /^re:/i.test(subject) ? subject : `Re: ${subject}`,
     text: `\n\nOn ${fmtDate(d.received_at)}, ${d.from} wrote:\n${quoted}`,
-    inReplyTo: d.message_id, references: [...(d.references ?? []), ...(d.message_id ? [d.message_id] : [])],
+    inReplyTo: d.message_id,
+    references: [
+      ...(d.references ?? []),
+      ...(d.message_id ? [d.message_id] : []),
+    ],
   }
 }
 
 let closeComposer: (() => Promise<void>) | null = null
 
 /** Contact autocomplete for one recipient field. Typing suggests matching
- * contacts below the field; Arrow keys move, Enter or Tab picks, Escape
- * closes. Picking replaces the address being typed, never the whole field. */
-function attachContactSuggest(f: { el: HTMLInputElement; row: HTMLDivElement }, onPick: () => void) {
+ * contacts below the field; Arrow keys move, Enter picks the
+ * highlighted one, tap picks directly, Escape closes. Tab moves fields.
+ * Picking replaces the address being typed, never the whole field. */
+function attachContactSuggest(
+  f: { el: HTMLInputElement; row: HTMLDivElement },
+  onPick: () => void,
+) {
   // The browser's own email completion would fight this dropdown.
   f.el.setAttribute('autocomplete', 'off')
-  const box = h('div', { className: 'compose-suggest', role: 'listbox', hidden: true })
+  const box = h('div', {
+    className: 'compose-suggest',
+    role: 'listbox',
+    hidden: true,
+  })
   f.row.append(box)
   let items: Contact[] = []
   let active = -1
   let seq = 0
   let timer = 0
-  const close = () => { seq++; clearTimeout(timer); box.hidden = true; items = []; active = -1 }
+  const close = () => {
+    seq++
+    clearTimeout(timer)
+    box.hidden = true
+    items = []
+    active = -1
+  }
   // The address being typed: the comma/semicolon-separated token around the caret.
   const token = () => {
     const v = f.el.value
@@ -1090,14 +2308,27 @@ function attachContactSuggest(f: { el: HTMLInputElement; row: HTMLDivElement }, 
     return { text: v.slice(start, end).trim(), start, end }
   }
   const render = () => {
-    box.replaceChildren(...items.map((c, i) => {
-      const b = h('button', { type: 'button', className: 'suggest-item', role: 'option', 'aria-selected': String(i === active) },
-        h('span', { className: 'suggest-name' }, c.name),
-        h('span', { className: 'suggest-email' }, c.email))
-      // mousedown (not click) so the input never blurs before the pick lands.
-      b.addEventListener('mousedown', (e) => { e.preventDefault(); pick(i) })
-      return b
-    }))
+    box.replaceChildren(
+      ...items.map((c, i) => {
+        const b = h(
+          'button',
+          {
+            type: 'button',
+            className: 'suggest-item',
+            role: 'option',
+            'aria-selected': String(i === active),
+          },
+          h('span', { className: 'suggest-name' }, c.name),
+          h('span', { className: 'suggest-email' }, c.email),
+        )
+        // mousedown (not click) so the input never blurs before the pick lands.
+        b.addEventListener('mousedown', (e) => {
+          e.preventDefault()
+          pick(i)
+        })
+        return b
+      }),
+    )
     box.hidden = !items.length
   }
   const pick = (i: number) => {
@@ -1115,31 +2346,53 @@ function attachContactSuggest(f: { el: HTMLInputElement; row: HTMLDivElement }, 
   }
   f.el.addEventListener('input', () => {
     clearTimeout(timer)
-    if (token().text.length < 1) { close(); return }
+    if (token().text.length < 1) {
+      close()
+      return
+    }
     const my = ++seq
     timer = window.setTimeout(async () => {
       try {
         const q = encodeURIComponent(token().text)
         const [mine, company] = await Promise.all([
-          api<{ contacts: Contact[] }>(`/api/v1/contacts?q=${q}&limit=8`).catch(() => ({ contacts: [] as Contact[] })),
-          api<{ people: { name: string; email: string }[] }>(`/api/v1/directory?q=${q}&limit=8`).catch(() => ({ people: [] as { name: string; email: string }[] })),
+          api<{ contacts: Contact[] }>(`/api/v1/contacts?q=${q}&limit=8`).catch(
+            () => ({ contacts: [] as Contact[] }),
+          ),
+          api<{ people: { name: string; email: string }[] }>(
+            `/api/v1/directory?q=${q}&limit=8`,
+          ).catch(() => ({ people: [] as { name: string; email: string }[] })),
         ])
         if (my !== seq) return
         const seen = new Set<string>()
-        items = [...mine.contacts, ...company.people.map((person) => ({ id: person.email, ...person }))]
-          .filter((c) => !seen.has(c.email.toLowerCase()) && seen.add(c.email.toLowerCase()))
+        items = [
+          ...mine.contacts,
+          ...company.people.map((person) => ({ id: person.email, ...person })),
+        ]
+          .filter(
+            (c) =>
+              !seen.has(c.email.toLowerCase()) &&
+              seen.add(c.email.toLowerCase()),
+          )
           .slice(0, 8)
         // A complete typed address is detected at once, no Enter needed:
         // it becomes the first suggestion when nothing matches it exactly.
         const typed = token().text.toLowerCase()
-        if (ADDRESS.test(typed) && !items.some((c) => c.email.toLowerCase() === typed)) {
-          items = [{ id: typed, name: 'Use this address', email: typed }, ...items].slice(0, 8)
+        if (
+          ADDRESS.test(typed) &&
+          !items.some((c) => c.email.toLowerCase() === typed)
+        ) {
+          items = [
+            { id: typed, name: 'Use this address', email: typed },
+            ...items,
+          ].slice(0, 8)
         }
         // Nothing is preselected: Tab must move fields, never pick a
         // recipient the user only half-typed. Tap or arrow keys choose.
         active = -1
         render()
-      } catch { if (my === seq) close() }
+      } catch {
+        if (my === seq) close()
+      }
     }, 120)
   })
   f.el.addEventListener('keydown', (e) => {
@@ -1147,7 +2400,10 @@ function attachContactSuggest(f: { el: HTMLInputElement; row: HTMLDivElement }, 
       // Space after a complete address commits it, Gmail style.
       e.preventDefault()
       const { end } = token()
-      f.el.value = f.el.value.slice(0, end) + ', ' + f.el.value.slice(end).replace(/^[,;\s]*/, '')
+      f.el.value =
+        f.el.value.slice(0, end) +
+        ', ' +
+        f.el.value.slice(end).replace(/^[,;\s]*/, '')
       const caret = end + 2
       f.el.setSelectionRange(caret, caret)
       close()
@@ -1157,13 +2413,21 @@ function attachContactSuggest(f: { el: HTMLInputElement; row: HTMLDivElement }, 
     if (box.hidden) return
     if (e.key === 'ArrowDown' || e.key === 'ArrowUp') {
       e.preventDefault()
-      active = e.key === 'ArrowDown' ? (active + 1) % items.length : (active - 1 + items.length) % items.length
+      active =
+        e.key === 'ArrowDown'
+          ? (active + 1) % items.length
+          : (active - 1 + items.length) % items.length
       render()
     } else if (e.key === 'Enter' || e.key === 'Tab') {
-      if (active >= 0) { e.preventDefault(); pick(active) }
+      if (active >= 0) {
+        e.preventDefault()
+        pick(active)
+      }
     } else if (e.key === 'Escape') {
       // Stop here so the composer's own Escape handler does not close the panel.
-      e.preventDefault(); e.stopPropagation(); close()
+      e.preventDefault()
+      e.stopPropagation()
+      close()
     }
   })
   f.el.addEventListener('blur', () => {
@@ -1173,7 +2437,12 @@ function attachContactSuggest(f: { el: HTMLInputElement; row: HTMLDivElement }, 
   })
 }
 
-async function openComposer(base: string, d: ComposeDraft, onChange: () => void, onDiscard?: (id: string) => void) {
+async function openComposer(
+  base: string,
+  d: ComposeDraft,
+  onChange: () => void,
+  onDiscard?: (id: string) => void,
+) {
   if (closeComposer) await closeComposer()
   let draftId = d.draftId
   let dirty = false
@@ -1186,7 +2455,9 @@ async function openComposer(base: string, d: ComposeDraft, onChange: () => void,
   // opening the composer; the cache makes later opens instant.
   const sig = await Promise.race([
     loadSignature(base),
-    new Promise<Signature>((r) => setTimeout(() => r({ text: '', html: '' }), 1500)),
+    new Promise<Signature>((r) =>
+      setTimeout(() => r({ text: '', html: '' }), 1500),
+    ),
   ])
   // Plain text stays the default: HTML mode opens only for a draft that
   // already holds HTML. Switching modes converts the body in place.
@@ -1198,27 +2469,73 @@ async function openComposer(base: string, d: ComposeDraft, onChange: () => void,
   if (sigInserted) initialHtml = initialHtml.replace('-- <br>', '<hr>')
 
   const input = (id: string, label: string, value: string, type = 'text') => {
-    const el = h('input', { id, type, value, autocomplete: type === 'email' ? 'email' : 'off', spellcheck: type !== 'email' }) as HTMLInputElement
-    if (type === 'email') { el.type = 'text'; el.inputMode = 'email'; el.setAttribute('autocapitalize', 'off') }
+    const el = h('input', {
+      id,
+      type,
+      value,
+      autocomplete: type === 'email' ? 'email' : 'off',
+      spellcheck: type !== 'email',
+    }) as HTMLInputElement
+    if (type === 'email') {
+      el.type = 'text'
+      el.inputMode = 'email'
+      el.setAttribute('autocapitalize', 'off')
+    }
     const err = h('p', { className: 'field-error', id: `${id}-error` })
     el.setAttribute('aria-describedby', err.id)
-    const row = h('div', { className: 'compose-row' }, h('label', { htmlFor: id }, label), el)
-    return { el, row, err, set: (m: string) => { err.textContent = m; if (m) el.setAttribute('aria-invalid', 'true'); else el.removeAttribute('aria-invalid') } }
+    const row = h(
+      'div',
+      { className: 'compose-row' },
+      h('label', { htmlFor: id }, label),
+      el,
+    )
+    return {
+      el,
+      row,
+      err,
+      set: (m: string) => {
+        err.textContent = m
+        if (m) el.setAttribute('aria-invalid', 'true')
+        else el.removeAttribute('aria-invalid')
+      },
+    }
   }
   const to = input('c-to', 'To', (d.to ?? []).join(', '), 'email')
   const cc = input('c-cc', 'Cc', (d.cc ?? []).join(', '), 'email')
   const bcc = input('c-bcc', 'Bcc', (d.bcc ?? []).join(', '), 'email')
   const subject = input('c-subject', 'Subject', d.subject ?? '')
-  const body = h('textarea', { className: 'compose-body', ariaLabel: 'Message', value: initialText, placeholder: 'Write your message…' }) as HTMLTextAreaElement
+  const body = h('textarea', {
+    className: 'compose-body',
+    ariaLabel: 'Message',
+    value: initialText,
+    placeholder: 'Write your message…',
+  }) as HTMLTextAreaElement
   const rich = makeRichEditor(initialHtml, () => changed())
-  const plainBtn = h('button', { type: 'button', className: 'btn btn-ghost btn-sm', 'aria-pressed': String(!htmlMode) }, 'Plain') as HTMLButtonElement
-  const richBtn = h('button', { type: 'button', className: 'btn btn-ghost btn-sm', 'aria-pressed': String(htmlMode) }, 'Rich') as HTMLButtonElement
+  const plainBtn = h(
+    'button',
+    {
+      type: 'button',
+      className: 'btn btn-ghost btn-sm',
+      'aria-pressed': String(!htmlMode),
+    },
+    'Plain',
+  ) as HTMLButtonElement
+  const richBtn = h(
+    'button',
+    {
+      type: 'button',
+      className: 'btn btn-ghost btn-sm',
+      'aria-pressed': String(htmlMode),
+    },
+    'Rich',
+  ) as HTMLButtonElement
   const setMode = (richMode: boolean) => {
     if (richMode === htmlMode) return
     htmlMode = richMode
     if (richMode) {
       let html = textToHtml(body.value)
-      if (sig.text.trim() && normWs(body.value).includes(normWs(sig.text))) html = html.replace('-- <br>', '<hr>')
+      if (sig.text.trim() && normWs(body.value).includes(normWs(sig.text)))
+        html = html.replace('-- <br>', '<hr>')
       rich.setHtml(html)
     } else {
       body.value = htmlToText(rich.getHtml())
@@ -1231,13 +2548,26 @@ async function openComposer(base: string, d: ComposeDraft, onChange: () => void,
   }
   plainBtn.onclick = () => setMode(false)
   richBtn.onclick = () => setMode(true)
-  const modeRow = h('div', { className: 'compose-mode', role: 'group', ariaLabel: 'Message format' }, plainBtn, richBtn)
+  const modeRow = h(
+    'div',
+    { className: 'compose-mode', role: 'group', ariaLabel: 'Message format' },
+    plainBtn,
+    richBtn,
+  )
   body.hidden = htmlMode
   rich.wrap.hidden = !htmlMode
   const showCc = !!(d.cc?.length || d.bcc?.length)
   cc.row.hidden = bcc.row.hidden = !showCc
-  const ccToggle = h('button', { type: 'button', className: 'linklike cc-toggle', hidden: showCc }, 'Cc / Bcc')
-  ccToggle.onclick = () => { cc.row.hidden = bcc.row.hidden = false; ccToggle.hidden = true; cc.el.focus() }
+  const ccToggle = h(
+    'button',
+    { type: 'button', className: 'linklike cc-toggle', hidden: showCc },
+    'Cc / Bcc',
+  )
+  ccToggle.onclick = () => {
+    cc.row.hidden = bcc.row.hidden = false
+    ccToggle.hidden = true
+    cc.el.focus()
+  }
   to.row.append(ccToggle)
 
   // Attachments: kept in memory as base64 (same shape the API validates),
@@ -1245,14 +2575,49 @@ async function openComposer(base: string, d: ComposeDraft, onChange: () => void,
   // inside its label so the whole button opens the picker.
   const atts: ComposeAttachmentIn[] = [...(d.attachments ?? [])]
   const attachList = h('div', { className: 'compose-attach-list' })
-  const fileInput = h('input', { type: 'file', multiple: true, ariaLabel: 'Choose files to attach' }) as HTMLInputElement
-  const attachBtn = h('label', { className: 'btn btn-secondary btn-sm' }, 'Attach files', fileInput)
-  const attachBox = h('div', { className: 'compose-attach' }, attachBtn, attachList)
+  const fileInput = h('input', {
+    type: 'file',
+    multiple: true,
+    ariaLabel: 'Choose files to attach',
+  }) as HTMLInputElement
+  const attachBtn = h(
+    'label',
+    { className: 'btn btn-secondary btn-sm' },
+    'Attach files',
+    fileInput,
+  )
+  const attachBox = h(
+    'div',
+    { className: 'compose-attach' },
+    attachBtn,
+    attachList,
+  )
   const renderAtts = () => {
-    attachList.replaceChildren(...atts.map((a, i) => h('div', { className: 'attach-row' },
-      h('div', { className: 'attach-meta' }, h('strong', {}, a.name), h('span', {}, `${a.content_type} · ${fmtBytes(a.size)}`)),
-      h('div', { className: 'attach-actions' },
-        btn('btn btn-ghost btn-sm', 'Remove', undefined, { onclick: () => { atts.splice(i, 1); renderAtts(); changed() } })))))
+    attachList.replaceChildren(
+      ...atts.map((a, i) =>
+        h(
+          'div',
+          { className: 'attach-row' },
+          h(
+            'div',
+            { className: 'attach-meta' },
+            h('strong', {}, a.name),
+            h('span', {}, `${a.content_type} · ${fmtBytes(a.size)}`),
+          ),
+          h(
+            'div',
+            { className: 'attach-actions' },
+            btn('btn btn-ghost btn-sm', 'Remove', undefined, {
+              onclick: () => {
+                atts.splice(i, 1)
+                renderAtts()
+                changed()
+              },
+            }),
+          ),
+        ),
+      ),
+    )
   }
   renderAtts()
   fileInput.onchange = async () => {
@@ -1263,15 +2628,24 @@ async function openComposer(base: string, d: ComposeDraft, onChange: () => void,
     let used = atts.reduce((n, a) => n + a.size, 0)
     for (const f of files) {
       if (atts.length >= MAX_COMPOSE_FILES) {
-        error.replaceChildren(icon('alert'), h('span', {}, `At most ${MAX_COMPOSE_FILES} attachments.`))
+        error.replaceChildren(
+          icon('alert'),
+          h('span', {}, `At most ${MAX_COMPOSE_FILES} attachments.`),
+        )
         break
       }
       if (f.size > MAX_COMPOSE_FILE_BYTES) {
-        error.replaceChildren(icon('alert'), h('span', {}, `“${f.name}” is over the 5 MB limit.`))
+        error.replaceChildren(
+          icon('alert'),
+          h('span', {}, `“${f.name}” is over the 5 MB limit.`),
+        )
         continue
       }
       if (used + f.size > MAX_COMPOSE_TOTAL_BYTES) {
-        error.replaceChildren(icon('alert'), h('span', {}, 'Attachments total over the 10 MB limit.'))
+        error.replaceChildren(
+          icon('alert'),
+          h('span', {}, 'Attachments total over the 10 MB limit.'),
+        )
         continue
       }
       const data = await new Promise<string>((resolve) => {
@@ -1281,67 +2655,157 @@ async function openComposer(base: string, d: ComposeDraft, onChange: () => void,
         r.readAsDataURL(f)
       })
       if (!data) {
-        error.replaceChildren(icon('alert'), h('span', {}, `Could not read “${f.name}”.`))
+        error.replaceChildren(
+          icon('alert'),
+          h('span', {}, `Could not read “${f.name}”.`),
+        )
         continue
       }
-      atts.push({ name: f.name, content_type: f.type || 'application/octet-stream', data, size: f.size })
+      atts.push({
+        name: f.name,
+        content_type: f.type || 'application/octet-stream',
+        data,
+        size: f.size,
+      })
       used += f.size
     }
     renderAtts()
     changed()
   }
 
-  const status = h('span', { className: 'compose-status', 'aria-live': 'polite' })
+  const status = h('span', {
+    className: 'compose-status',
+    'aria-live': 'polite',
+  })
   const error = h('div', { className: 'form-error', role: 'alert' })
   // With several mailboxes linked, say which one this sends from. With
   // one mailbox the composer reads exactly as before.
-  const fromLine = (account?.boxes.length ?? 0) > 1
-    ? h('p', { className: 'compose-from' }, `From: ${activeBox()?.email_address ?? account?.email ?? ''}`)
-    : null
-  const send = h('button', { type: 'button', className: 'btn btn-primary' }, icon('send'), h('span', { className: 'btn-label' }, 'Send')) as HTMLButtonElement
+  const fromLine =
+    (account?.boxes.length ?? 0) > 1
+      ? h(
+          'p',
+          { className: 'compose-from' },
+          `From: ${activeBox()?.email_address ?? account?.email ?? ''}`,
+        )
+      : null
+  const send = h(
+    'button',
+    { type: 'button', className: 'btn btn-primary' },
+    icon('send'),
+    h('span', { className: 'btn-label' }, 'Send'),
+  ) as HTMLButtonElement
   const discard = btn('btn btn-ghost btn-icon-sm', 'Discard draft', 'trash')
-  const closeBtn = btn('btn btn-ghost btn-icon-sm', 'Close (saves draft)', 'close')
-  const panel = h('section', { className: 'composer', role: 'dialog', ariaLabel: d.title ?? 'New message' },
-    h('header', { className: 'composer-head' }, h('h2', {}, d.title ?? 'New message'), status, closeBtn),
-    h('div', { className: 'composer-fields' }, ...(fromLine ? [fromLine] : []), to.row, to.err, cc.row, cc.err, bcc.row, bcc.err, subject.row),
+  const closeBtn = btn(
+    'btn btn-ghost btn-icon-sm',
+    'Close (saves draft)',
+    'close',
+  )
+  const panel = h(
+    'section',
+    {
+      className: 'composer',
+      role: 'dialog',
+      ariaLabel: d.title ?? 'New message',
+    },
+    h(
+      'header',
+      { className: 'composer-head' },
+      h('h2', {}, d.title ?? 'New message'),
+      status,
+      closeBtn,
+    ),
+    h(
+      'div',
+      { className: 'composer-fields' },
+      ...(fromLine ? [fromLine] : []),
+      to.row,
+      to.err,
+      cc.row,
+      cc.err,
+      bcc.row,
+      bcc.err,
+      subject.row,
+    ),
     attachBox,
     modeRow,
     rich.wrap,
     body,
     error,
-    h('footer', { className: 'composer-foot' }, send, h('span', { className: 'compose-hint' }, 'Ctrl + Enter to send'), discard))
+    h(
+      'footer',
+      { className: 'composer-foot' },
+      send,
+      h('span', { className: 'compose-hint' }, 'Ctrl + Enter to send'),
+      discard,
+    ),
+  )
 
   /** The body text in the current mode: the editor HTML rendered as
    * plain text, or the textarea value. */
   const currentText = () => (htmlMode ? htmlToText(rich.getHtml()) : body.value)
   const payload = () => {
     const p = {
-      to: splitAddrs(to.el.value), cc: splitAddrs(cc.el.value), bcc: splitAddrs(bcc.el.value),
-      subject: subject.el.value.replace(/[\r\n]+/g, ' '), text: currentText(),
-      in_reply_to: d.inReplyTo ?? null, references: d.references ?? [], draft_id: draftId ?? null,
-      attachments: atts.map(({ name, content_type, data }) => ({ name, content_type, data })),
+      to: splitAddrs(to.el.value),
+      cc: splitAddrs(cc.el.value),
+      bcc: splitAddrs(bcc.el.value),
+      subject: subject.el.value.replace(/[\r\n]+/g, ' '),
+      text: currentText(),
+      in_reply_to: d.inReplyTo ?? null,
+      references: d.references ?? [],
+      draft_id: draftId ?? null,
+      attachments: atts.map(({ name, content_type, data }) => ({
+        name,
+        content_type,
+        data,
+      })),
     }
     return htmlMode ? { ...p, html: rich.getHtml() } : p
   }
-  const isEmpty = () => !to.el.value.trim() && !cc.el.value.trim() && !bcc.el.value.trim() && !subject.el.value.trim() && !currentText().trim() && !atts.length
+  const isEmpty = () =>
+    !to.el.value.trim() &&
+    !cc.el.value.trim() &&
+    !bcc.el.value.trim() &&
+    !subject.el.value.trim() &&
+    !currentText().trim() &&
+    !atts.length
 
   const save = async () => {
     clearTimeout(timer)
     if (saving) await saving
-    if (!dirty || closed && isEmpty()) return
+    if (!dirty || (closed && isEmpty())) return
     // Drafts may hold half-typed addresses; keep only valid ones so the save never fails.
     const p = payload()
-    for (const k of ['to', 'cc', 'bcc'] as const) p[k] = p[k].filter((a) => ADDRESS.test(a))
+    for (const k of ['to', 'cc', 'bcc'] as const)
+      p[k] = p[k].filter((a) => ADDRESS.test(a))
     dirty = false
     status.textContent = 'Saving…'
-    saving = api<{ id: string }>(`${base}/drafts`, { method: 'POST', body: JSON.stringify(p) })
-      .then((r) => { draftId = r.id; status.textContent = `Saved ${fmtTime(new Date())}`; onChange() })
-      .catch(() => { dirty = true; status.textContent = 'Not saved' })
-      .finally(() => { saving = null })
+    saving = api<{ id: string }>(`${base}/drafts`, {
+      method: 'POST',
+      body: JSON.stringify(p),
+    })
+      .then((r) => {
+        draftId = r.id
+        status.textContent = `Saved ${fmtTime(new Date())}`
+        onChange()
+      })
+      .catch(() => {
+        dirty = true
+        status.textContent = 'Not saved'
+      })
+      .finally(() => {
+        saving = null
+      })
     await saving
   }
-  const changed = () => { dirty = true; status.textContent = ''; clearTimeout(timer); timer = window.setTimeout(save, 2500) }
-  ;[to.el, cc.el, bcc.el, subject.el, body].forEach((el) => el.addEventListener('input', changed))
+  const changed = () => {
+    dirty = true
+    status.textContent = ''
+    clearTimeout(timer)
+    timer = window.setTimeout(save, 2500)
+  }
+  ;[to.el, cc.el, bcc.el, subject.el, body].forEach((el) =>
+    el.addEventListener('input', changed),
+  )
   ;[to, cc, bcc].forEach((f) => f.el.addEventListener('input', () => f.set('')))
   ;[to, cc, bcc].forEach((f) => attachContactSuggest(f, changed))
 
@@ -1351,7 +2815,10 @@ async function openComposer(base: string, d: ComposeDraft, onChange: () => void,
     closeComposer = null
     document.removeEventListener('keydown', onKey)
     panel.classList.add('is-closing')
-    if (dirty && !isEmpty()) { await save(); toast('Draft saved') }
+    if (dirty && !isEmpty()) {
+      await save()
+      toast('Draft saved')
+    }
     setTimeout(() => panel.remove(), 160)
   }
   closeComposer = close
@@ -1361,10 +2828,17 @@ async function openComposer(base: string, d: ComposeDraft, onChange: () => void,
     clearTimeout(timer)
     if (saving) await saving
     const id = draftId
-    closed = true; closeComposer = null
+    closed = true
+    closeComposer = null
     document.removeEventListener('keydown', onKey)
     panel.remove()
-    if (id) { await api(`${base}/messages/${encodeURIComponent(id)}`, { method: 'DELETE' }).catch(() => {}); onDiscard?.(id); onChange() }
+    if (id) {
+      await api(`${base}/messages/${encodeURIComponent(id)}`, {
+        method: 'DELETE',
+      }).catch(() => {})
+      onDiscard?.(id)
+      onChange()
+    }
     toast('Draft discarded')
   }
 
@@ -1372,19 +2846,36 @@ async function openComposer(base: string, d: ComposeDraft, onChange: () => void,
     error.replaceChildren()
     const p = payload()
     let bad = false
-    for (const [f, list] of [[to, p.to], [cc, p.cc], [bcc, p.bcc]] as const) {
+    for (const [f, list] of [
+      [to, p.to],
+      [cc, p.cc],
+      [bcc, p.bcc],
+    ] as const) {
       const wrong = list.find((a) => !ADDRESS.test(a))
       f.set(wrong ? `“${wrong}” isn’t a valid email address.` : '')
       bad ||= !!wrong
     }
-    if (!bad && !p.to.length && !p.cc.length && !p.bcc.length) { to.set('Add at least one recipient.'); bad = true }
-    if (bad) { panel.querySelector<HTMLInputElement>('[aria-invalid="true"]')?.focus(); return }
+    if (!bad && !p.to.length && !p.cc.length && !p.bcc.length) {
+      to.set('Add at least one recipient.')
+      bad = true
+    }
+    if (bad) {
+      panel.querySelector<HTMLInputElement>('[aria-invalid="true"]')?.focus()
+      return
+    }
     clearTimeout(timer)
     if (saving) await saving
     const restore = busy(send, 'Sending…')
     try {
-      const r = await api<{ pending: boolean; id: string; send_at: string }>(`${base}/send`, { method: 'POST', body: JSON.stringify({ ...p, draft_id: draftId ?? null }) })
-      closed = true; closeComposer = null
+      const r = await api<{ pending: boolean; id: string; send_at: string }>(
+        `${base}/send`,
+        {
+          method: 'POST',
+          body: JSON.stringify({ ...p, draft_id: draftId ?? null }),
+        },
+      )
+      closed = true
+      closeComposer = null
       document.removeEventListener('keydown', onKey)
       panel.classList.add('is-closing')
       setTimeout(() => panel.remove(), 160)
@@ -1392,28 +2883,61 @@ async function openComposer(base: string, d: ComposeDraft, onChange: () => void,
       // toast lives exactly that long. Undo cancels the queued send, and
       // the draft stays in Drafts. Past the window the message is already
       // on its way, so Undo reports that instead.
-      toast('Sending message…', { label: 'Undo', run: async () => {
-        try {
-          await api(`${base}/pending-sends/${encodeURIComponent(r.id)}`, { method: 'DELETE' })
-          toast('Send cancelled')
-        } catch { toast('Already sent') }
-      } }, 10000)
+      toast(
+        'Sending message…',
+        {
+          label: 'Undo',
+          run: async () => {
+            try {
+              await api(`${base}/pending-sends/${encodeURIComponent(r.id)}`, {
+                method: 'DELETE',
+              })
+              toast('Send cancelled')
+            } catch {
+              toast('Already sent')
+            }
+          },
+        },
+        10000,
+      )
       onChange()
     } catch (err) {
       restore()
       const code = (err as HttpError).code
-      error.replaceChildren(icon('alert'), h('span', {}, sendErrors[code] ?? 'Could not send. Your draft is kept.'))
-      if ((err as HttpError).status === 401) { account = null; renderLogin() }
+      error.replaceChildren(
+        icon('alert'),
+        h(
+          'span',
+          {},
+          sendErrors[code] ?? 'Could not send. Your draft is kept.',
+        ),
+      )
+      if ((err as HttpError).status === 401) {
+        account = null
+        renderLogin()
+      }
     }
   }
 
   const onKey = (e: KeyboardEvent) => {
-    if (e.key === 'Escape' && !document.querySelector('dialog[open]')) { e.preventDefault(); close() }
-    if (e.key === 'Enter' && (e.ctrlKey || e.metaKey)) { e.preventDefault(); send.click() }
+    if (e.key === 'Escape' && !document.querySelector('dialog[open]')) {
+      e.preventDefault()
+      close()
+    }
+    if (e.key === 'Enter' && (e.ctrlKey || e.metaKey)) {
+      e.preventDefault()
+      send.click()
+    }
   }
   document.addEventListener('keydown', onKey)
   document.body.append(panel)
-  const focusEl = d.to?.length ? (d.subject ? (htmlMode ? rich.el : body) : subject.el) : to.el
+  const focusEl = d.to?.length
+    ? d.subject
+      ? htmlMode
+        ? rich.el
+        : body
+      : subject.el
+    : to.el
   focusEl.focus()
   // The typing area is the blank lines at the top (a reply, or a fresh
   // message with a signature below it): start the caret there. Setting
@@ -1436,10 +2960,19 @@ async function openComposer(base: string, d: ComposeDraft, onChange: () => void,
 async function ensureAccount() {
   if (!account) {
     const [session, { mailboxes }] = await Promise.all([
-      api<{ email: string; role?: string; is_admin?: boolean }>('/api/v1/session'),
+      api<{ email: string; role?: string; is_admin?: boolean }>(
+        '/api/v1/session',
+      ),
       api<{ mailboxes: LinkedMailbox[] }>('/api/v1/mailboxes'),
     ])
-    account = { email: session.email, lifetime: nextAccountLifetime++, mb: mailboxes[0]?.id ?? '', role: session.role ?? (session.is_admin ? 'admin' : 'member'), is_admin: session.is_admin === true, boxes: mailboxes }
+    account = {
+      email: session.email,
+      lifetime: nextAccountLifetime++,
+      mb: mailboxes[0]?.id ?? '',
+      role: session.role ?? (session.is_admin ? 'admin' : 'member'),
+      is_admin: session.is_admin === true,
+      boxes: mailboxes,
+    }
   }
   return account
 }
@@ -1461,9 +2994,12 @@ async function refreshSessionRole() {
 /** Re-reads the linked mailboxes from the server (after link/unlink/unlock). If the active mailbox is gone, falls back to the first one. */
 async function refreshBoxes() {
   if (!account) return
-  const { mailboxes } = await api<{ mailboxes: LinkedMailbox[] }>('/api/v1/mailboxes')
+  const { mailboxes } = await api<{ mailboxes: LinkedMailbox[] }>(
+    '/api/v1/mailboxes',
+  )
   account.boxes = mailboxes
-  if (!mailboxes.some((b) => b.id === account!.mb)) account.mb = mailboxes[0]?.id ?? ''
+  if (!mailboxes.some((b) => b.id === account!.mb))
+    account.mb = mailboxes[0]?.id ?? ''
 }
 
 const activeBox = () => account?.boxes.find((b) => b.id === account!.mb)
@@ -1477,7 +3013,8 @@ async function switchMailbox(id: string) {
 
 /** Drops the live stream, the composer and the cached lists, then re-renders the current view for the mailbox `account.mb` already points at. */
 async function reswitch() {
-  mailStream?.close(); mailStream = null
+  mailStream?.close()
+  mailStream = null
   clearMailCache()
   org = { folders: [], labels: [] }
   await closeComposer?.()
@@ -1485,18 +3022,21 @@ async function reswitch() {
 }
 
 const mailboxErrors: Record<string, string> = {
-  invalid_credentials: 'The email or password is wrong. Check them and try again.',
+  invalid_credentials:
+    'The email or password is wrong. Check them and try again.',
   mailbox_already_linked: 'That mailbox is already linked to an IRIS account.',
   invalid_request: 'Enter a valid email address and a password.',
   already_unlocked: 'That mailbox is already unlocked.',
   cannot_unlink_primary: 'The primary mailbox cannot be unlinked.',
-  mailbox_has_aliases: 'This mailbox still has aliases. Remove its aliases in Organize first, then unlink it.',
+  mailbox_has_aliases:
+    'This mailbox still has aliases. Remove its aliases in Organize first, then unlink it.',
   not_found: 'It no longer exists. Reload the page and try again.',
   mail_server_error: errorText.mail_server_error,
   mail_server_unavailable: errorText.mail_server_unavailable,
   network: errorText.network,
 }
-const mailboxError = (err: unknown) => mailboxErrors[(err as HttpError).code] ?? 'Something went wrong. Try again.'
+const mailboxError = (err: unknown) =>
+  mailboxErrors[(err as HttpError).code] ?? 'Something went wrong. Try again.'
 
 /** Mailbox switcher dialog: switch, unlock, unlink, and add a mailbox. A locked mailbox asks for its password here; a wrong password shows inline and never signs the user out. */
 async function manageMailboxes() {
@@ -1504,78 +3044,207 @@ async function manageMailboxes() {
   await refreshBoxes()
   const list = h('div', { className: 'mailbox-list' })
   const err = h('p', { className: 'field-error', role: 'alert' })
-  const emailInput = h('input', { type: 'email', autocomplete: 'username', spellcheck: false, placeholder: 'name@example.com', 'aria-label': 'Mailbox email' }) as HTMLInputElement
-  const passInput = h('input', { type: 'password', autocomplete: 'current-password', placeholder: 'Mailbox password', 'aria-label': 'Mailbox password' }) as HTMLInputElement
-  const addBtn = h('button', { type: 'button', className: 'btn btn-primary' }, h('span', { className: 'btn-label' }, 'Add mailbox')) as HTMLButtonElement
-  const closeBtn = h('button', { type: 'button', className: 'btn btn-secondary' }, h('span', { className: 'btn-label' }, 'Close'))
-  const d = h('dialog', { className: 'confirm mailbox-dialog' },
+  const emailInput = h('input', {
+    type: 'email',
+    autocomplete: 'username',
+    spellcheck: false,
+    placeholder: 'name@example.com',
+    'aria-label': 'Mailbox email',
+  }) as HTMLInputElement
+  const passInput = h('input', {
+    type: 'password',
+    autocomplete: 'current-password',
+    placeholder: 'Mailbox password',
+    'aria-label': 'Mailbox password',
+  }) as HTMLInputElement
+  const addBtn = h(
+    'button',
+    { type: 'button', className: 'btn btn-primary' },
+    h('span', { className: 'btn-label' }, 'Add mailbox'),
+  ) as HTMLButtonElement
+  const closeBtn = h(
+    'button',
+    { type: 'button', className: 'btn btn-secondary' },
+    h('span', { className: 'btn-label' }, 'Close'),
+  )
+  const d = h(
+    'dialog',
+    { className: 'confirm mailbox-dialog' },
     h('h2', {}, 'Mailboxes'),
-    h('p', { className: 'muted' }, 'Switch between your mailboxes, including shared team mailboxes, or add another one.'),
+    h(
+      'p',
+      { className: 'muted' },
+      'Switch between your mailboxes, including shared team mailboxes, or add another one.',
+    ),
     list,
-    h('div', { className: 'mailbox-add' },
-      h('div', { className: 'field' }, h('label', {}, 'Add a mailbox'), emailInput, passInput, err),
-      h('div', { className: 'confirm-actions' }, addBtn)),
-    h('div', { className: 'confirm-actions' }, closeBtn)) as HTMLDialogElement
-  const done = () => { d.close(); d.remove() }
+    h(
+      'div',
+      { className: 'mailbox-add' },
+      h(
+        'div',
+        { className: 'field' },
+        h('label', {}, 'Add a mailbox'),
+        emailInput,
+        passInput,
+        err,
+      ),
+      h('div', { className: 'confirm-actions' }, addBtn),
+    ),
+    h('div', { className: 'confirm-actions' }, closeBtn),
+  ) as HTMLDialogElement
+  const done = () => {
+    d.close()
+    d.remove()
+  }
   closeBtn.onclick = done
-  d.addEventListener('cancel', (e) => { e.preventDefault(); done() })
+  d.addEventListener('cancel', (e) => {
+    e.preventDefault()
+    done()
+  })
   const draw = () => {
     const boxes = account!.boxes
-    list.replaceChildren(...boxes.map((b) => {
-      const active = b.id === account!.mb
-      const isShared = b.kind === 'shared'
-      const tagText = active ? 'Active' : b.is_primary ? 'Primary' : isShared ? 'Shared' : b.unlocked ? '' : 'Locked'
-      const label = isShared && b.display_name ? `${b.display_name} <${b.email_address}>` : b.email_address
-      const row = h('div', { className: 'mailbox-row' },
-        icon('mail', 'icon'), h('span', { className: 'mailbox-email', title: b.email_address }, label),
-        ...(tagText ? [h('span', { className: 'mailbox-tag' }, tagText)] : []))
-      const unlockErr = h('p', { className: 'field-error', role: 'alert' })
-      if (!b.unlocked) {
-        const pw = h('input', { type: 'password', autocomplete: 'current-password', placeholder: 'Password for this mailbox', 'aria-label': `Password for ${b.email_address}` }) as HTMLInputElement
-        const unlockBtn = h('button', { type: 'button', className: 'btn btn-secondary btn-sm' }, h('span', { className: 'btn-label' }, 'Unlock')) as HTMLButtonElement
-        unlockBtn.onclick = async () => {
-          const restore = busy(unlockBtn, 'Unlocking…')
-          try {
-            await api(`/api/v1/mailboxes/${encodeURIComponent(b.id)}/unlock`, { method: 'POST', body: JSON.stringify({ password: pw.value }) })
-            await refreshBoxes(); draw()
-          } catch (e) { restore(); unlockErr.textContent = mailboxError(e); pw.setAttribute('aria-invalid', 'true'); pw.focus() }
+    list.replaceChildren(
+      ...boxes.map((b) => {
+        const active = b.id === account!.mb
+        const isShared = b.kind === 'shared'
+        const tagText = active
+          ? 'Active'
+          : b.is_primary
+            ? 'Primary'
+            : isShared
+              ? 'Shared'
+              : b.unlocked
+                ? ''
+                : 'Locked'
+        const label =
+          isShared && b.display_name
+            ? `${b.display_name} <${b.email_address}>`
+            : b.email_address
+        const row = h(
+          'div',
+          { className: 'mailbox-row' },
+          icon('mail', 'icon'),
+          h(
+            'span',
+            { className: 'mailbox-email', title: b.email_address },
+            label,
+          ),
+          ...(tagText
+            ? [h('span', { className: 'mailbox-tag' }, tagText)]
+            : []),
+        )
+        const unlockErr = h('p', { className: 'field-error', role: 'alert' })
+        if (!b.unlocked) {
+          const pw = h('input', {
+            type: 'password',
+            autocomplete: 'current-password',
+            placeholder: 'Password for this mailbox',
+            'aria-label': `Password for ${b.email_address}`,
+          }) as HTMLInputElement
+          const unlockBtn = h(
+            'button',
+            { type: 'button', className: 'btn btn-secondary btn-sm' },
+            h('span', { className: 'btn-label' }, 'Unlock'),
+          ) as HTMLButtonElement
+          unlockBtn.onclick = async () => {
+            const restore = busy(unlockBtn, 'Unlocking…')
+            try {
+              await api(
+                `/api/v1/mailboxes/${encodeURIComponent(b.id)}/unlock`,
+                {
+                  method: 'POST',
+                  body: JSON.stringify({ password: pw.value }),
+                },
+              )
+              await refreshBoxes()
+              draw()
+            } catch (e) {
+              restore()
+              unlockErr.textContent = mailboxError(e)
+              pw.setAttribute('aria-invalid', 'true')
+              pw.focus()
+            }
+          }
+          pw.oninput = () => {
+            unlockErr.textContent = ''
+            pw.removeAttribute('aria-invalid')
+          }
+          row.append(
+            h('div', { className: 'mailbox-unlock' }, pw, unlockBtn, unlockErr),
+          )
+        } else if (!active) {
+          const switchBtn = h(
+            'button',
+            { type: 'button', className: 'btn btn-secondary btn-sm' },
+            h('span', { className: 'btn-label' }, 'Switch'),
+          ) as HTMLButtonElement
+          switchBtn.onclick = async () => {
+            done()
+            await switchMailbox(b.id)
+          }
+          row.append(switchBtn)
         }
-        pw.oninput = () => { unlockErr.textContent = ''; pw.removeAttribute('aria-invalid') }
-        row.append(h('div', { className: 'mailbox-unlock' }, pw, unlockBtn, unlockErr))
-      } else if (!active) {
-        const switchBtn = h('button', { type: 'button', className: 'btn btn-secondary btn-sm' }, h('span', { className: 'btn-label' }, 'Switch')) as HTMLButtonElement
-        switchBtn.onclick = async () => { done(); await switchMailbox(b.id) }
-        row.append(switchBtn)
-      }
-      if (!b.is_primary && !isShared) {
-        const unlinkBtn = h('button', { type: 'button', className: 'btn btn-ghost btn-sm' }, h('span', { className: 'btn-label' }, 'Unlink')) as HTMLButtonElement
-        unlinkBtn.onclick = async () => {
-          const ok = await confirmDialog(`Unlink ${b.email_address}?`, 'Only the IRIS-side data for this mailbox is removed. Mail on the server stays untouched.', 'Unlink')
-          if (!ok) return
-          try {
-            await api(`/api/v1/mailboxes/${encodeURIComponent(b.id)}/unlink`, { method: 'POST' })
-            const wasActive = b.id === account!.mb
-            await refreshBoxes()
-            // refreshBoxes already moved `mb` to the first box; the
-            // stream, composer and caches still point at the old one.
-            if (wasActive) { done(); await reswitch(); return }
-            draw()
-          } catch (e) { err.textContent = mailboxError(e) }
+        if (!b.is_primary && !isShared) {
+          const unlinkBtn = h(
+            'button',
+            { type: 'button', className: 'btn btn-ghost btn-sm' },
+            h('span', { className: 'btn-label' }, 'Unlink'),
+          ) as HTMLButtonElement
+          unlinkBtn.onclick = async () => {
+            const ok = await confirmDialog(
+              `Unlink ${b.email_address}?`,
+              'Only the IRIS-side data for this mailbox is removed. Mail on the server stays untouched.',
+              'Unlink',
+            )
+            if (!ok) return
+            try {
+              await api(
+                `/api/v1/mailboxes/${encodeURIComponent(b.id)}/unlink`,
+                { method: 'POST' },
+              )
+              const wasActive = b.id === account!.mb
+              await refreshBoxes()
+              // refreshBoxes already moved `mb` to the first box; the
+              // stream, composer and caches still point at the old one.
+              if (wasActive) {
+                done()
+                await reswitch()
+                return
+              }
+              draw()
+            } catch (e) {
+              err.textContent = mailboxError(e)
+            }
+          }
+          row.append(unlinkBtn)
         }
-        row.append(unlinkBtn)
-      }
-      return row
-    }))
+        return row
+      }),
+    )
   }
   addBtn.onclick = async () => {
     const restore = busy(addBtn, 'Adding…')
     try {
-      await api('/api/v1/mailboxes/link', { method: 'POST', body: JSON.stringify({ email: emailInput.value, password: passInput.value }) })
+      await api('/api/v1/mailboxes/link', {
+        method: 'POST',
+        body: JSON.stringify({
+          email: emailInput.value,
+          password: passInput.value,
+        }),
+      })
       restore()
-      await refreshBoxes(); draw()
-      emailInput.value = ''; passInput.value = ''; err.textContent = ''
+      await refreshBoxes()
+      draw()
+      emailInput.value = ''
+      passInput.value = ''
+      err.textContent = ''
       toast('Mailbox added')
-    } catch (e) { restore(); err.textContent = mailboxError(e); emailInput.setAttribute('aria-invalid', 'true'); emailInput.focus() }
+    } catch (e) {
+      restore()
+      err.textContent = mailboxError(e)
+      emailInput.setAttribute('aria-invalid', 'true')
+      emailInput.focus()
+    }
   }
   draw()
   document.body.append(d)
@@ -1594,45 +3263,92 @@ async function loadOrg(base: string) {
 
 /** Sidebar links (and mobile tabs) for Starred, custom folders, labels and Organize. */
 function orgNav(current: string) {
-  const link = (href: string, ic: string, label: string, key: string, count?: number) => {
-    const a = navItem(href, ic, label, key === current, count ? h('span', { className: 'nav-count' }, String(count)) : undefined)
+  const link = (
+    href: string,
+    ic: string,
+    label: string,
+    key: string,
+    count?: number,
+  ) => {
+    const a = navItem(
+      href,
+      ic,
+      label,
+      key === current,
+      count ? h('span', { className: 'nav-count' }, String(count)) : undefined,
+    )
     a.classList.add('nav-folder')
     return a
   }
   const tab = (href: string, label: string, key: string) =>
-    h('a', { href, className: 'folder-tab', ...(key === current ? { 'aria-current': 'page' } : {}) }, label)
+    h(
+      'a',
+      {
+        href,
+        className: 'folder-tab',
+        ...(key === current ? { 'aria-current': 'page' } : {}),
+      },
+      label,
+    )
   const sidebar = h('div', { className: 'nav-group' })
   const tabs = h('div', { className: 'nav-group' })
   let drawn = ''
   const draw = () => {
     const custom = customFolders()
-    const sig = JSON.stringify([custom.map((f) => [f.id, f.name, f.unread]), org.labels])
+    const sig = JSON.stringify([
+      custom.map((f) => [f.id, f.name, f.unread]),
+      org.labels,
+    ])
     if (sig === drawn) return
     drawn = sig
     sidebar.replaceChildren(
       ...(custom.length ? [navSection('Folders')] : []),
-      ...custom.map((f) => link(viewHash({ kind: 'folder', id: f.id }), 'folder', f.name, `folder:${f.id}`, f.unread)),
+      ...custom.map((f) =>
+        link(
+          viewHash({ kind: 'folder', id: f.id }),
+          'folder',
+          f.name,
+          `folder:${f.id}`,
+          f.unread,
+        ),
+      ),
       ...(org.labels.length ? [navSection('Labels')] : []),
-      ...org.labels.map((l) => link(viewHash({ kind: 'label', name: l }), 'tag', l, `label:${l}`)),
-      link('#/organize', 'filter', 'Organize', 'organize'))
+      ...org.labels.map((l) =>
+        link(viewHash({ kind: 'label', name: l }), 'tag', l, `label:${l}`),
+      ),
+      link('#/organize', 'filter', 'Organize', 'organize'),
+    )
     tabs.replaceChildren(
       tab('#/starred', 'Starred', 'starred'),
-      ...custom.map((f) => tab(viewHash({ kind: 'folder', id: f.id }), f.name, `folder:${f.id}`)),
-      ...org.labels.map((l) => tab(viewHash({ kind: 'label', name: l }), `# ${l}`, `label:${l}`)),
-      tab('#/organize', 'Organize', 'organize'))
+      ...custom.map((f) =>
+        tab(viewHash({ kind: 'folder', id: f.id }), f.name, `folder:${f.id}`),
+      ),
+      ...org.labels.map((l) =>
+        tab(viewHash({ kind: 'label', name: l }), `# ${l}`, `label:${l}`),
+      ),
+      tab('#/organize', 'Organize', 'organize'),
+    )
   }
   draw()
-  return { starred: link('#/starred', 'star', 'Starred', 'starred'), sidebar, tabs, draw }
+  return {
+    starred: link('#/starred', 'star', 'Starred', 'starred'),
+    sidebar,
+    tabs,
+    draw,
+  }
 }
 
 const orgErrors: Record<string, string> = {
   invalid_label: 'Use 1–32 lowercase letters, numbers, “-” or “_”.',
   too_many_labels: 'You’ve reached the limit of 50 labels.',
-  invalid_folder_name: 'Use 1–64 characters, no “/”, and not a built-in folder name.',
+  invalid_folder_name:
+    'Use 1–64 characters, no “/”, and not a built-in folder name.',
   folder_exists: 'A folder with this name already exists.',
   too_many_folders: 'You’ve reached the limit of 50 folders.',
-  folder_not_empty: 'This folder still has messages. Move or delete them first.',
-  folder_in_use_by_filter: 'A filter moves mail into this folder. Delete that filter first.',
+  folder_not_empty:
+    'This folder still has messages. Move or delete them first.',
+  folder_in_use_by_filter:
+    'A filter moves mail into this folder. Delete that filter first.',
   label_in_use_by_filter: 'A filter adds this label. Delete that filter first.',
   invalid_filter: 'Choose what to match and enter the text to look for.',
   too_many_filters: 'You’ve reached the limit of 50 filters.',
@@ -1650,29 +3366,47 @@ const orgErrors: Record<string, string> = {
   mail_server_error: errorText.mail_server_error,
   network: errorText.network,
 }
-const orgError = (err: unknown) => orgErrors[(err as HttpError).code] ?? 'Something went wrong. Try again.'
+const orgError = (err: unknown) =>
+  orgErrors[(err as HttpError).code] ?? 'Something went wrong. Try again.'
 const labelName = (v: string) => v.trim().toLowerCase().replace(/\s+/g, '-')
 
-const newLabelDialog = (base: string) => promptDialog({
-  title: 'New label', label: 'Label name', confirm: 'Create label', hint: 'Lowercase letters, numbers, “-” and “_”. Up to 32 characters.',
-  submit: async (v) => {
-    try {
-      const { label } = await api<{ label: { name: string } }>(`${base}/labels`, { method: 'POST', body: JSON.stringify({ name: labelName(v) }) })
-      org.labels = uniq([...org.labels, label.name]).sort()
-      return null
-    } catch (err) { return orgError(err) }
-  },
-})
-const newFolderDialog = (base: string) => promptDialog({
-  title: 'New folder', label: 'Folder name', confirm: 'Create folder',
-  submit: async (v) => {
-    try {
-      const { folder } = await api<{ folder: FolderInfo }>(`${base}/folders`, { method: 'POST', body: JSON.stringify({ name: v }) })
-      org.folders = [...org.folders, folder]
-      return null
-    } catch (err) { return orgError(err) }
-  },
-})
+const newLabelDialog = (base: string) =>
+  promptDialog({
+    title: 'New label',
+    label: 'Label name',
+    confirm: 'Create label',
+    hint: 'Lowercase letters, numbers, “-” and “_”. Up to 32 characters.',
+    submit: async (v) => {
+      try {
+        const { label } = await api<{ label: { name: string } }>(
+          `${base}/labels`,
+          { method: 'POST', body: JSON.stringify({ name: labelName(v) }) },
+        )
+        org.labels = uniq([...org.labels, label.name]).sort()
+        return null
+      } catch (err) {
+        return orgError(err)
+      }
+    },
+  })
+const newFolderDialog = (base: string) =>
+  promptDialog({
+    title: 'New folder',
+    label: 'Folder name',
+    confirm: 'Create folder',
+    submit: async (v) => {
+      try {
+        const { folder } = await api<{ folder: FolderInfo }>(
+          `${base}/folders`,
+          { method: 'POST', body: JSON.stringify({ name: v }) },
+        )
+        org.folders = [...org.folders, folder]
+        return null
+      } catch (err) {
+        return orgError(err)
+      }
+    },
+  })
 
 async function renderMailbox(view: MailView = { kind: 'role', role: 'inbox' }) {
   const { email, mb, is_admin } = await ensureAccount()
@@ -1683,7 +3417,12 @@ async function renderMailbox(view: MailView = { kind: 'role', role: 'inbox' }) {
   const key = viewKey(view)
   let meta = viewMeta(view)
   const base = `/api/v1/mailboxes/${mb}`
-  setPage({ title: meta.label, description: `Your IRIS ${meta.label.toLowerCase()}.`, path: '/', noindex: true })
+  setPage({
+    title: meta.label,
+    description: `Your IRIS ${meta.label.toLowerCase()}.`,
+    path: '/',
+    noindex: true,
+  })
 
   let all: Summary[] = (mb && readListCache(email, mb, key)) || []
   let query = ''
@@ -1699,65 +3438,138 @@ async function renderMailbox(view: MailView = { kind: 'role', role: 'inbox' }) {
   /** New arrivals the stream has reported since the last list load. */
   let pendingNew = 0
 
-  const signOut = () => { mailStream?.close(); mailStream = null; clearMailCache(); account = null; org = { folders: [], labels: [] }; closeComposer?.() }
+  const signOut = () => {
+    mailStream?.close()
+    mailStream = null
+    clearMailCache()
+    account = null
+    org = { folders: [], labels: [] }
+    closeComposer?.()
+  }
   const logout = btn('btn btn-ghost btn-icon-sm', 'Sign out', 'logout')
-  logout.onclick = async () => { busy(logout, ''); signOut(); await api('/auth/logout', { method: 'POST' }).catch(() => {}); location.hash = '#/signed-out' }
+  logout.onclick = async () => {
+    busy(logout, '')
+    signOut()
+    await api('/auth/logout', { method: 'POST' }).catch(() => {})
+    location.hash = '#/signed-out'
+  }
   const refresh = btn('btn btn-ghost btn-icon-sm', 'Refresh', 'refresh')
   const synced = h('span', { className: 'synced', 'aria-live': 'polite' })
   const unreadChip = h('span', { className: 'pane-chip', hidden: true })
-  const counts = new Map(FOLDERS.map((f) => [f.role, h('span', { className: 'nav-count' })]))
-  const tabCounts = new Map(FOLDERS.map((f) => [f.role, h('span', { className: 'tab-count' })]))
+  const counts = new Map(
+    FOLDERS.map((f) => [f.role, h('span', { className: 'nav-count' })]),
+  )
+  const tabCounts = new Map(
+    FOLDERS.map((f) => [f.role, h('span', { className: 'tab-count' })]),
+  )
   const title = h('h2', { className: 'pane-title' }, meta.label)
   const nav = orgNav(key)
 
-  const compose = (d: ComposeDraft = {}) => { if (mb) openComposer(base, d, onMutate, (id) => dropThreadsWith(id)) }
-  const composeBtn = btn('btn btn-primary compose-btn', 'Compose', 'pen', { onclick: () => compose() })
-  const fab = btn('btn btn-primary fab', 'Compose', 'pen', { onclick: () => compose() })
+  const compose = (d: ComposeDraft = {}) => {
+    if (mb) openComposer(base, d, onMutate, (id) => dropThreadsWith(id))
+  }
+  const composeBtn = btn('btn btn-primary compose-btn', 'Compose', 'pen', {
+    onclick: () => compose(),
+  })
+  const fab = btn('btn btn-primary fab', 'Compose', 'pen', {
+    onclick: () => compose(),
+  })
 
-  const topbar = h('header', { className: 'topbar' },
+  const topbar = h(
+    'header',
+    { className: 'topbar' },
     brand(location.hostname),
     searchBox((q) => {
       query = q
       draw() // instant local filter on the loaded list; the server search below replaces it
       window.clearTimeout(searchTimer)
-      searchTimer = window.setTimeout(() => { void load() }, 300)
+      searchTimer = window.setTimeout(() => {
+        void load()
+      }, 300)
     }),
-    h('div', { className: 'topbar-right' }, synced,
+    h(
+      'div',
+      { className: 'topbar-right' },
+      synced,
       accountChip(activeEmail),
-      logout))
+      logout,
+    ),
+  )
 
-  const folderTabs = h('nav', { className: 'folder-tabs', ariaLabel: 'Folders' }, ...FOLDERS.map((f) =>
-    h('a', { href: folderHash(f.role), className: 'folder-tab', ...(f.role === folder ? { 'aria-current': 'page' } : {}) }, f.label, tabCounts.get(f.role)!)), nav.tabs)
+  const folderTabs = h(
+    'nav',
+    { className: 'folder-tabs', ariaLabel: 'Folders' },
+    ...FOLDERS.map((f) =>
+      h(
+        'a',
+        {
+          href: folderHash(f.role),
+          className: 'folder-tab',
+          ...(f.role === folder ? { 'aria-current': 'page' } : {}),
+        },
+        f.label,
+        tabCounts.get(f.role)!,
+      ),
+    ),
+    nav.tabs,
+  )
 
-  const idle = () => emptyState('mail', 'No message selected', 'Choose a message from the list to read it here.')
+  const idle = () =>
+    emptyState(
+      'mail',
+      'No message selected',
+      'Choose a message from the list to read it here.',
+    )
   // Phone bottom-bar items: the sidebar becomes a fixed bottom bar on
   // phones, and these classes order it Mail, Temp, Organize, DMARC, Admin
   // (same as mobileNav). The Organize item is phone-only.
-  const dmarcNav = navItem('#/dmarc', 'shield', 'DMARC'); dmarcNav.classList.add('nav-dmarc')
-  const tempNav = navItem('#/temp', 'timer', 'Temp'); tempNav.classList.add('nav-temp')
-  const orgNavItem = navItem('#/organize', 'filter', 'Organize'); orgNavItem.classList.add('nav-organize')
-  const adminNav = navItem('#/admin', 'account', 'Admin'); adminNav.classList.add('nav-admin')
+  const dmarcNav = navItem('#/dmarc', 'shield', 'DMARC')
+  dmarcNav.classList.add('nav-dmarc')
+  const tempNav = navItem('#/temp', 'timer', 'Temp')
+  tempNav.classList.add('nav-temp')
+  const orgNavItem = navItem('#/organize', 'filter', 'Organize')
+  orgNavItem.classList.add('nav-organize')
+  const adminNav = navItem('#/admin', 'account', 'Admin')
+  adminNav.classList.add('nav-admin')
   const ui = mailShell({
     topbar,
     nav: [
       composeBtn,
       navSection('Folders'),
       ...FOLDERS.map((f) => {
-        const a = navItem(folderHash(f.role), f.icon, f.label, f.role === folder, counts.get(f.role))
+        const a = navItem(
+          folderHash(f.role),
+          f.icon,
+          f.label,
+          f.role === folder,
+          counts.get(f.role),
+        )
         a.classList.add('nav-folder')
         return a
       }),
       nav.starred,
       nav.sidebar,
       dmarcNav,
-      h('a', { href: viewHash(view), className: 'nav-item nav-mail', 'aria-current': 'page' }, icon('mail'), h('span', { className: 'nav-label' }, 'Mail')),
+      h(
+        'a',
+        {
+          href: viewHash(view),
+          className: 'nav-item nav-mail',
+          'aria-current': 'page',
+        },
+        icon('mail'),
+        h('span', { className: 'nav-label' }, 'Mail'),
+      ),
       navSection('Temp'),
       tempNav,
       orgNavItem,
       ...(is_admin ? [navSection('Admin'), adminNav] : []),
       footerLinks('sidebar-footer'),
     ],
-    listTop: [h('header', { className: 'pane-head' }, title, unreadChip, refresh), folderTabs],
+    listTop: [
+      h('header', { className: 'pane-head' }, title, unreadChip, refresh),
+      folderTabs,
+    ],
     listBottom: fab,
     idle: idle(),
   })
@@ -1769,24 +3581,42 @@ async function renderMailbox(view: MailView = { kind: 'role', role: 'inbox' }) {
     try {
       const folders = await loadOrg(base)
       for (const f of folders) {
-        const n = f.role === 'inbox' ? f.unread : f.role === 'drafts' ? f.total : 0
+        const n =
+          f.role === 'inbox' ? f.unread : f.role === 'drafts' ? f.total : 0
         const c = counts.get(f.role as FolderRole)
         if (!c) continue
         c.textContent = n ? String(n) : ''
         tabCounts.get(f.role as FolderRole)!.textContent = n ? String(n) : ''
       }
       nav.draw()
-      if (view.kind === 'folder') { meta = viewMeta(view); title.textContent = meta.label; setPage({ title: meta.label, description: 'Your IRIS folder.', path: '/', noindex: true }) }
-    } catch { /* counts are optional */ }
+      if (view.kind === 'folder') {
+        meta = viewMeta(view)
+        title.textContent = meta.label
+        setPage({
+          title: meta.label,
+          description: 'Your IRIS folder.',
+          path: '/',
+          noindex: true,
+        })
+      }
+    } catch {
+      /* counts are optional */
+    }
   }
 
   const removeLocal = (id: string) => {
     all = all.filter((m) => m.id !== id)
     writeListCache(email, mb, key, all)
-    if (current === id) { current = ''; ui.hide(idle()) }
+    if (current === id) {
+      current = ''
+      ui.hide(idle())
+    }
     draw()
   }
-  const keepLocal = () => { writeListCache(email, mb, key, all); draw() }
+  const keepLocal = () => {
+    writeListCache(email, mb, key, all)
+    draw()
+  }
 
   /** Mirror a mutation onto the Summary in `all`. A message opened
    * from a fetched thread is a Detail, not the Summary the thread row
@@ -1798,8 +3628,16 @@ async function renderMailbox(view: MailView = { kind: 'role', role: 'inbox' }) {
   }
 
   /** Where messages in this view live, for Undo. Starred/label views span folders, so they have none. */
-  const here: MoveTarget | null = view.kind === 'role' ? { folder: view.role } : view.kind === 'folder' ? { folder_id: view.id } : null
-  const targetName = (t: MoveTarget) => 'folder' in t ? folderMeta(t.folder).label : org.folders.find((f) => f.id === t.folder_id)?.name ?? 'folder'
+  const here: MoveTarget | null =
+    view.kind === 'role'
+      ? { folder: view.role }
+      : view.kind === 'folder'
+        ? { folder_id: view.id }
+        : null
+  const targetName = (t: MoveTarget) =>
+    'folder' in t
+      ? folderMeta(t.folder).label
+      : (org.folders.find((f) => f.id === t.folder_id)?.name ?? 'folder')
 
   const move = async (m: Summary, target: MoveTarget) => {
     const toTrash = 'folder' in target && target.folder === 'trash'
@@ -1807,17 +3645,30 @@ async function renderMailbox(view: MailView = { kind: 'role', role: 'inbox' }) {
     if (here || toTrash) removeLocal(m.id)
     messageCache.delete(url(m.id)) // the body is no longer in this folder; refetch if it comes back (undo)
     try {
-      await api(`${url(m.id)}/move`, { method: 'POST', body: JSON.stringify(target) })
-      toast(toTrash ? 'Moved to Trash' : `Moved to ${targetName(target)}`, here ? {
-        label: 'Undo',
-        run: async () => {
-          await api(`${url(m.id)}/move`, { method: 'POST', body: JSON.stringify(here) }).catch(() => toast('Could not undo.'))
-          load(); loadFolders()
-        },
-      } : undefined)
+      await api(`${url(m.id)}/move`, {
+        method: 'POST',
+        body: JSON.stringify(target),
+      })
+      toast(
+        toTrash ? 'Moved to Trash' : `Moved to ${targetName(target)}`,
+        here
+          ? {
+              label: 'Undo',
+              run: async () => {
+                await api(`${url(m.id)}/move`, {
+                  method: 'POST',
+                  body: JSON.stringify(here),
+                }).catch(() => toast('Could not undo.'))
+                load()
+                loadFolders()
+              },
+            }
+          : undefined,
+      )
       loadFolders()
     } catch {
-      toast('Could not move the message.'); load()
+      toast('Could not move the message.')
+      load()
     }
   }
 
@@ -1829,10 +3680,29 @@ async function renderMailbox(view: MailView = { kind: 'role', role: 'inbox' }) {
     ]
     const items = [
       ...fixed,
-      ...customFolders().map((f): Item => ({ label: f.name, icon: 'folder', target: { folder_id: f.id } })),
+      ...customFolders().map((f): Item => ({
+        label: f.name,
+        icon: 'folder',
+        target: { folder_id: f.id },
+      })),
     ].filter((i) => JSON.stringify(i.target) !== JSON.stringify(here))
-    choiceDialog('Move to', items.map((i) => ({ label: i.label, icon: i.icon, run: () => move(m, i.target) })),
-      { label: 'New folder', run: async () => { if (await newFolderDialog(base)) { nav.draw(); moveDialog(m) } } })
+    choiceDialog(
+      'Move to',
+      items.map((i) => ({
+        label: i.label,
+        icon: i.icon,
+        run: () => move(m, i.target),
+      })),
+      {
+        label: 'New folder',
+        run: async () => {
+          if (await newFolderDialog(base)) {
+            nav.draw()
+            moveDialog(m)
+          }
+        },
+      },
+    )
   }
 
   const toggleStar = async (m: Summary) => {
@@ -1842,7 +3712,10 @@ async function renderMailbox(view: MailView = { kind: 'role', role: 'inbox' }) {
     if (view.kind === 'starred' && !on) removeLocal(m.id)
     else keepLocal()
     try {
-      await api(`${url(m.id)}/star`, { method: 'POST', body: JSON.stringify({ starred: on }) })
+      await api(`${url(m.id)}/star`, {
+        method: 'POST',
+        body: JSON.stringify({ starred: on }),
+      })
     } catch {
       m.is_starred = !on
       toast('Could not update the star.')
@@ -1852,9 +3725,17 @@ async function renderMailbox(view: MailView = { kind: 'role', role: 'inbox' }) {
 
   const setLabel = async (m: Summary, label: string, on: boolean) => {
     try {
-      await api(`${url(m.id)}/labels`, { method: 'POST', body: JSON.stringify({ label, on }) })
-    } catch (err) { toast(orgError(err)); return false }
-    m.labels = on ? uniq([...(m.labels ?? []), label]).sort() : (m.labels ?? []).filter((l) => l !== label)
+      await api(`${url(m.id)}/labels`, {
+        method: 'POST',
+        body: JSON.stringify({ label, on }),
+      })
+    } catch (err) {
+      toast(orgError(err))
+      return false
+    }
+    m.labels = on
+      ? uniq([...(m.labels ?? []), label]).sort()
+      : (m.labels ?? []).filter((l) => l !== label)
     if (view.kind === 'label' && view.name === label && !on) removeLocal(m.id)
     else keepLocal()
     return true
@@ -1862,22 +3743,52 @@ async function renderMailbox(view: MailView = { kind: 'role', role: 'inbox' }) {
 
   const labelsDialog = (m: Summary) => {
     const list = h('div', { className: 'choice-list' })
-    const render = () => list.replaceChildren(...(org.labels.length
-      ? org.labels.map((l) => {
-        const cb = h('input', { type: 'checkbox', checked: !!m.labels?.includes(l) }) as HTMLInputElement
-        cb.onchange = async () => {
-          cb.disabled = true
-          if (!(await setLabel(m, l, cb.checked))) cb.checked = !cb.checked
-          cb.disabled = false
-        }
-        return h('label', { className: 'choice-item choice-check' }, cb, icon('tag', 'icon icon-sm'), h('span', {}, l))
-      })
-      : [h('p', { className: 'muted' }, 'No labels yet. Create one to start sorting mail.')]))
+    const render = () =>
+      list.replaceChildren(
+        ...(org.labels.length
+          ? org.labels.map((l) => {
+              const cb = h('input', {
+                type: 'checkbox',
+                checked: !!m.labels?.includes(l),
+              }) as HTMLInputElement
+              cb.onchange = async () => {
+                cb.disabled = true
+                if (!(await setLabel(m, l, cb.checked)))
+                  cb.checked = !cb.checked
+                cb.disabled = false
+              }
+              return h(
+                'label',
+                { className: 'choice-item choice-check' },
+                cb,
+                icon('tag', 'icon icon-sm'),
+                h('span', {}, l),
+              )
+            })
+          : [
+              h(
+                'p',
+                { className: 'muted' },
+                'No labels yet. Create one to start sorting mail.',
+              ),
+            ]),
+      )
     render()
     const done = btn('btn btn-primary', 'Done')
     const create = btn('btn btn-secondary', 'New label', 'plus')
-    const d = h('dialog', { className: 'confirm' }, h('h2', {}, 'Labels'), list, h('div', { className: 'confirm-actions' }, create, done)) as HTMLDialogElement
-    create.onclick = async () => { if (await newLabelDialog(base)) { render(); nav.draw() } }
+    const d = h(
+      'dialog',
+      { className: 'confirm' },
+      h('h2', {}, 'Labels'),
+      list,
+      h('div', { className: 'confirm-actions' }, create, done),
+    ) as HTMLDialogElement
+    create.onclick = async () => {
+      if (await newLabelDialog(base)) {
+        render()
+        nav.draw()
+      }
+    }
     done.onclick = () => d.close()
     d.addEventListener('close', () => d.remove())
     document.body.append(d)
@@ -1886,11 +3797,25 @@ async function renderMailbox(view: MailView = { kind: 'role', role: 'inbox' }) {
   }
 
   const deleteForever = async (m: Summary) => {
-    if (!(await confirmDialog('Delete forever?', 'This message will be permanently deleted. This can’t be undone.', 'Delete forever'))) return
+    if (
+      !(await confirmDialog(
+        'Delete forever?',
+        'This message will be permanently deleted. This can’t be undone.',
+        'Delete forever',
+      ))
+    )
+      return
     removeLocal(m.id)
     dropThreadsWith(m.id)
-    try { await api(url(m.id), { method: 'DELETE' }); messageCache.delete(url(m.id)); toast('Message deleted forever'); loadFolders() }
-    catch { toast('Could not delete the message.'); load() }
+    try {
+      await api(url(m.id), { method: 'DELETE' })
+      messageCache.delete(url(m.id))
+      toast('Message deleted forever')
+      loadFolders()
+    } catch {
+      toast('Could not delete the message.')
+      load()
+    }
   }
 
   const markUnread = async (m: Summary) => {
@@ -1899,39 +3824,85 @@ async function renderMailbox(view: MailView = { kind: 'role', role: 'inbox' }) {
     current = ''
     ui.hide(idle())
     draw()
-    await api(`${url(m.id)}/seen`, { method: 'POST', body: JSON.stringify({ seen: false }) }).catch(() => {})
+    await api(`${url(m.id)}/seen`, {
+      method: 'POST',
+      body: JSON.stringify({ seen: false }),
+    }).catch(() => {})
     loadFolders()
   }
 
   const toolbar = (m: Summary) => (d: Detail) => {
-    const b = (label: string, ic: string, run: () => void, cls = 'btn btn-secondary btn-sm') => btn(cls, label, ic, { onclick: run })
+    const b = (
+      label: string,
+      ic: string,
+      run: () => void,
+      cls = 'btn btn-secondary btn-sm',
+    ) => btn(cls, label, ic, { onclick: run })
     const many = d.to.length + (d.cc?.length ?? 0) > 1
     const actions: HTMLElement[] = []
     if (folder !== 'trash') {
-      actions.push(b('Reply', 'reply', () => compose(replyDraft(d, 'reply', email))))
-      if (many) actions.push(b('Reply all', 'reply', () => compose(replyDraft(d, 'all', email))))
-      actions.push(b('Forward', 'forward', () => compose(replyDraft(d, 'forward', email))))
+      actions.push(
+        b('Reply', 'reply', () => compose(replyDraft(d, 'reply', email))),
+      )
+      if (many)
+        actions.push(
+          b('Reply all', 'reply', () => compose(replyDraft(d, 'all', email))),
+        )
+      actions.push(
+        b('Forward', 'forward', () => compose(replyDraft(d, 'forward', email))),
+      )
     }
     const icons: HTMLElement[] = []
-    const ib = (label: string, ic: string, run: () => void) => btn('btn btn-ghost btn-icon-sm', label, ic, { onclick: run })
+    const ib = (label: string, ic: string, run: () => void) =>
+      btn('btn btn-ghost btn-icon-sm', label, ic, { onclick: run })
     const star = (): HTMLElement => {
-      const s = ib(m.is_starred ? 'Unstar' : 'Star', m.is_starred ? 'star-fill' : 'star', () => { void toggleStar(m); s.replaceWith(star()) })
+      const s = ib(
+        m.is_starred ? 'Unstar' : 'Star',
+        m.is_starred ? 'star-fill' : 'star',
+        () => {
+          void toggleStar(m)
+          s.replaceWith(star())
+        },
+      )
       s.classList.toggle('is-starred', !!m.is_starred)
       s.setAttribute('aria-pressed', String(!!m.is_starred))
       return s
     }
-    icons.push(star(), ib('Labels', 'tag', () => labelsDialog(m)))
-    if (folder === 'inbox') icons.push(ib('Archive', 'archive', () => move(m, { folder: 'archive' })))
-    if (folder === 'archive' || view.kind === 'folder') icons.push(ib('Move to Inbox', 'inbox', () => move(m, { folder: 'inbox' })))
-    if (folder !== 'trash' && folder !== 'drafts') icons.push(ib('Move to…', 'folder', () => moveDialog(m)))
+    icons.push(
+      star(),
+      ib('Labels', 'tag', () => labelsDialog(m)),
+    )
+    if (folder === 'inbox')
+      icons.push(ib('Archive', 'archive', () => move(m, { folder: 'archive' })))
+    if (folder === 'archive' || view.kind === 'folder')
+      icons.push(
+        ib('Move to Inbox', 'inbox', () => move(m, { folder: 'inbox' })),
+      )
+    if (folder !== 'trash' && folder !== 'drafts')
+      icons.push(ib('Move to…', 'folder', () => moveDialog(m)))
     if (folder === 'trash') {
-      actions.push(b('Restore to Inbox', 'inbox', () => move(m, { folder: 'inbox' })))
-      actions.push(b('Delete forever', 'trash', () => deleteForever(m), 'btn btn-danger btn-sm'))
+      actions.push(
+        b('Restore to Inbox', 'inbox', () => move(m, { folder: 'inbox' })),
+      )
+      actions.push(
+        b(
+          'Delete forever',
+          'trash',
+          () => deleteForever(m),
+          'btn btn-danger btn-sm',
+        ),
+      )
     } else {
       icons.push(ib('Delete', 'trash', () => move(m, { folder: 'trash' })))
     }
-    if (folder !== 'trash' && folder !== 'sent' && folder !== 'drafts') icons.push(ib('Mark as unread', 'mail', () => markUnread(m)))
-    return h('div', { className: 'reader-toolbar' }, h('div', { className: 'reader-actions' }, ...actions), h('div', { className: 'reader-icons' }, ...icons))
+    if (folder !== 'trash' && folder !== 'sent' && folder !== 'drafts')
+      icons.push(ib('Mark as unread', 'mail', () => markUnread(m)))
+    return h(
+      'div',
+      { className: 'reader-toolbar' },
+      h('div', { className: 'reader-actions' }, ...actions),
+      h('div', { className: 'reader-icons' }, ...icons),
+    )
   }
 
   const openDraft = async (m: Summary) => {
@@ -1943,20 +3914,57 @@ async function renderMailbox(view: MailView = { kind: 'role', role: 'inbox' }) {
       // safe in Drafts until the user retries.
       const attachments: ComposeAttachmentIn[] = []
       for (const a of d.attachments ?? []) {
-        const res = await fetch(`${url(m.id)}/attachments/${encodeURIComponent(a.part_id)}`, { credentials: 'same-origin' })
+        const res = await fetch(
+          `${url(m.id)}/attachments/${encodeURIComponent(a.part_id)}`,
+          { credentials: 'same-origin' },
+        )
         if (!res.ok) throw new Error('attachment download failed')
         const buf = await res.arrayBuffer()
-        attachments.push({ name: a.name, content_type: a.content_type, data: bufToBase64(buf), size: buf.byteLength })
+        attachments.push({
+          name: a.name,
+          content_type: a.content_type,
+          data: bufToBase64(buf),
+          size: buf.byteLength,
+        })
       }
-      compose({ title: 'Draft', draftId: m.id, to: d.to.map(emailOf), cc: (d.cc ?? []).map(emailOf), subject: d.subject, text: d.text_body ?? '', html: d.html_body ?? undefined, attachments })
-    } catch { toast('Could not open the draft.') }
+      compose({
+        title: 'Draft',
+        draftId: m.id,
+        to: d.to.map(emailOf),
+        cc: (d.cc ?? []).map(emailOf),
+        subject: d.subject,
+        text: d.text_body ?? '',
+        html: d.html_body ?? undefined,
+        attachments,
+      })
+    } catch {
+      toast('Could not open the draft.')
+    }
   }
 
   const loadMoreFooter = () => {
-    if (loadedQuery !== query || all.length === 0 || all.length >= total) return undefined
-    return h('div', { className: 'load-more' },
-      h('span', { className: 'load-more-count' }, `Showing ${all.length} of ${total}`),
-      btn('btn btn-secondary btn-sm', loadingMore ? 'Loading…' : 'Load more', undefined, { disabled: loadingMore, onclick: () => { void loadMore() } }))
+    if (loadedQuery !== query || all.length === 0 || all.length >= total)
+      return undefined
+    return h(
+      'div',
+      { className: 'load-more' },
+      h(
+        'span',
+        { className: 'load-more-count' },
+        `Showing ${all.length} of ${total}`,
+      ),
+      btn(
+        'btn btn-secondary btn-sm',
+        loadingMore ? 'Loading…' : 'Load more',
+        undefined,
+        {
+          disabled: loadingMore,
+          onclick: () => {
+            void loadMore()
+          },
+        },
+      ),
+    )
   }
 
   /** Opened threads and their fetched details, kept across redraws. */
@@ -1974,39 +3982,72 @@ async function renderMailbox(view: MailView = { kind: 'role', role: 'inbox' }) {
     }
   }
 
-  const openFromList = (m: Summary, i: number, wasUnread: boolean, total: number) => {
+  const openFromList = (
+    m: Summary,
+    i: number,
+    wasUnread: boolean,
+    total: number,
+  ) => {
     // A draft opens in the composer only when it really is one: the
     // $draft keyword, or listed in this Drafts folder. A thread fetch
     // is account-wide, so an expanded Drafts conversation can also
     // hold the original message — opening that in the composer would
     // let an autosave destroy it (the server refuses non-draft ids
     // too, but the composer must never offer the edit).
-    const isDraft = m.is_draft || (folder === 'drafts' && all.some((s) => s.id === m.id))
+    const isDraft =
+      m.is_draft || (folder === 'drafts' && all.some((s) => s.id === m.id))
     if (isDraft) return void openDraft(m)
     if (wasUnread) {
-      api(`${url(m.id)}/seen`, { method: 'POST', body: JSON.stringify({ seen: true }) }).then(() => {
-        syncSummary(m.id, { is_read: true })
-        writeListCache(email, mb, key, all)
-        loadFolders()
-        draw()
-      }, () => {})
+      api(`${url(m.id)}/seen`, {
+        method: 'POST',
+        body: JSON.stringify({ seen: true }),
+      }).then(
+        () => {
+          syncSummary(m.id, { is_read: true })
+          writeListCache(email, mb, key, all)
+          loadFolders()
+          draw()
+        },
+        () => {},
+      )
     }
     current = m.id
     draw()
     ui.show()
-    openMessageAt(url(m.id), ui.readerBody, undefined, () => { signOut(); renderLogin() }, `${i + 1} of ${total}`, toolbar(m), htmlBodyMinter(url(m.id)))
+    openMessageAt(
+      url(m.id),
+      ui.readerBody,
+      undefined,
+      () => {
+        signOut()
+        renderLogin()
+      },
+      `${i + 1} of ${total}`,
+      toolbar(m),
+      htmlBodyMinter(url(m.id)),
+    )
   }
 
   const toggleThread = (g: ThreadGroup) => {
-    if (expandedThreads.has(g.id)) { expandedThreads.delete(g.id); draw(); return }
+    if (expandedThreads.has(g.id)) {
+      expandedThreads.delete(g.id)
+      draw()
+      return
+    }
     expandedThreads.add(g.id)
     draw()
     // The loaded page's count is only a lower bound: a thread's other
     // messages may sit on later pages or in other folders, so a count
     // of one on this page does not prove the thread is a singleton.
     // Expand always fetches a real thread id once and caches it.
-    if (!threadDetails.has(g.id) && !g.id.startsWith('msg:') && !threadFetches.has(g.id)) {
-      const p = api<{ thread: ThreadDetail }>(`${base}/threads/${encodeURIComponent(g.id)}`)
+    if (
+      !threadDetails.has(g.id) &&
+      !g.id.startsWith('msg:') &&
+      !threadFetches.has(g.id)
+    ) {
+      const p = api<{ thread: ThreadDetail }>(
+        `${base}/threads/${encodeURIComponent(g.id)}`,
+      )
       threadFetches.set(g.id, p)
       p.then(({ thread }) => {
         threadDetails.set(g.id, thread)
@@ -2015,53 +4056,101 @@ async function renderMailbox(view: MailView = { kind: 'role', role: 'inbox' }) {
         for (const d of thread.messages) {
           const u = url(d.id)
           if (!messageCache.has(u)) {
-            while (messageCache.size >= MESSAGE_CACHE_MAX) messageCache.delete(messageCache.keys().next().value!)
-            messageCache.set(u, { at: Date.now(), p: Promise.resolve({ message: d }) })
+            while (messageCache.size >= MESSAGE_CACHE_MAX)
+              messageCache.delete(messageCache.keys().next().value!)
+            messageCache.set(u, {
+              at: Date.now(),
+              p: Promise.resolve({ message: d }),
+            })
           }
         }
         draw()
-      }).catch((err) => {
-        if ((err as HttpError).status === 401) { signOut(); renderLogin(); return }
-        toast('Could not load this conversation.')
-      }).finally(() => { threadFetches.delete(g.id) })
+      })
+        .catch((err) => {
+          if ((err as HttpError).status === 401) {
+            signOut()
+            renderLogin()
+            return
+          }
+          toast('Could not load this conversation.')
+        })
+        .finally(() => {
+          threadFetches.delete(g.id)
+        })
     }
   }
 
   const draw = () => {
     // When the loaded list already matches the query (server-side search),
     // show it as-is: a body-only hit would fail the local from/subject/preview filter.
-    const shown = loadedQuery === query ? all : all.filter((m) => matches(m, query))
+    const shown =
+      loadedQuery === query ? all : all.filter((m) => matches(m, query))
     const unread = all.filter((m) => !m.is_read).length
     unreadChip.textContent = `${unread} unread`
     unreadChip.hidden = folder !== 'inbox' || !unread
     const [emptyTitle, emptyText] = meta.empty
-    fillThreadList(ui.list, groupThreads(shown, folder === 'sent' || folder === 'drafts'), {
-      current,
-      showTo: folder === 'sent' || folder === 'drafts',
-      empty: query ? emptyState('search', 'No matches', `Nothing in ${meta.label} matches “${query}”.`) : emptyState(meta.icon, emptyTitle, emptyText),
-      footer: loadMoreFooter(),
-      expanded: expandedThreads,
-      threads: threadDetails,
-      onToggle: (g) => { toggleThread(g) },
-      onOpen: (m, i, wasUnread, total) => openFromList(m, i, wasUnread, total),
-      onStar: folder === 'drafts' ? undefined : (m) => { void toggleStar(m) },
-      onIntent: folder === 'drafts' ? undefined : (m) => prefetchMessage(url(m.id)),
-    })
+    fillThreadList(
+      ui.list,
+      groupThreads(shown, folder === 'sent' || folder === 'drafts'),
+      {
+        current,
+        showTo: folder === 'sent' || folder === 'drafts',
+        empty: query
+          ? emptyState(
+              'search',
+              'No matches',
+              `Nothing in ${meta.label} matches “${query}”.`,
+            )
+          : emptyState(meta.icon, emptyTitle, emptyText),
+        footer: loadMoreFooter(),
+        expanded: expandedThreads,
+        threads: threadDetails,
+        onToggle: (g) => {
+          toggleThread(g)
+        },
+        onOpen: (m, i, wasUnread, total) =>
+          openFromList(m, i, wasUnread, total),
+        onStar:
+          folder === 'drafts'
+            ? undefined
+            : (m) => {
+                void toggleStar(m)
+              },
+        onIntent:
+          folder === 'drafts' ? undefined : (m) => prefetchMessage(url(m.id)),
+      },
+    )
   }
 
   const params = (extra: Record<string, string> = {}) => {
-    const p = new URLSearchParams({ ...viewParams(view), limit: '50', ...extra })
+    const p = new URLSearchParams({
+      ...viewParams(view),
+      limit: '50',
+      ...extra,
+    })
     if (query) p.set('q', query)
     return p
   }
 
   const load = async () => {
-    if (!mb) { ui.list.replaceChildren(emptyState('inbox', 'No mailbox yet', 'Your account has no mailbox. Contact your administrator.')); return }
+    if (!mb) {
+      ui.list.replaceChildren(
+        emptyState(
+          'inbox',
+          'No mailbox yet',
+          'Your account has no mailbox. Contact your administrator.',
+        ),
+      )
+      return
+    }
     if (!all.length) ui.list.replaceChildren(skeleton())
     const restore = busy(refresh, '')
     refresh.classList.add('is-spinning')
     try {
-      const { messages: fresh, total: t } = await api<{ messages: Summary[]; total: number }>(`${base}/messages?${params()}`)
+      const { messages: fresh, total: t } = await api<{
+        messages: Summary[]
+        total: number
+      }>(`${base}/messages?${params()}`)
       const read = new Set(all.filter((m) => m.is_read).map((m) => m.id))
       all = fresh.map((m) => ({ ...m, is_read: m.is_read || read.has(m.id) }))
       total = t
@@ -2071,27 +4160,52 @@ async function renderMailbox(view: MailView = { kind: 'role', role: 'inbox' }) {
       synced.textContent = `Synced ${fmtTime(new Date())}`
       draw()
     } catch (err) {
-      if ((err as HttpError).status === 401) { signOut(); return renderLogin() }
+      if ((err as HttpError).status === 401) {
+        signOut()
+        return renderLogin()
+      }
       if ((err as HttpError).status === 404 && view.kind === 'folder') {
-        ui.list.replaceChildren(emptyState('folder', 'Folder not found', 'This folder was deleted or renamed elsewhere.'))
+        ui.list.replaceChildren(
+          emptyState(
+            'folder',
+            'Folder not found',
+            'This folder was deleted or renamed elsewhere.',
+          ),
+        )
         return
       }
-      if (all.length) { synced.textContent = 'Offline · showing saved list'; return }
-      ui.list.replaceChildren(errorState(errorText[(err as HttpError).code] ?? 'Could not load messages.', load))
-    } finally { restore(); refresh.classList.remove('is-spinning') }
+      if (all.length) {
+        synced.textContent = 'Offline · showing saved list'
+        return
+      }
+      ui.list.replaceChildren(
+        errorState(
+          errorText[(err as HttpError).code] ?? 'Could not load messages.',
+          load,
+        ),
+      )
+    } finally {
+      restore()
+      refresh.classList.remove('is-spinning')
+    }
   }
   const loadMore = async () => {
     if (loadingMore || loadedQuery !== query || all.length >= total) return
     loadingMore = true
     draw()
     try {
-      const { messages, total: t } = await api<{ messages: Summary[]; total: number }>(`${base}/messages?${params({ position: String(all.length) })}`)
+      const { messages, total: t } = await api<{
+        messages: Summary[]
+        total: number
+      }>(`${base}/messages?${params({ position: String(all.length) })}`)
       total = t
       const seen = new Set(all.map((m) => m.id))
       const read = new Set(all.filter((m) => m.is_read).map((m) => m.id))
       all = [
         ...all,
-        ...messages.filter((m) => !seen.has(m.id)).map((m) => ({ ...m, is_read: m.is_read || read.has(m.id) })),
+        ...messages
+          .filter((m) => !seen.has(m.id))
+          .map((m) => ({ ...m, is_read: m.is_read || read.has(m.id) })),
       ]
       loadedQuery = query
       writeListCache(email, mb, key, all)
@@ -2110,7 +4224,10 @@ async function renderMailbox(view: MailView = { kind: 'role', role: 'inbox' }) {
     if (folder === 'inbox') setTimeout(load, 1500) // a message sent to yourself arrives shortly
   }
 
-  refresh.onclick = () => { load(); loadFolders() }
+  refresh.onclick = () => {
+    load()
+    loadFolders()
+  }
   loadFolders()
   // Live new-mail stream: one EventSource per mailbox view, shared
   // server-side with every other tab on the same mailbox. While it is
@@ -2122,70 +4239,178 @@ async function renderMailbox(view: MailView = { kind: 'role', role: 'inbox' }) {
     mailStream?.close()
     const es = new EventSource(`${base}/events`)
     mailStream = es
-    es.addEventListener('hello', () => { streamLive = true })
-    es.addEventListener('new-mail', (ev) => {
-      const data = JSON.parse((ev as MessageEvent).data) as { new: number; total: number }
-      pendingNew += data.new
-      toast(pendingNew === 1 ? '1 new message' : `${pendingNew} new messages`, { label: 'Show', run: () => {
-        pendingNew = 0
-        if (folder === 'inbox') { load(); loadFolders() } else { location.hash = '#/' }
-      } })
+    es.addEventListener('hello', () => {
+      streamLive = true
     })
-    es.onerror = () => { streamLive = false }
+    es.addEventListener('new-mail', (ev) => {
+      const data = JSON.parse((ev as MessageEvent).data) as {
+        new: number
+        total: number
+      }
+      pendingNew += data.new
+      toast(pendingNew === 1 ? '1 new message' : `${pendingNew} new messages`, {
+        label: 'Show',
+        run: () => {
+          pendingNew = 0
+          if (folder === 'inbox') {
+            load()
+            loadFolders()
+          } else {
+            location.hash = '#/'
+          }
+        },
+      })
+    })
+    es.onerror = () => {
+      streamLive = false
+    }
   }
   openStream()
   // Fallback while the stream is down: the old 30 s poll.
-  tempTimers.push(window.setInterval(() => { if (!document.hidden && !streamLive) { load(); loadFolders() } }, 30_000))
-  if (all.length) { draw(); load() } else await load()
+  tempTimers.push(
+    window.setInterval(() => {
+      if (!document.hidden && !streamLive) {
+        load()
+        loadFolders()
+      }
+    }, 30_000),
+  )
+  if (all.length) {
+    draw()
+    load()
+  } else await load()
 }
 
 // ----- folders, labels & filters page -----
-const FILTER_FIELDS: [FilterRule['field'], string][] = [['from', 'From'], ['to', 'To or Cc'], ['subject', 'Subject']]
-const FILTER_ACTIONS: [FilterRule['action'], string][] = [['move', 'Move to folder'], ['label', 'Add label'], ['star', 'Star it'], ['read', 'Mark as read']]
+const FILTER_FIELDS: [FilterRule['field'], string][] = [
+  ['from', 'From'],
+  ['to', 'To or Cc'],
+  ['subject', 'Subject'],
+]
+const FILTER_ACTIONS: [FilterRule['action'], string][] = [
+  ['move', 'Move to folder'],
+  ['label', 'Add label'],
+  ['star', 'Star it'],
+  ['read', 'Mark as read'],
+]
 
 function describeFilter(f: FilterRule) {
   const field = FILTER_FIELDS.find(([k]) => k === f.field)?.[1] ?? f.field
-  const then = f.action === 'move' ? `move to ${org.folders.find((x) => x.id === f.target)?.name ?? 'a deleted folder'}`
-    : f.action === 'label' ? `add label “${f.target}”` : f.action === 'star' ? 'star it' : 'mark as read'
+  const then =
+    f.action === 'move'
+      ? `move to ${org.folders.find((x) => x.id === f.target)?.name ?? 'a deleted folder'}`
+      : f.action === 'label'
+        ? `add label “${f.target}”`
+        : f.action === 'star'
+          ? 'star it'
+          : 'mark as read'
   return `If ${field} contains “${f.value}”, ${then}`
 }
 
 // ---------- Aliases and catch-all ----------
-type MailAlias = { id: string; address: string; mailbox_id: string; enabled: boolean; created_at: string }
-type CatchAll = { domain: string; target_address: string | null; enabled: boolean }
+type MailAlias = {
+  id: string
+  address: string
+  mailbox_id: string
+  enabled: boolean
+  created_at: string
+}
+type CatchAll = {
+  domain: string
+  target_address: string | null
+  enabled: boolean
+}
 
 async function renderOrganize() {
   const { email, mb } = await ensureAccount()
   const base = `/api/v1/mailboxes/${mb}`
-  setPage({ title: 'Organize', description: 'Manage your IRIS folders, labels, filters and contacts.', path: '/', noindex: true })
+  setPage({
+    title: 'Organize',
+    description: 'Manage your IRIS folders, labels, filters and contacts.',
+    path: '/',
+    noindex: true,
+  })
   let filters: FilterRule[] = []
 
-  const back = h('a', { href: '#/', className: 'btn btn-ghost btn-sm' }, icon('back'), h('span', { className: 'btn-label' }, 'Back to mail'))
-  const topbar = h('header', { className: 'topbar organize-top' }, brand(location.hostname), back,
-    h('div', { className: 'topbar-right' }, accountChip(email)))
+  const back = h(
+    'a',
+    { href: '#/', className: 'btn btn-ghost btn-sm' },
+    icon('back'),
+    h('span', { className: 'btn-label' }, 'Back to mail'),
+  )
+  const topbar = h(
+    'header',
+    { className: 'topbar organize-top' },
+    brand(location.hostname),
+    back,
+    h('div', { className: 'topbar-right' }, accountChip(email)),
+  )
   const folderList = h('ul', { className: 'org-list' })
   const labelList = h('ul', { className: 'org-list' })
   const filterList = h('ul', { className: 'org-list' })
   const row = (ic: string, text: string, ...actions: HTMLElement[]) =>
-    h('li', { className: 'org-row' }, icon(ic, 'icon icon-sm'), h('span', { className: 'org-name' }, text), h('span', { className: 'org-actions' }, ...actions))
-  const empty = (text: string) => h('li', { className: 'org-empty muted' }, text)
+    h(
+      'li',
+      { className: 'org-row' },
+      icon(ic, 'icon icon-sm'),
+      h('span', { className: 'org-name' }, text),
+      h('span', { className: 'org-actions' }, ...actions),
+    )
+  const empty = (text: string) =>
+    h('li', { className: 'org-empty muted' }, text)
 
   const drawFolders = () => {
     const custom = customFolders()
-    folderList.replaceChildren(...(custom.length ? custom.map((f) => row('folder', `${f.name}${f.total ? ` · ${f.total}` : ''}`,
-      btn('btn btn-ghost btn-sm', 'Rename', 'pen', { onclick: () => renameFolder(f) }),
-      btn('btn btn-ghost btn-sm', 'Delete', 'trash', { onclick: () => deleteFolder(f) })))
-      : [empty('No folders yet. Folders hold messages you move into them.')]))
+    folderList.replaceChildren(
+      ...(custom.length
+        ? custom.map((f) =>
+            row(
+              'folder',
+              `${f.name}${f.total ? ` · ${f.total}` : ''}`,
+              btn('btn btn-ghost btn-sm', 'Rename', 'pen', {
+                onclick: () => renameFolder(f),
+              }),
+              btn('btn btn-ghost btn-sm', 'Delete', 'trash', {
+                onclick: () => deleteFolder(f),
+              }),
+            ),
+          )
+        : [empty('No folders yet. Folders hold messages you move into them.')]),
+    )
   }
   const drawLabels = () => {
-    labelList.replaceChildren(...(org.labels.length ? org.labels.map((l) => row('tag', l,
-      btn('btn btn-ghost btn-sm', 'Delete', 'trash', { onclick: () => deleteLabel(l) })))
-      : [empty('No labels yet. A message can have several labels.')]))
+    labelList.replaceChildren(
+      ...(org.labels.length
+        ? org.labels.map((l) =>
+            row(
+              'tag',
+              l,
+              btn('btn btn-ghost btn-sm', 'Delete', 'trash', {
+                onclick: () => deleteLabel(l),
+              }),
+            ),
+          )
+        : [empty('No labels yet. A message can have several labels.')]),
+    )
   }
   const drawFilters = () => {
-    filterList.replaceChildren(...(filters.length ? filters.map((f) => row('filter', describeFilter(f),
-      btn('btn btn-ghost btn-sm', 'Delete', 'trash', { onclick: () => deleteFilter(f) })))
-      : [empty('No filters yet. Add one below to sort new mail automatically.')]))
+    filterList.replaceChildren(
+      ...(filters.length
+        ? filters.map((f) =>
+            row(
+              'filter',
+              describeFilter(f),
+              btn('btn btn-ghost btn-sm', 'Delete', 'trash', {
+                onclick: () => deleteFilter(f),
+              }),
+            ),
+          )
+        : [
+            empty(
+              'No filters yet. Add one below to sort new mail automatically.',
+            ),
+          ]),
+    )
     drawForm()
   }
 
@@ -2195,28 +4420,88 @@ async function renderOrganize() {
   let contacts: Contact[] = []
   let editing: Contact | null = null
   const drawContacts = () => {
-    const sorted = [...contacts].sort((a, b) => a.name.localeCompare(b.name) || a.email.localeCompare(b.email))
-    contactList.replaceChildren(...(sorted.length ? sorted.map((c) => row('account', `${c.name} · ${c.email}`,
-      btn('btn btn-ghost btn-sm', 'Edit', 'pen', { onclick: () => editContact(c) }),
-      btn('btn btn-ghost btn-sm', 'Delete', 'trash', { onclick: () => deleteContact(c) })))
-      : [empty('No contacts yet. Add people you email often and they will show up as suggestions in To, Cc and Bcc.')]))
-    if (contacts.length >= 100) contactList.append(h('li', { className: 'org-empty muted' }, 'Showing the first 100 contacts.'))
+    const sorted = [...contacts].sort(
+      (a, b) => a.name.localeCompare(b.name) || a.email.localeCompare(b.email),
+    )
+    contactList.replaceChildren(
+      ...(sorted.length
+        ? sorted.map((c) =>
+            row(
+              'account',
+              `${c.name} · ${c.email}`,
+              btn('btn btn-ghost btn-sm', 'Edit', 'pen', {
+                onclick: () => editContact(c),
+              }),
+              btn('btn btn-ghost btn-sm', 'Delete', 'trash', {
+                onclick: () => deleteContact(c),
+              }),
+            ),
+          )
+        : [
+            empty(
+              'No contacts yet. Add people you email often and they will show up as suggestions in To, Cc and Bcc.',
+            ),
+          ]),
+    )
+    if (contacts.length >= 100)
+      contactList.append(
+        h(
+          'li',
+          { className: 'org-empty muted' },
+          'Showing the first 100 contacts.',
+        ),
+      )
   }
-  const contactName = h('input', { id: 'ct-name', type: 'text', autocomplete: 'off', spellcheck: false, placeholder: 'Ada Lovelace' }) as HTMLInputElement
-  const contactEmail = h('input', { id: 'ct-email', type: 'text', autocomplete: 'off', spellcheck: false, placeholder: 'ada@example.com' }) as HTMLInputElement
+  const contactName = h('input', {
+    id: 'ct-name',
+    type: 'text',
+    autocomplete: 'off',
+    spellcheck: false,
+    placeholder: 'Ada Lovelace',
+  }) as HTMLInputElement
+  const contactEmail = h('input', {
+    id: 'ct-email',
+    type: 'text',
+    autocomplete: 'off',
+    spellcheck: false,
+    placeholder: 'ada@example.com',
+  }) as HTMLInputElement
   const contactError = h('div', { className: 'form-error', role: 'alert' })
-  const contactSave = h('button', { type: 'submit', className: 'btn btn-primary' }, icon('plus'), h('span', { className: 'btn-label' }, 'Add contact')) as HTMLButtonElement
-  const contactCancel = h('button', { type: 'button', className: 'btn btn-ghost btn-sm', hidden: true }, 'Cancel editing')
-  const contactForm = h('form', { className: 'org-form' },
-    h('div', { className: 'field' }, h('label', { htmlFor: 'ct-name' }, 'Name'), contactName),
-    h('div', { className: 'field org-grow org-span-2' }, h('label', { htmlFor: 'ct-email' }, 'Email'), contactEmail),
+  const contactSave = h(
+    'button',
+    { type: 'submit', className: 'btn btn-primary' },
+    icon('plus'),
+    h('span', { className: 'btn-label' }, 'Add contact'),
+  ) as HTMLButtonElement
+  const contactCancel = h(
+    'button',
+    { type: 'button', className: 'btn btn-ghost btn-sm', hidden: true },
+    'Cancel editing',
+  )
+  const contactForm = h(
+    'form',
+    { className: 'org-form' },
+    h(
+      'div',
+      { className: 'field' },
+      h('label', { htmlFor: 'ct-name' }, 'Name'),
+      contactName,
+    ),
+    h(
+      'div',
+      { className: 'field org-grow org-span-2' },
+      h('label', { htmlFor: 'ct-email' }, 'Email'),
+      contactEmail,
+    ),
     h('div', { className: 'org-submit' }, contactSave, contactCancel),
-    contactError)
+    contactError,
+  )
   const resetContactForm = () => {
     editing = null
     contactName.value = ''
     contactEmail.value = ''
-    ;(contactSave.querySelector('.btn-label') as HTMLElement).textContent = 'Add contact'
+    ;(contactSave.querySelector('.btn-label') as HTMLElement).textContent =
+      'Add contact'
     contactCancel.hidden = true
     contactError.replaceChildren()
   }
@@ -2224,7 +4509,8 @@ async function renderOrganize() {
     editing = c
     contactName.value = c.name
     contactEmail.value = c.email
-    ;(contactSave.querySelector('.btn-label') as HTMLElement).textContent = 'Save changes'
+    ;(contactSave.querySelector('.btn-label') as HTMLElement).textContent =
+      'Save changes'
     contactCancel.hidden = false
     contactError.replaceChildren()
     contactName.focus()
@@ -2235,15 +4521,24 @@ async function renderOrganize() {
     contactError.replaceChildren()
     const name = contactName.value.trim()
     const email = contactEmail.value.trim()
-    if (!name || !email) { contactError.append(h('span', {}, 'Enter a name and an email address.')); return }
+    if (!name || !email) {
+      contactError.append(h('span', {}, 'Enter a name and an email address.'))
+      return
+    }
     const restore = busy(contactSave, 'Saving…')
     try {
       if (editing) {
-        const { contact } = await api<{ contact: Contact }>(`/api/v1/contacts/${encodeURIComponent(editing.id)}`, { method: 'PATCH', body: JSON.stringify({ name, email }) })
-        contacts = contacts.map((x) => x.id === contact.id ? contact : x)
+        const { contact } = await api<{ contact: Contact }>(
+          `/api/v1/contacts/${encodeURIComponent(editing.id)}`,
+          { method: 'PATCH', body: JSON.stringify({ name, email }) },
+        )
+        contacts = contacts.map((x) => (x.id === contact.id ? contact : x))
         toast('Contact saved')
       } else {
-        const { contact } = await api<{ contact: Contact }>('/api/v1/contacts', { method: 'POST', body: JSON.stringify({ name, email }) })
+        const { contact } = await api<{ contact: Contact }>(
+          '/api/v1/contacts',
+          { method: 'POST', body: JSON.stringify({ name, email }) },
+        )
         contacts = [...contacts, contact]
         toast('Contact added')
       }
@@ -2252,95 +4547,227 @@ async function renderOrganize() {
       drawContacts()
     } catch (err) {
       restore()
-      if ((err as HttpError).status === 401) { account = null; return renderLogin() }
+      if ((err as HttpError).status === 401) {
+        account = null
+        return renderLogin()
+      }
       contactError.replaceChildren(icon('alert'), h('span', {}, orgError(err)))
     }
   }
   const deleteContact = async (c: Contact) => {
-    if (!(await confirmDialog(`Delete “${c.name}”?`, 'The contact is removed from your address book.', 'Delete contact'))) return
+    if (
+      !(await confirmDialog(
+        `Delete “${c.name}”?`,
+        'The contact is removed from your address book.',
+        'Delete contact',
+      ))
+    )
+      return
     try {
-      await api(`/api/v1/contacts/${encodeURIComponent(c.id)}`, { method: 'DELETE' })
+      await api(`/api/v1/contacts/${encodeURIComponent(c.id)}`, {
+        method: 'DELETE',
+      })
       contacts = contacts.filter((x) => x.id !== c.id)
       if (editing?.id === c.id) resetContactForm()
-      drawContacts(); toast('Contact deleted')
-    } catch (err) { toast(orgError(err)) }
+      drawContacts()
+      toast('Contact deleted')
+    } catch (err) {
+      toast(orgError(err))
+    }
   }
 
-  const renameFolder = (f: FolderInfo) => promptDialog({
-    title: 'Rename folder', label: 'Folder name', value: f.name, confirm: 'Rename',
-    submit: async (v) => {
-      try {
-        await api(`${base}/folders/${encodeURIComponent(f.id)}`, { method: 'PATCH', body: JSON.stringify({ name: v }) })
-        f.name = v.trim()
-        drawFolders(); drawFilters()
-        return null
-      } catch (err) { return orgError(err) }
-    },
-  })
+  const renameFolder = (f: FolderInfo) =>
+    promptDialog({
+      title: 'Rename folder',
+      label: 'Folder name',
+      value: f.name,
+      confirm: 'Rename',
+      submit: async (v) => {
+        try {
+          await api(`${base}/folders/${encodeURIComponent(f.id)}`, {
+            method: 'PATCH',
+            body: JSON.stringify({ name: v }),
+          })
+          f.name = v.trim()
+          drawFolders()
+          drawFilters()
+          return null
+        } catch (err) {
+          return orgError(err)
+        }
+      },
+    })
   const deleteFolder = async (f: FolderInfo) => {
-    if (!(await confirmDialog(`Delete “${f.name}”?`, 'Only empty folders can be deleted. Messages are never deleted with a folder.', 'Delete folder'))) return
+    if (
+      !(await confirmDialog(
+        `Delete “${f.name}”?`,
+        'Only empty folders can be deleted. Messages are never deleted with a folder.',
+        'Delete folder',
+      ))
+    )
+      return
     try {
-      await api(`${base}/folders/${encodeURIComponent(f.id)}`, { method: 'DELETE' })
+      await api(`${base}/folders/${encodeURIComponent(f.id)}`, {
+        method: 'DELETE',
+      })
       org.folders = org.folders.filter((x) => x.id !== f.id)
-      drawFolders(); toast('Folder deleted')
-    } catch (err) { toast(orgError(err)) }
+      drawFolders()
+      toast('Folder deleted')
+    } catch (err) {
+      toast(orgError(err))
+    }
   }
   const deleteLabel = async (l: string) => {
-    if (!(await confirmDialog(`Delete label “${l}”?`, 'The label is removed from every message. The messages themselves stay.', 'Delete label'))) return
+    if (
+      !(await confirmDialog(
+        `Delete label “${l}”?`,
+        'The label is removed from every message. The messages themselves stay.',
+        'Delete label',
+      ))
+    )
+      return
     try {
       await api(`${base}/labels/${encodeURIComponent(l)}`, { method: 'DELETE' })
       org.labels = org.labels.filter((x) => x !== l)
-      drawLabels(); drawForm(); toast('Label deleted')
-    } catch (err) { toast(orgError(err)) }
+      drawLabels()
+      drawForm()
+      toast('Label deleted')
+    } catch (err) {
+      toast(orgError(err))
+    }
   }
   const deleteFilter = async (f: FilterRule) => {
     try {
-      await api(`${base}/filters/${encodeURIComponent(f.id)}`, { method: 'DELETE' })
+      await api(`${base}/filters/${encodeURIComponent(f.id)}`, {
+        method: 'DELETE',
+      })
       filters = filters.filter((x) => x.id !== f.id)
-      drawFilters(); toast('Filter deleted')
-    } catch (err) { toast(orgError(err)) }
+      drawFilters()
+      toast('Filter deleted')
+    } catch (err) {
+      toast(orgError(err))
+    }
   }
 
   // Add-filter form.
   const select = (id: string, options: [string, string][]) =>
-    h('select', { id, className: 'org-select' }, ...options.map(([v, l]) => h('option', { value: v }, l))) as HTMLSelectElement
+    h(
+      'select',
+      { id, className: 'org-select' },
+      ...options.map(([v, l]) => h('option', { value: v }, l)),
+    ) as HTMLSelectElement
   const field = select('f-field', FILTER_FIELDS)
-  const value = h('input', { id: 'f-value', type: 'text', autocomplete: 'off', spellcheck: false, placeholder: 'e.g. newsletter@shop.com' }) as HTMLInputElement
+  const value = h('input', {
+    id: 'f-value',
+    type: 'text',
+    autocomplete: 'off',
+    spellcheck: false,
+    placeholder: 'e.g. newsletter@shop.com',
+  }) as HTMLInputElement
   const action = select('f-action', FILTER_ACTIONS)
-  const target = h('select', { id: 'f-target', className: 'org-select' }) as HTMLSelectElement
-  const targetRow = h('div', { className: 'field' }, h('label', { htmlFor: 'f-target' }, 'Target'), target)
+  const target = h('select', {
+    id: 'f-target',
+    className: 'org-select',
+  }) as HTMLSelectElement
+  const targetRow = h(
+    'div',
+    { className: 'field' },
+    h('label', { htmlFor: 'f-target' }, 'Target'),
+    target,
+  )
   const formError = h('div', { className: 'form-error', role: 'alert' })
-  const add = h('button', { type: 'submit', className: 'btn btn-primary' }, icon('plus'), h('span', { className: 'btn-label' }, 'Add filter')) as HTMLButtonElement
+  const add = h(
+    'button',
+    { type: 'submit', className: 'btn btn-primary' },
+    icon('plus'),
+    h('span', { className: 'btn-label' }, 'Add filter'),
+  ) as HTMLButtonElement
   const drawForm = () => {
     const kind = action.value
-    const opts: [string, string][] = kind === 'move'
-      ? org.folders.filter((f) => f.role === 'archive' || f.role === 'trash' || f.role === 'custom').map((f) => [f.id, f.name])
-      : kind === 'label' ? org.labels.map((l) => [l, l]) : []
+    const opts: [string, string][] =
+      kind === 'move'
+        ? org.folders
+            .filter(
+              (f) =>
+                f.role === 'archive' ||
+                f.role === 'trash' ||
+                f.role === 'custom',
+            )
+            .map((f) => [f.id, f.name])
+        : kind === 'label'
+          ? org.labels.map((l) => [l, l])
+          : []
     const keep = target.value
-    target.replaceChildren(...opts.map(([v, l]) => h('option', { value: v }, l)))
+    target.replaceChildren(
+      ...opts.map(([v, l]) => h('option', { value: v }, l)),
+    )
     if (opts.some(([v]) => v === keep)) target.value = keep
     targetRow.hidden = kind !== 'move' && kind !== 'label'
-    ;(targetRow.querySelector('label') as HTMLLabelElement).textContent = kind === 'move' ? 'Folder' : 'Label'
+    ;(targetRow.querySelector('label') as HTMLLabelElement).textContent =
+      kind === 'move' ? 'Folder' : 'Label'
     add.disabled = !targetRow.hidden && !opts.length
-    formError.replaceChildren(...(!targetRow.hidden && !opts.length ? [h('span', {}, kind === 'label' ? 'Create a label first.' : 'Create a folder first.')] : []))
+    formError.replaceChildren(
+      ...(!targetRow.hidden && !opts.length
+        ? [
+            h(
+              'span',
+              {},
+              kind === 'label'
+                ? 'Create a label first.'
+                : 'Create a folder first.',
+            ),
+          ]
+        : []),
+    )
   }
   action.onchange = drawForm
   value.oninput = () => value.removeAttribute('aria-invalid')
-  const form = h('form', { className: 'org-form' },
-    h('div', { className: 'field' }, h('label', { htmlFor: 'f-field' }, 'If'), field),
-    h('div', { className: 'field org-grow' }, h('label', { htmlFor: 'f-value' }, 'Contains'), value),
-    h('div', { className: 'field' }, h('label', { htmlFor: 'f-action' }, 'Then'), action),
+  const form = h(
+    'form',
+    { className: 'org-form' },
+    h(
+      'div',
+      { className: 'field' },
+      h('label', { htmlFor: 'f-field' }, 'If'),
+      field,
+    ),
+    h(
+      'div',
+      { className: 'field org-grow' },
+      h('label', { htmlFor: 'f-value' }, 'Contains'),
+      value,
+    ),
+    h(
+      'div',
+      { className: 'field' },
+      h('label', { htmlFor: 'f-action' }, 'Then'),
+      action,
+    ),
     targetRow,
     h('div', { className: 'org-submit' }, add),
-    formError)
+    formError,
+  )
   form.onsubmit = async (e) => {
     e.preventDefault()
     formError.replaceChildren()
-    if (!value.value.trim()) { value.setAttribute('aria-invalid', 'true'); value.focus(); formError.append(h('span', {}, 'Enter the text to look for.')); return }
+    if (!value.value.trim()) {
+      value.setAttribute('aria-invalid', 'true')
+      value.focus()
+      formError.append(h('span', {}, 'Enter the text to look for.'))
+      return
+    }
     const restore = busy(add, 'Saving…')
     try {
-      const body = { field: field.value, value: value.value, action: action.value, target: targetRow.hidden ? null : target.value }
-      const { filter } = await api<{ filter: FilterRule }>(`${base}/filters`, { method: 'POST', body: JSON.stringify(body) })
+      const body = {
+        field: field.value,
+        value: value.value,
+        action: action.value,
+        target: targetRow.hidden ? null : target.value,
+      }
+      const { filter } = await api<{ filter: FilterRule }>(`${base}/filters`, {
+        method: 'POST',
+        body: JSON.stringify(body),
+      })
       filters = [...filters, filter]
       value.value = ''
       restore()
@@ -2348,22 +4775,59 @@ async function renderOrganize() {
       toast('Filter added')
     } catch (err) {
       restore()
-      if ((err as HttpError).status === 401) { account = null; return renderLogin() }
+      if ((err as HttpError).status === 401) {
+        account = null
+        return renderLogin()
+      }
       formError.replaceChildren(icon('alert'), h('span', {}, orgError(err)))
     }
   }
 
-  const section = (heading: string, text: string, list: HTMLElement, ...extra: HTMLElement[]) =>
-    h('section', { className: 'org-section' }, h('h2', {}, heading), h('p', { className: 'muted' }, text), list, ...extra)
+  const section = (
+    heading: string,
+    text: string,
+    list: HTMLElement,
+    ...extra: HTMLElement[]
+  ) =>
+    h(
+      'section',
+      { className: 'org-section' },
+      h('h2', {}, heading),
+      h('p', { className: 'muted' }, text),
+      list,
+      ...extra,
+    )
 
   // Signature: the sign-off the composer appends to new messages. The
   // editor has the same plain/rich modes as the composer; saving one
   // form derives the other on the server.
-  const sigText = h('textarea', { className: 'sig-text', ariaLabel: 'Signature (plain text)', placeholder: 'Best regards,\nAda' }) as HTMLTextAreaElement
-  const sigRich = makeRichEditor('', () => { sigStatus.textContent = '' })
+  const sigText = h('textarea', {
+    className: 'sig-text',
+    ariaLabel: 'Signature (plain text)',
+    placeholder: 'Best regards,\nAda',
+  }) as HTMLTextAreaElement
+  const sigRich = makeRichEditor('', () => {
+    sigStatus.textContent = ''
+  })
   let sigHtmlMode = false
-  const sigPlainBtn = h('button', { type: 'button', className: 'btn btn-ghost btn-sm', 'aria-pressed': 'true' }, 'Plain') as HTMLButtonElement
-  const sigRichBtn = h('button', { type: 'button', className: 'btn btn-ghost btn-sm', 'aria-pressed': 'false' }, 'Rich') as HTMLButtonElement
+  const sigPlainBtn = h(
+    'button',
+    {
+      type: 'button',
+      className: 'btn btn-ghost btn-sm',
+      'aria-pressed': 'true',
+    },
+    'Plain',
+  ) as HTMLButtonElement
+  const sigRichBtn = h(
+    'button',
+    {
+      type: 'button',
+      className: 'btn btn-ghost btn-sm',
+      'aria-pressed': 'false',
+    },
+    'Rich',
+  ) as HTMLButtonElement
   const setSigMode = (richMode: boolean) => {
     if (richMode === sigHtmlMode) return
     sigHtmlMode = richMode
@@ -2379,14 +4843,23 @@ async function renderOrganize() {
   sigRich.wrap.hidden = true
   const sigStatus = h('span', { className: 'compose-status' })
   const sigError = h('div', { className: 'form-error', role: 'alert' })
-  const sigSave = h('button', { type: 'button', className: 'btn btn-primary' }, icon('plus'), h('span', { className: 'btn-label' }, 'Save signature')) as HTMLButtonElement
+  const sigSave = h(
+    'button',
+    { type: 'button', className: 'btn btn-primary' },
+    icon('plus'),
+    h('span', { className: 'btn-label' }, 'Save signature'),
+  ) as HTMLButtonElement
   sigSave.onclick = async () => {
     sigError.replaceChildren()
     const restore = busy(sigSave, 'Saving…')
     try {
       const saved = await api<Signature>(`${base}/signature`, {
         method: 'PUT',
-        body: JSON.stringify(sigHtmlMode ? { text: '', html: sigRich.getHtml() } : { text: sigText.value, html: '' }),
+        body: JSON.stringify(
+          sigHtmlMode
+            ? { text: '', html: sigRich.getHtml() }
+            : { text: sigText.value, html: '' },
+        ),
       })
       signatureCache.set(base, saved)
       sigText.value = saved.text
@@ -2396,52 +4869,124 @@ async function renderOrganize() {
       toast('Signature saved')
     } catch (err) {
       restore()
-      if ((err as HttpError).status === 401) { account = null; return renderLogin() }
+      if ((err as HttpError).status === 401) {
+        account = null
+        return renderLogin()
+      }
       sigError.replaceChildren(icon('alert'), h('span', {}, orgError(err)))
     }
   }
-  const sigModeRow = h('div', { className: 'compose-mode', role: 'group', ariaLabel: 'Signature format' }, sigPlainBtn, sigRichBtn)
-  const sigBox = h('div', { className: 'sig-editor' }, sigModeRow, sigRich.wrap, sigText, sigError)
+  const sigModeRow = h(
+    'div',
+    { className: 'compose-mode', role: 'group', ariaLabel: 'Signature format' },
+    sigPlainBtn,
+    sigRichBtn,
+  )
+  const sigBox = h(
+    'div',
+    { className: 'sig-editor' },
+    sigModeRow,
+    sigRich.wrap,
+    sigText,
+    sigError,
+  )
   // ---------- Aliases ----------
   let aliases: MailAlias[] = []
   let aliasesAvailable = true
   const boxes = () => account?.boxes ?? []
   const aliasList = h('ul', { className: 'org-list' })
-  const aliasLocal = h('input', { className: 'input', type: 'text', placeholder: 'name', autocomplete: 'off', 'aria-label': 'Alias name' }) as HTMLInputElement
-  const aliasMailbox = h('select', { className: 'input', 'aria-label': 'Deliver into mailbox' }) as HTMLSelectElement
-  const aliasHint = h('p', { className: 'muted' }, 'Mail to the alias lands in the selected mailbox.')
-  const aliasAdd = btn('btn btn-primary btn-sm', 'Add alias', 'plus') as HTMLButtonElement
-  const aliasForm = h('div', { className: 'org-form-row' }, aliasLocal,
-    h('span', { className: 'muted' }, '@'), aliasMailbox, aliasAdd)
-  const aliasSection = section('Aliases', 'Extra addresses on your own domains that deliver into one of your mailboxes.', aliasList, aliasForm, aliasHint)
+  const aliasLocal = h('input', {
+    className: 'input',
+    type: 'text',
+    placeholder: 'name',
+    autocomplete: 'off',
+    'aria-label': 'Alias name',
+  }) as HTMLInputElement
+  const aliasMailbox = h('select', {
+    className: 'input',
+    'aria-label': 'Deliver into mailbox',
+  }) as HTMLSelectElement
+  const aliasHint = h(
+    'p',
+    { className: 'muted' },
+    'Mail to the alias lands in the selected mailbox.',
+  )
+  const aliasAdd = btn(
+    'btn btn-primary btn-sm',
+    'Add alias',
+    'plus',
+  ) as HTMLButtonElement
+  const aliasForm = h(
+    'div',
+    { className: 'org-form-row' },
+    aliasLocal,
+    h('span', { className: 'muted' }, '@'),
+    aliasMailbox,
+    aliasAdd,
+  )
+  const aliasSection = section(
+    'Aliases',
+    'Extra addresses on your own domains that deliver into one of your mailboxes.',
+    aliasList,
+    aliasForm,
+    aliasHint,
+  )
   const drawAliases = () => {
     aliasForm.style.display = aliasesAvailable ? '' : 'none'
     aliasHint.style.display = aliasesAvailable ? '' : 'none'
     const keepMailbox = aliasMailbox.value
-    aliasMailbox.replaceChildren(...boxes().map(b => h('option', { value: b.id }, b.email_address)))
-    if (keepMailbox && boxes().some(b => b.id === keepMailbox)) aliasMailbox.value = keepMailbox
+    aliasMailbox.replaceChildren(
+      ...boxes().map((b) => h('option', { value: b.id }, b.email_address)),
+    )
+    if (keepMailbox && boxes().some((b) => b.id === keepMailbox))
+      aliasMailbox.value = keepMailbox
     if (!aliasesAvailable) {
-      aliasList.replaceChildren(h('li', { className: 'muted' }, 'Alias management is not configured on this server.'))
+      aliasList.replaceChildren(
+        h(
+          'li',
+          { className: 'muted' },
+          'Alias management is not configured on this server.',
+        ),
+      )
       return
     }
-    const rows: Node[] = aliases.map(a => {
-      const mb = boxes().find(b => b.id === a.mailbox_id)
-      const del = btn('btn btn-ghost btn-sm danger', 'Delete', 'trash') as HTMLButtonElement
+    const rows: Node[] = aliases.map((a) => {
+      const mb = boxes().find((b) => b.id === a.mailbox_id)
+      const del = btn(
+        'btn btn-ghost btn-sm danger',
+        'Delete',
+        'trash',
+      ) as HTMLButtonElement
       del.addEventListener('click', async () => {
-        if (!await confirmDialog('Delete alias', `Delete ${a.address}? This alias's route is removed. If the domain has a catch-all enabled, mail to it may still be delivered to the catch-all mailbox.`, 'Delete alias')) return
+        if (
+          !(await confirmDialog(
+            'Delete alias',
+            `Delete ${a.address}? This alias's route is removed. If the domain has a catch-all enabled, mail to it may still be delivered to the catch-all mailbox.`,
+            'Delete alias',
+          ))
+        )
+          return
         const restore = busy(del, 'Deleting…')
         try {
           await api(`/api/v1/aliases/${a.id}`, { method: 'DELETE' })
           toast('Alias deleted')
           await loadAliases()
-        } catch (err) { toast(orgError(err)) } finally { restore() }
+        } catch (err) {
+          toast(orgError(err))
+        } finally {
+          restore()
+        }
       })
-      return h('li', { className: 'org-item' },
+      return h(
+        'li',
+        { className: 'org-item' },
         h('span', { className: 'org-item-title' }, a.address),
         h('span', { className: 'muted' }, mb ? `→ ${mb.email_address}` : ''),
-        del)
+        del,
+      )
     })
-    if (rows.length === 0) rows.push(h('li', { className: 'muted' }, 'No aliases yet.'))
+    if (rows.length === 0)
+      rows.push(h('li', { className: 'muted' }, 'No aliases yet.'))
     aliasList.replaceChildren(...rows)
   }
   const loadAliases = async () => {
@@ -2452,23 +4997,35 @@ async function renderOrganize() {
     } catch (err) {
       const status = (err as HttpError).status
       if (status === 401) throw err
-      if (status === 503 || status === 404) { aliases = []; aliasesAvailable = false }
-      else toast(orgError(err))
+      if (status === 503 || status === 404) {
+        aliases = []
+        aliasesAvailable = false
+      } else toast(orgError(err))
     }
     drawAliases()
   }
   aliasAdd.addEventListener('click', async () => {
     const local = aliasLocal.value.trim()
-    const mb = boxes().find(b => b.id === aliasMailbox.value)
+    const mb = boxes().find((b) => b.id === aliasMailbox.value)
     if (!local || !mb) return
     const domain = mb.email_address.split('@')[1]
     const restore = busy(aliasAdd, 'Adding…')
     try {
-      await api('/api/v1/aliases', { method: 'POST', body: JSON.stringify({ address: `${local}@${domain}`, mailbox_id: mb.id }) })
+      await api('/api/v1/aliases', {
+        method: 'POST',
+        body: JSON.stringify({
+          address: `${local}@${domain}`,
+          mailbox_id: mb.id,
+        }),
+      })
       aliasLocal.value = ''
       toast('Alias added')
       await loadAliases()
-    } catch (err) { toast(orgError(err)) } finally { restore() }
+    } catch (err) {
+      toast(orgError(err))
+    } finally {
+      restore()
+    }
   })
 
   // ---------- Catch-all ----------
@@ -2501,8 +5058,11 @@ async function renderOrganize() {
   // Off, and the row offers a retry instead of a wrong state.
   const catchAllFailed = new Set<string>()
   const catchAllList = h('ul', { className: 'org-list' })
-  const catchAllSection = section('Catch-all', 'Any address on a domain with no mailbox or alias of its own lands in one mailbox. Only enable this on a domain you control: it catches typos, spam, and anything else sent to the domain.',
-    catchAllList)
+  const catchAllSection = section(
+    'Catch-all',
+    'Any address on a domain with no mailbox or alias of its own lands in one mailbox. Only enable this on a domain you control: it catches typos, spam, and anything else sent to the domain.',
+    catchAllList,
+  )
   // Disables a domain's catch-all (PUT target null). Disabling needs
   // no target address, so it works even for a domain with no mailbox
   // on it, where no target can be offered. (The Set path below lives
@@ -2514,7 +5074,10 @@ async function renderOrganize() {
     const restore = busy(offBtn, 'Saving…')
     let ok = false
     try {
-      const res = await api<CatchAll>(`/api/v1/domains/${encodeURIComponent(domain)}/catch-all`, { method: 'PUT', body: JSON.stringify({ target_address: null }) })
+      const res = await api<CatchAll>(
+        `/api/v1/domains/${encodeURIComponent(domain)}/catch-all`,
+        { method: 'PUT', body: JSON.stringify({ target_address: null }) },
+      )
       ok = true
       catchAlls.set(domain, res)
       catchAllSeq++
@@ -2524,7 +5087,9 @@ async function renderOrganize() {
       // buttons disabled with nothing left to re-enable them.
       catchAllPending.delete(domain)
       drawCatchAll()
-    } catch (err) { toast(orgError(err)) } finally {
+    } catch (err) {
+      toast(orgError(err))
+    } finally {
       catchAllPending.delete(domain)
       restore()
       // On failure no redraw happened, so rebuild the row from the
@@ -2536,121 +5101,215 @@ async function renderOrganize() {
   }
   const drawCatchAll = () => {
     if (!catchAllAvailable) {
-      catchAllList.replaceChildren(h('li', { className: 'muted' }, 'Catch-all is not configured on this server.'))
+      catchAllList.replaceChildren(
+        h(
+          'li',
+          { className: 'muted' },
+          'Catch-all is not configured on this server.',
+        ),
+      )
       return
     }
     if (catchAllDomains.length === 0) {
-      catchAllList.replaceChildren(h('li', { className: 'muted' }, 'No domains yet.'))
+      catchAllList.replaceChildren(
+        h('li', { className: 'muted' }, 'No domains yet.'),
+      )
       return
     }
-    catchAllList.replaceChildren(...catchAllDomains.map(domain => {
-      if (catchAllMissing.has(domain)) {
-        return h('li', { className: 'org-item' },
-          h('span', { className: 'org-item-title' }, domain),
-          h('span', { className: 'muted' }, 'Not on this server.'))
-      }
-      if (catchAllFailed.has(domain)) {
-        const retryBtn = btn('btn btn-ghost btn-sm', 'Retry', 'refresh') as HTMLButtonElement
-        retryBtn.addEventListener('click', () => {
-          // Disabled until the load settles: a second click while a
-          // batch load is running would start a concurrent load whose
-          // completion overwrites shared state out of order. The
-          // redraw at the end of the load replaces this button, so
-          // there is nothing to re-enable.
-          retryBtn.disabled = true
-          // The promise is caught, not discarded: loadCatchAll
-          // rethrows 401, and an unhandled rejection would leave the
-          // user on a dead session instead of sending them to login.
-          loadCatchAll().catch((err) => {
-            if ((err as HttpError).status === 401) { account = null; void renderLogin() }
-          })
-        })
-        return h('li', { className: 'org-item' },
-          h('span', { className: 'org-item-title' }, domain),
-          h('span', { className: 'muted' }, "Couldn't load catch-all."),
-          retryBtn)
-      }
-      const state = catchAlls.get(domain)
-      const targets = boxes().filter(b => b.email_address.toLowerCase().endsWith(`@${domain}`))
-      if (targets.length === 0) {
-        // No mailbox on this domain, so there is no target the server
-        // would accept: PUT rejects a target address on another
-        // domain, so a picker over the admin's other mailboxes would
-        // only fail. Offer what the API does allow instead: disabling
-        // a catch-all that is already set, and an honest pointer to
-        // link a mailbox on this domain first. Enabling with a
-        // mailbox from another domain needs a backend decision to
-        // relax that same-domain validation.
-        if (!state?.enabled) {
-          return h('li', { className: 'org-item' },
+    catchAllList.replaceChildren(
+      ...catchAllDomains.map((domain) => {
+        if (catchAllMissing.has(domain)) {
+          return h(
+            'li',
+            { className: 'org-item' },
             h('span', { className: 'org-item-title' }, domain),
-            h('span', { className: 'muted' }, 'Catch-all needs a mailbox on this domain as its target. Link a mailbox on this domain first, then pick it here.'))
+            h('span', { className: 'muted' }, 'Not on this server.'),
+          )
         }
-        const offBtn = btn('btn btn-ghost btn-sm', 'Disable', 'x') as HTMLButtonElement
-        offBtn.disabled = catchAllPending.has(domain)
-        offBtn.addEventListener('click', () => { void disableCatchAll(domain, offBtn) })
-        return h('li', { className: 'org-item' },
+        if (catchAllFailed.has(domain)) {
+          const retryBtn = btn(
+            'btn btn-ghost btn-sm',
+            'Retry',
+            'refresh',
+          ) as HTMLButtonElement
+          retryBtn.addEventListener('click', () => {
+            // Disabled until the load settles: a second click while a
+            // batch load is running would start a concurrent load whose
+            // completion overwrites shared state out of order. The
+            // redraw at the end of the load replaces this button, so
+            // there is nothing to re-enable.
+            retryBtn.disabled = true
+            // The promise is caught, not discarded: loadCatchAll
+            // rethrows 401, and an unhandled rejection would leave the
+            // user on a dead session instead of sending them to login.
+            loadCatchAll().catch((err) => {
+              if ((err as HttpError).status === 401) {
+                account = null
+                void renderLogin()
+              }
+            })
+          })
+          return h(
+            'li',
+            { className: 'org-item' },
+            h('span', { className: 'org-item-title' }, domain),
+            h('span', { className: 'muted' }, "Couldn't load catch-all."),
+            retryBtn,
+          )
+        }
+        const state = catchAlls.get(domain)
+        const targets = boxes().filter((b) =>
+          b.email_address.toLowerCase().endsWith(`@${domain}`),
+        )
+        if (targets.length === 0) {
+          // No mailbox on this domain, so there is no target the server
+          // would accept: PUT rejects a target address on another
+          // domain, so a picker over the admin's other mailboxes would
+          // only fail. Offer what the API does allow instead: disabling
+          // a catch-all that is already set, and an honest pointer to
+          // link a mailbox on this domain first. Enabling with a
+          // mailbox from another domain needs a backend decision to
+          // relax that same-domain validation.
+          if (!state?.enabled) {
+            return h(
+              'li',
+              { className: 'org-item' },
+              h('span', { className: 'org-item-title' }, domain),
+              h(
+                'span',
+                { className: 'muted' },
+                'Catch-all needs a mailbox on this domain as its target. Link a mailbox on this domain first, then pick it here.',
+              ),
+            )
+          }
+          const offBtn = btn(
+            'btn btn-ghost btn-sm',
+            'Disable',
+            'x',
+          ) as HTMLButtonElement
+          offBtn.disabled = catchAllPending.has(domain)
+          offBtn.addEventListener('click', () => {
+            void disableCatchAll(domain, offBtn)
+          })
+          return h(
+            'li',
+            { className: 'org-item' },
+            h('span', { className: 'org-item-title' }, domain),
+            h('span', { className: 'muted' }, `→ ${state.target_address}`),
+            offBtn,
+          )
+        }
+        const sel = h('select', {
+          className: 'input',
+          'aria-label': `Catch-all target for ${domain}`,
+        }) as HTMLSelectElement
+        // A pick the user made but has not Set yet survives redraws:
+        // without the draft it would silently revert to the saved
+        // target (or the first mailbox) whenever another domain's
+        // update rebuilds the rows.
+        const draft = catchAllDrafts.get(domain)
+        const picked =
+          draft && targets.some((t) => t.email_address === draft)
+            ? draft
+            : state?.target_address
+        sel.replaceChildren(
+          ...targets.map((t) =>
+            h(
+              'option',
+              { value: t.email_address, selected: picked === t.email_address },
+              t.email_address,
+            ),
+          ),
+        )
+        sel.addEventListener('change', () => {
+          catchAllDrafts.set(domain, sel.value)
+        })
+        const setBtn = btn(
+          'btn btn-primary btn-sm',
+          'Set',
+          'check',
+        ) as HTMLButtonElement
+        const offBtn = btn(
+          'btn btn-ghost btn-sm',
+          'Disable',
+          'x',
+        ) as HTMLButtonElement
+        const pending = catchAllPending.has(domain)
+        setBtn.disabled = pending
+        offBtn.disabled = pending || !state?.enabled
+        const putCatchAll = async (
+          clicked: HTMLButtonElement,
+          target: string | null,
+        ) => {
+          if (catchAllPending.has(domain)) return
+          catchAllPending.add(domain)
+          setBtn.disabled = true
+          offBtn.disabled = true
+          const restore = busy(clicked, 'Saving…')
+          let ok = false
+          try {
+            const res = await api<CatchAll>(
+              `/api/v1/domains/${encodeURIComponent(domain)}/catch-all`,
+              {
+                method: 'PUT',
+                body: JSON.stringify({ target_address: target }),
+              },
+            )
+            ok = true
+            catchAlls.set(domain, res)
+            catchAllSeq++
+            // A Set just saved this pick, so it is no longer a draft —
+            // but only if the draft still holds this target. The user
+            // may have picked a different mailbox while the PUT was in
+            // flight, and that newer pick must survive the redraw.
+            // A Disable leaves the draft alone: the pick is still the
+            // user's choice for a later Set.
+            if (target !== null && catchAllDrafts.get(domain) === target)
+              catchAllDrafts.delete(domain)
+            toast(
+              target === null
+                ? `Catch-all for ${domain} disabled`
+                : `Catch-all for ${domain} set`,
+            )
+            // The pending key comes off before the redraw: the new row
+            // is built from it, and a key still present would leave
+            // the live buttons disabled with nothing left to
+            // re-enable them.
+            catchAllPending.delete(domain)
+            drawCatchAll()
+          } catch (err) {
+            toast(orgError(err))
+          } finally {
+            catchAllPending.delete(domain)
+            restore()
+            // On failure no redraw happened, so rebuild the row from
+            // the current state: a concurrent redraw may have detached
+            // these buttons, and the live row would otherwise stay
+            // disabled with no way to retry.
+            if (!ok) drawCatchAll()
+          }
+        }
+        setBtn.addEventListener('click', () => {
+          void putCatchAll(setBtn, sel.value)
+        })
+        offBtn.addEventListener('click', () => {
+          void putCatchAll(offBtn, null)
+        })
+        return h(
+          'li',
+          { className: 'org-item' },
           h('span', { className: 'org-item-title' }, domain),
-          h('span', { className: 'muted' }, `→ ${state.target_address}`),
-          offBtn)
-      }
-      const sel = h('select', { className: 'input', 'aria-label': `Catch-all target for ${domain}` }) as HTMLSelectElement
-      // A pick the user made but has not Set yet survives redraws:
-      // without the draft it would silently revert to the saved
-      // target (or the first mailbox) whenever another domain's
-      // update rebuilds the rows.
-      const draft = catchAllDrafts.get(domain)
-      const picked = draft && targets.some(t => t.email_address === draft) ? draft : state?.target_address
-      sel.replaceChildren(...targets.map(t => h('option', { value: t.email_address, selected: picked === t.email_address }, t.email_address)))
-      sel.addEventListener('change', () => { catchAllDrafts.set(domain, sel.value) })
-      const setBtn = btn('btn btn-primary btn-sm', 'Set', 'check') as HTMLButtonElement
-      const offBtn = btn('btn btn-ghost btn-sm', 'Disable', 'x') as HTMLButtonElement
-      const pending = catchAllPending.has(domain)
-      setBtn.disabled = pending
-      offBtn.disabled = pending || !state?.enabled
-      const putCatchAll = async (clicked: HTMLButtonElement, target: string | null) => {
-        if (catchAllPending.has(domain)) return
-        catchAllPending.add(domain)
-        setBtn.disabled = true
-        offBtn.disabled = true
-        const restore = busy(clicked, 'Saving…')
-        let ok = false
-        try {
-          const res = await api<CatchAll>(`/api/v1/domains/${encodeURIComponent(domain)}/catch-all`, { method: 'PUT', body: JSON.stringify({ target_address: target }) })
-          ok = true
-          catchAlls.set(domain, res)
-          catchAllSeq++
-          // A Set just saved this pick, so it is no longer a draft —
-          // but only if the draft still holds this target. The user
-          // may have picked a different mailbox while the PUT was in
-          // flight, and that newer pick must survive the redraw.
-          // A Disable leaves the draft alone: the pick is still the
-          // user's choice for a later Set.
-          if (target !== null && catchAllDrafts.get(domain) === target) catchAllDrafts.delete(domain)
-          toast(target === null ? `Catch-all for ${domain} disabled` : `Catch-all for ${domain} set`)
-          // The pending key comes off before the redraw: the new row
-          // is built from it, and a key still present would leave
-          // the live buttons disabled with nothing left to
-          // re-enable them.
-          catchAllPending.delete(domain)
-          drawCatchAll()
-        } catch (err) { toast(orgError(err)) } finally {
-          catchAllPending.delete(domain)
-          restore()
-          // On failure no redraw happened, so rebuild the row from
-          // the current state: a concurrent redraw may have detached
-          // these buttons, and the live row would otherwise stay
-          // disabled with no way to retry.
-          if (!ok) drawCatchAll()
-        }
-      }
-      setBtn.addEventListener('click', () => { void putCatchAll(setBtn, sel.value) })
-      offBtn.addEventListener('click', () => { void putCatchAll(offBtn, null) })
-      return h('li', { className: 'org-item' },
-        h('span', { className: 'org-item-title' }, domain),
-        h('span', { className: 'muted' }, state?.enabled ? `→ ${state.target_address}` : 'Off'),
-        sel, setBtn, offBtn)
-    }))
+          h(
+            'span',
+            { className: 'muted' },
+            state?.enabled ? `→ ${state.target_address}` : 'Off',
+          ),
+          sel,
+          setBtn,
+          offBtn,
+        )
+      }),
+    )
   }
   // Domain list for the catch-all section. GET /api/v1/domains returns all
   // server domains for admins and the user's own mailbox domains otherwise.
@@ -2659,14 +5318,22 @@ async function renderOrganize() {
   const loadDomains = async () => {
     try {
       const res = await api<{ domains: { name: string }[] }>('/api/v1/domains')
-      catchAllDomains = res.domains.map(d => d.name.toLowerCase()).sort()
+      catchAllDomains = res.domains.map((d) => d.name.toLowerCase()).sort()
     } catch (err) {
       const status = (err as HttpError).status
       if (status === 401) throw err
-      if (status === 503) { catchAlls.clear(); catchAllMissing.clear(); catchAllAvailable = false; catchAllDomains = [] }
-      else {
+      if (status === 503) {
+        catchAlls.clear()
+        catchAllMissing.clear()
+        catchAllAvailable = false
+        catchAllDomains = []
+      } else {
         if (status !== 404) toast(orgError(err))
-        catchAllDomains = [...new Set(boxes().map(b => b.email_address.split('@')[1].toLowerCase()))].sort()
+        catchAllDomains = [
+          ...new Set(
+            boxes().map((b) => b.email_address.split('@')[1].toLowerCase()),
+          ),
+        ].sort()
       }
     }
   }
@@ -2681,29 +5348,43 @@ async function renderOrganize() {
   // outcomes are stale and must not overwrite that newer state.
   const loadCatchAllPerDomain = async (seq: number) => {
     const CONCURRENCY = 4
-    const outcomes: { res?: CatchAll; err?: unknown }[] = new Array(catchAllDomains.length)
+    const outcomes: { res?: CatchAll; err?: unknown }[] = new Array(
+      catchAllDomains.length,
+    )
     let next = 0
     let stopped = false
-    const workers = Array.from({ length: Math.min(CONCURRENCY, catchAllDomains.length) }, async () => {
-      while (!stopped) {
-        const i = next++
-        if (i >= catchAllDomains.length) return
-        const domain = catchAllDomains[i]
-        try {
-          outcomes[i] = { res: await api<CatchAll>(`/api/v1/domains/${encodeURIComponent(domain)}/catch-all`) }
-        } catch (err) {
-          outcomes[i] = { err }
-          const status = (err as HttpError).status
-          if (status === 401 || status === 503) stopped = true
+    const workers = Array.from(
+      { length: Math.min(CONCURRENCY, catchAllDomains.length) },
+      async () => {
+        while (!stopped) {
+          const i = next++
+          if (i >= catchAllDomains.length) return
+          const domain = catchAllDomains[i]
+          try {
+            outcomes[i] = {
+              res: await api<CatchAll>(
+                `/api/v1/domains/${encodeURIComponent(domain)}/catch-all`,
+              ),
+            }
+          } catch (err) {
+            outcomes[i] = { err }
+            const status = (err as HttpError).status
+            if (status === 401 || status === 503) stopped = true
+          }
         }
-      }
-    })
+      },
+    )
     await Promise.all(workers)
     // A 401 still goes to the caller's sign-in recovery even when
     // the snapshot is stale: the session is dead either way.
-    const authFailure = outcomes.find(o => o?.err && (o.err as HttpError).status === 401)
+    const authFailure = outcomes.find(
+      (o) => o?.err && (o.err as HttpError).status === 401,
+    )
     if (authFailure?.err) throw authFailure.err
-    if (seq !== catchAllSeq) { catchAllStaleReload = true; return }
+    if (seq !== catchAllSeq) {
+      catchAllStaleReload = true
+      return
+    }
     catchAlls.clear()
     catchAllMissing.clear()
     catchAllFailed.clear()
@@ -2717,8 +5398,17 @@ async function renderOrganize() {
       }
       const status = (outcome.err as HttpError).status
       if (status === 401) throw outcome.err
-      if (status === 503) { catchAlls.clear(); catchAllMissing.clear(); catchAllFailed.clear(); catchAllAvailable = false; break }
-      if (status === 404) { catchAllMissing.add(domain); continue }
+      if (status === 503) {
+        catchAlls.clear()
+        catchAllMissing.clear()
+        catchAllFailed.clear()
+        catchAllAvailable = false
+        break
+      }
+      if (status === 404) {
+        catchAllMissing.add(domain)
+        continue
+      }
       toast(orgError(outcome.err))
       catchAllFailed.add(domain)
     }
@@ -2747,7 +5437,10 @@ async function renderOrganize() {
       // loadCatchAllPerDomain): a per-domain 404 genuinely means that
       // domain is missing.
       try {
-        const res = await api<{ catch_alls: CatchAll[]; missing: { name: string }[] }>('/api/v1/domains/catch-all')
+        const res = await api<{
+          catch_alls: CatchAll[]
+          missing: { name: string }[]
+        }>('/api/v1/domains/catch-all')
         if (stale()) {
           // A Set/Disable landed while this load was in flight: its
           // own state update is newer than this snapshot. Skip
@@ -2762,8 +5455,14 @@ async function renderOrganize() {
           // domain outside the fallback list (an admin domain with a
           // catch-all but no mailbox) would otherwise be stored but
           // never drawn.
-          catchAllDomains = [...new Set([...res.catch_alls.map(c => c.domain.toLowerCase()), ...res.missing.map(m => m.name.toLowerCase())])].sort()
-          for (const c of res.catch_alls) catchAlls.set(c.domain.toLowerCase(), c)
+          catchAllDomains = [
+            ...new Set([
+              ...res.catch_alls.map((c) => c.domain.toLowerCase()),
+              ...res.missing.map((m) => m.name.toLowerCase()),
+            ]),
+          ].sort()
+          for (const c of res.catch_alls)
+            catchAlls.set(c.domain.toLowerCase(), c)
           for (const m of res.missing) catchAllMissing.add(m.name.toLowerCase())
         }
       } catch (err) {
@@ -2771,7 +5470,12 @@ async function renderOrganize() {
         if (status === 401) throw err
         if (status === 503) {
           if (stale()) catchAllStaleReload = true
-          else { catchAlls.clear(); catchAllMissing.clear(); catchAllFailed.clear(); catchAllAvailable = false }
+          else {
+            catchAlls.clear()
+            catchAllMissing.clear()
+            catchAllFailed.clear()
+            catchAllAvailable = false
+          }
         } else if (status === 404) {
           await loadCatchAllPerDomain(seq)
         } else {
@@ -2796,7 +5500,10 @@ async function renderOrganize() {
       if (catchAllStaleReload) {
         catchAllStaleReload = false
         void loadCatchAll().catch((err) => {
-          if ((err as HttpError).status === 401) { account = null; void renderLogin() }
+          if ((err as HttpError).status === 401) {
+            account = null
+            void renderLogin()
+          }
         })
       }
     }
@@ -2804,106 +5511,288 @@ async function renderOrganize() {
     return run
   }
 
-
   // Security: TOTP two-factor for this account. The secret and the
   // recovery codes are shown once by the server and never again.
   // Passkeys are not available yet; the row below says so plainly
   // instead of hiding the gap.
-  type SecurityState = { totp_enabled: boolean; totp_pending: boolean; recovery_codes_remaining: number; passkey_enabled: boolean }
+  type SecurityState = {
+    totp_enabled: boolean
+    totp_pending: boolean
+    recovery_codes_remaining: number
+    passkey_enabled: boolean
+  }
   const securityBody = h('div', { className: 'org-security' })
   const securityError = h('div', { className: 'form-error', role: 'alert' })
   const securityErrors: Record<string, string> = {
     invalid_credentials: 'That password is not correct.',
-    totp_invalid: 'That code is not correct. Check the time on your authenticator and try again.',
+    totp_invalid:
+      'That code is not correct. Check the time on your authenticator and try again.',
     totp_already_enabled: 'Two-factor authentication is already on.',
     totp_not_enabled: 'Two-factor authentication is not on.',
     totp_not_pending: 'Start setup again, then confirm with a fresh code.',
-    totp_enroll_expired: 'That setup expired. Start setup again to get a new secret.',
+    totp_enroll_expired:
+      'That setup expired. Start setup again to get a new secret.',
     too_many_attempts: 'Too many attempts. Try again in 15 minutes.',
     invalid_request: 'Enter your password, then try again.',
   }
   const securityFail = (err: unknown) => {
-    if ((err as HttpError).status === 401 && (err as HttpError).code === 'unauthorized') { account = null; void renderLogin(); return }
-    securityError.replaceChildren(icon('alert'), h('span', {}, securityErrors[(err as HttpError).code] ?? 'Something went wrong. Try again.'))
+    if (
+      (err as HttpError).status === 401 &&
+      (err as HttpError).code === 'unauthorized'
+    ) {
+      account = null
+      void renderLogin()
+      return
+    }
+    securityError.replaceChildren(
+      icon('alert'),
+      h(
+        'span',
+        {},
+        securityErrors[(err as HttpError).code] ??
+          'Something went wrong. Try again.',
+      ),
+    )
   }
   const copyRow = (label: string, value: string) => {
-    const input = h('input', { className: 'input', type: 'text', readonly: true, value, autocomplete: 'off', spellcheck: false, 'aria-label': label }) as HTMLInputElement
+    const input = h('input', {
+      className: 'input',
+      type: 'text',
+      readonly: true,
+      value,
+      autocomplete: 'off',
+      spellcheck: false,
+      'aria-label': label,
+    }) as HTMLInputElement
     input.onclick = () => input.select()
-    return h('div', { className: 'org-form-row' }, input,
-      btn('btn btn-ghost btn-sm', 'Copy', 'copy', { onclick: async () => { try { await navigator.clipboard.writeText(value); toast('Copied.') } catch { toast('Copy failed. Select the text and copy it by hand.') } } }))
+    return h(
+      'div',
+      { className: 'org-form-row' },
+      input,
+      btn('btn btn-ghost btn-sm', 'Copy', 'copy', {
+        onclick: async () => {
+          try {
+            await navigator.clipboard.writeText(value)
+            toast('Copied.')
+          } catch {
+            toast('Copy failed. Select the text and copy it by hand.')
+          }
+        },
+      }),
+    )
   }
   const drawSecurity = (state: SecurityState) => {
     securityError.replaceChildren()
-    const passkeyRow = h('p', { className: 'muted' }, 'Passkeys are not available yet. Use an authenticator app for now.')
+    const passkeyRow = h(
+      'p',
+      { className: 'muted' },
+      'Passkeys are not available yet. Use an authenticator app for now.',
+    )
     if (state.totp_enabled) {
-      const password = h('input', { className: 'input', type: 'password', autocomplete: 'current-password', 'aria-label': 'Your password' }) as HTMLInputElement
-      const code = h('input', { className: 'input', type: 'text', autocomplete: 'one-time-code', inputMode: 'numeric', spellcheck: false, placeholder: '123456', 'aria-label': 'Authentication code' }) as HTMLInputElement
-      const off = btn('btn btn-secondary btn-sm', 'Turn off two-factor', 'shield') as HTMLButtonElement
+      const password = h('input', {
+        className: 'input',
+        type: 'password',
+        autocomplete: 'current-password',
+        'aria-label': 'Your password',
+      }) as HTMLInputElement
+      const code = h('input', {
+        className: 'input',
+        type: 'text',
+        autocomplete: 'one-time-code',
+        inputMode: 'numeric',
+        spellcheck: false,
+        placeholder: '123456',
+        'aria-label': 'Authentication code',
+      }) as HTMLInputElement
+      const off = btn(
+        'btn btn-secondary btn-sm',
+        'Turn off two-factor',
+        'shield',
+      ) as HTMLButtonElement
       off.onclick = async () => {
-        if (!(await confirmDialog('Turn off two-factor authentication?', 'Sign-in will need only your password again. Your recovery codes stop working.', 'Turn off'))) return
+        if (
+          !(await confirmDialog(
+            'Turn off two-factor authentication?',
+            'Sign-in will need only your password again. Your recovery codes stop working.',
+            'Turn off',
+          ))
+        )
+          return
         const restore = busy(off, 'Turning off...')
         try {
-          await api('/api/v1/account/security/totp/disable', { method: 'POST', body: JSON.stringify({ password: password.value, code: code.value.trim() }) })
+          await api('/api/v1/account/security/totp/disable', {
+            method: 'POST',
+            body: JSON.stringify({
+              password: password.value,
+              code: code.value.trim(),
+            }),
+          })
           toast('Two-factor authentication is off')
           await loadSecurity()
-    await loadImportJobs()
-        } catch (err) { restore(); securityFail(err) }
+          await loadImportJobs()
+        } catch (err) {
+          restore()
+          securityFail(err)
+        }
       }
       securityBody.replaceChildren(
-        h('p', {}, `Two-factor authentication is on. ${state.recovery_codes_remaining} recovery codes left.`),
-        h('p', { className: 'muted' }, 'To turn it off, enter your password and a current code. A recovery code works here too.'),
+        h(
+          'p',
+          {},
+          `Two-factor authentication is on. ${state.recovery_codes_remaining} recovery codes left.`,
+        ),
+        h(
+          'p',
+          { className: 'muted' },
+          'To turn it off, enter your password and a current code. A recovery code works here too.',
+        ),
         h('div', { className: 'org-form-row' }, password, code, off),
-        passkeyRow, securityError)
+        passkeyRow,
+        securityError,
+      )
       return
     }
-    const password = h('input', { className: 'input', type: 'password', autocomplete: 'current-password', 'aria-label': 'Your password' }) as HTMLInputElement
-    const setup = btn('btn btn-primary btn-sm', 'Set up two-factor', 'shield') as HTMLButtonElement
+    const password = h('input', {
+      className: 'input',
+      type: 'password',
+      autocomplete: 'current-password',
+      'aria-label': 'Your password',
+    }) as HTMLInputElement
+    const setup = btn(
+      'btn btn-primary btn-sm',
+      'Set up two-factor',
+      'shield',
+    ) as HTMLButtonElement
     const setupBox = h('div', { className: 'org-security-setup' })
     setup.onclick = async () => {
       const restore = busy(setup, 'Starting...')
       try {
-        const r = await api<{ secret: string; otpauth_url: string; expires_at: string }>('/api/v1/account/security/totp/enroll', { method: 'POST', body: JSON.stringify({ password: password.value }) })
+        const r = await api<{
+          secret: string
+          otpauth_url: string
+          expires_at: string
+        }>('/api/v1/account/security/totp/enroll', {
+          method: 'POST',
+          body: JSON.stringify({ password: password.value }),
+        })
         restore()
         password.value = ''
-        const code = h('input', { className: 'input', type: 'text', autocomplete: 'one-time-code', inputMode: 'numeric', spellcheck: false, placeholder: '123456', 'aria-label': 'Authentication code' }) as HTMLInputElement
-        const confirmBtn = btn('btn btn-primary btn-sm', 'Confirm and turn on', 'check') as HTMLButtonElement
+        const code = h('input', {
+          className: 'input',
+          type: 'text',
+          autocomplete: 'one-time-code',
+          inputMode: 'numeric',
+          spellcheck: false,
+          placeholder: '123456',
+          'aria-label': 'Authentication code',
+        }) as HTMLInputElement
+        const confirmBtn = btn(
+          'btn btn-primary btn-sm',
+          'Confirm and turn on',
+          'check',
+        ) as HTMLButtonElement
         confirmBtn.onclick = async () => {
           const restoreConfirm = busy(confirmBtn, 'Confirming...')
           try {
-            const done = await api<{ recovery_codes: string[] }>('/api/v1/account/security/totp/confirm', { method: 'POST', body: JSON.stringify({ code: code.value.trim() }) })
+            const done = await api<{ recovery_codes: string[] }>(
+              '/api/v1/account/security/totp/confirm',
+              {
+                method: 'POST',
+                body: JSON.stringify({ code: code.value.trim() }),
+              },
+            )
             setupBox.replaceChildren(
-              h('p', {}, 'Two-factor authentication is on. Save these recovery codes now. Each code works once. They are not shown again.'),
-              h('ul', { className: 'org-list' }, ...done.recovery_codes.map((c) => h('li', { className: 'org-row' }, h('span', { className: 'org-name' }, c)))),
-              btn('btn btn-secondary btn-sm', 'I saved them', undefined, { onclick: () => { void loadSecurity() } }))
+              h(
+                'p',
+                {},
+                'Two-factor authentication is on. Save these recovery codes now. Each code works once. They are not shown again.',
+              ),
+              h(
+                'ul',
+                { className: 'org-list' },
+                ...done.recovery_codes.map((c) =>
+                  h(
+                    'li',
+                    { className: 'org-row' },
+                    h('span', { className: 'org-name' }, c),
+                  ),
+                ),
+              ),
+              btn('btn btn-secondary btn-sm', 'I saved them', undefined, {
+                onclick: () => {
+                  void loadSecurity()
+                },
+              }),
+            )
             toast('Two-factor authentication is on')
-          } catch (err) { restoreConfirm(); securityFail(err) }
+          } catch (err) {
+            restoreConfirm()
+            securityFail(err)
+          }
         }
         setupBox.replaceChildren(
-          h('p', {}, 'Add this secret to your authenticator app. It is shown once. Setup expires in 10 minutes.'),
+          h(
+            'p',
+            {},
+            'Add this secret to your authenticator app. It is shown once. Setup expires in 10 minutes.',
+          ),
           copyRow('Two-factor secret', r.secret),
-          h('p', { className: 'muted' }, 'Or paste this setup link into the app:'),
+          h(
+            'p',
+            { className: 'muted' },
+            'Or paste this setup link into the app:',
+          ),
           copyRow('Two-factor setup link', r.otpauth_url),
-          h('p', { className: 'muted' }, 'Then enter the 6-digit code the app shows.'),
-          h('div', { className: 'org-form-row' }, code, confirmBtn))
+          h(
+            'p',
+            { className: 'muted' },
+            'Then enter the 6-digit code the app shows.',
+          ),
+          h('div', { className: 'org-form-row' }, code, confirmBtn),
+        )
         code.focus()
-      } catch (err) { restore(); securityFail(err) }
+      } catch (err) {
+        restore()
+        securityFail(err)
+      }
     }
     securityBody.replaceChildren(
-      h('p', {}, 'Two-factor authentication is off. Turn it on to ask for a code from an authenticator app at sign-in, after your password.'),
-      h('p', { className: 'muted' }, 'Enter your password to start setup. You also get recovery codes for a lost phone.'),
+      h(
+        'p',
+        {},
+        'Two-factor authentication is off. Turn it on to ask for a code from an authenticator app at sign-in, after your password.',
+      ),
+      h(
+        'p',
+        { className: 'muted' },
+        'Enter your password to start setup. You also get recovery codes for a lost phone.',
+      ),
       h('div', { className: 'org-form-row' }, password, setup),
-      setupBox, passkeyRow, securityError)
+      setupBox,
+      passkeyRow,
+      securityError,
+    )
   }
   const loadSecurity = async () => {
     try {
       drawSecurity(await api<SecurityState>('/api/v1/account/security'))
     } catch (err) {
-      if ((err as HttpError).status === 401) { account = null; return renderLogin() }
-      securityBody.replaceChildren(errorState('Security settings could not load.', () => { void loadSecurity() }))
+      if ((err as HttpError).status === 401) {
+        account = null
+        return renderLogin()
+      }
+      securityBody.replaceChildren(
+        errorState('Security settings could not load.', () => {
+          void loadSecurity()
+        }),
+      )
     }
   }
-  const securitySection = section('Security', 'Protect sign-in to this account with a second factor.', securityBody)
-
+  const securitySection = section(
+    'Security',
+    'Protect sign-in to this account with a second factor.',
+    securityBody,
+  )
 
   // Import mail: copy a source IMAP mailbox into this mailbox.
   // The app password is sent once to start the job and is never
@@ -2912,23 +5801,88 @@ async function renderOrganize() {
   const importError = h('div', { className: 'form-error', role: 'alert' })
   const importJobsBox = h('div', { className: 'org-import-jobs' })
   const importFail = (err: unknown) => {
-    if ((err as HttpError).status === 401 && (err as HttpError).code === 'unauthorized') { account = null; void renderLogin(); return }
-    importError.replaceChildren(icon('alert'), h('span', {}, importErrorText((err as HttpError).code)))
+    if (
+      (err as HttpError).status === 401 &&
+      (err as HttpError).code === 'unauthorized'
+    ) {
+      account = null
+      void renderLogin()
+      return
+    }
+    importError.replaceChildren(
+      icon('alert'),
+      h('span', {}, importErrorText((err as HttpError).code)),
+    )
   }
-  const provider = select('imp-provider', [['gmail', 'Gmail'], ['other', 'Other IMAP server']])
-  const impHost = h('input', { id: 'imp-host', type: 'text', autocomplete: 'off', spellcheck: false, placeholder: 'imap.example.com' }) as HTMLInputElement
-  const impPort = h('input', { id: 'imp-port', type: 'number', autocomplete: 'off', min: '1', max: '65535' }) as HTMLInputElement
-  const impTls = select('imp-tls', [['implicit', 'SSL/TLS (port 993)'], ['starttls', 'STARTTLS (port 143)']])
-  const impUser = h('input', { id: 'imp-user', type: 'text', autocomplete: 'off', spellcheck: false, placeholder: 'you@gmail.com' }) as HTMLInputElement
-  const impPass = h('input', { id: 'imp-pass', type: 'password', autocomplete: 'off', placeholder: 'App password' }) as HTMLInputElement
-  const gmailGuide = h('div', { className: 'org-import-guide' },
-    h('p', {}, 'Gmail needs an app password. Your Google password will not work.'),
-    h('ol', {},
+  const provider = select('imp-provider', [
+    ['gmail', 'Gmail'],
+    ['other', 'Other IMAP server'],
+  ])
+  const impHost = h('input', {
+    id: 'imp-host',
+    type: 'text',
+    autocomplete: 'off',
+    spellcheck: false,
+    placeholder: 'imap.example.com',
+  }) as HTMLInputElement
+  const impPort = h('input', {
+    id: 'imp-port',
+    type: 'number',
+    autocomplete: 'off',
+    min: '1',
+    max: '65535',
+  }) as HTMLInputElement
+  const impTls = select('imp-tls', [
+    ['implicit', 'SSL/TLS (port 993)'],
+    ['starttls', 'STARTTLS (port 143)'],
+  ])
+  const impUser = h('input', {
+    id: 'imp-user',
+    type: 'text',
+    autocomplete: 'off',
+    spellcheck: false,
+    placeholder: 'you@gmail.com',
+  }) as HTMLInputElement
+  const impPass = h('input', {
+    id: 'imp-pass',
+    type: 'password',
+    autocomplete: 'off',
+    placeholder: 'App password',
+  }) as HTMLInputElement
+  const gmailGuide = h(
+    'div',
+    { className: 'org-import-guide' },
+    h(
+      'p',
+      {},
+      'Gmail needs an app password. Your Google password will not work.',
+    ),
+    h(
+      'ol',
+      {},
       h('li', {}, 'Turn on 2-Step Verification in your Google Account.'),
-      h('li', {}, 'Open myaccount.google.com/apppasswords and create an app password named IRIS.'),
-      h('li', {}, 'Paste the 16 character password here. Spaces do not matter.'),
-      h('li', {}, 'You can delete the app password in Google after the import.')),
-    h('p', { className: 'muted' }, 'All Mail and Starred are skipped, because their mail also lives in real folders. A message in several labels is copied once, into the first folder that holds it.'))
+      h(
+        'li',
+        {},
+        'Open myaccount.google.com/apppasswords and create an app password named IRIS.',
+      ),
+      h(
+        'li',
+        {},
+        'Paste the 16 character password here. Spaces do not matter.',
+      ),
+      h(
+        'li',
+        {},
+        'You can delete the app password in Google after the import.',
+      ),
+    ),
+    h(
+      'p',
+      { className: 'muted' },
+      'All Mail and Starred are skipped, because their mail also lives in real folders. A message in several labels is copied once, into the first folder that holds it.',
+    ),
+  )
   const drawProvider = () => {
     const gmail = provider.value === 'gmail'
     gmailGuide.hidden = !gmail
@@ -2942,47 +5896,125 @@ async function renderOrganize() {
     impTls.disabled = gmail
   }
   provider.onchange = drawProvider
-  const importStart = h('button', { type: 'submit', className: 'btn btn-primary' }, icon('download'), h('span', { className: 'btn-label' }, 'Start import')) as HTMLButtonElement
-  const importForm = h('form', { className: 'org-form' },
-    h('div', { className: 'field' }, h('label', { htmlFor: 'imp-provider' }, 'Source'), provider),
-    h('div', { className: 'field org-grow' }, h('label', { htmlFor: 'imp-host' }, 'IMAP host'), impHost),
-    h('div', { className: 'field' }, h('label', { htmlFor: 'imp-port' }, 'Port'), impPort),
-    h('div', { className: 'field' }, h('label', { htmlFor: 'imp-tls' }, 'Security'), impTls),
-    h('div', { className: 'field org-grow' }, h('label', { htmlFor: 'imp-user' }, 'Username'), impUser),
-    h('div', { className: 'field org-grow' }, h('label', { htmlFor: 'imp-pass' }, 'App password'), impPass),
+  const importStart = h(
+    'button',
+    { type: 'submit', className: 'btn btn-primary' },
+    icon('download'),
+    h('span', { className: 'btn-label' }, 'Start import'),
+  ) as HTMLButtonElement
+  const importForm = h(
+    'form',
+    { className: 'org-form' },
+    h(
+      'div',
+      { className: 'field' },
+      h('label', { htmlFor: 'imp-provider' }, 'Source'),
+      provider,
+    ),
+    h(
+      'div',
+      { className: 'field org-grow' },
+      h('label', { htmlFor: 'imp-host' }, 'IMAP host'),
+      impHost,
+    ),
+    h(
+      'div',
+      { className: 'field' },
+      h('label', { htmlFor: 'imp-port' }, 'Port'),
+      impPort,
+    ),
+    h(
+      'div',
+      { className: 'field' },
+      h('label', { htmlFor: 'imp-tls' }, 'Security'),
+      impTls,
+    ),
+    h(
+      'div',
+      { className: 'field org-grow' },
+      h('label', { htmlFor: 'imp-user' }, 'Username'),
+      impUser,
+    ),
+    h(
+      'div',
+      { className: 'field org-grow' },
+      h('label', { htmlFor: 'imp-pass' }, 'App password'),
+      impPass,
+    ),
     h('div', { className: 'org-submit' }, importStart),
-    importError)
+    importError,
+  )
   let importPoll: number | undefined
   const drawImportJobs = (jobs: ImportJob[]) => {
     if (!jobs.length) {
-      importJobsBox.replaceChildren(h('p', { className: 'muted' }, 'No imports yet.'))
+      importJobsBox.replaceChildren(
+        h('p', { className: 'muted' }, 'No imports yet.'),
+      )
       return
     }
-    importJobsBox.replaceChildren(...jobs.map((job) => {
-      const bar = h('div', { className: 'org-import-bar', role: 'progressbar', 'aria-valuemin': '0', 'aria-valuemax': '100', 'aria-valuenow': String(importProgressPercent(job)), 'aria-label': 'Import progress' },
-        h('div', { className: 'org-import-fill' }))
-      ;(bar.firstChild as HTMLElement).style.width = `${importProgressPercent(job)}%`
-      const folderRows = job.folders.map((f) => h('li', { className: 'org-row' },
-        icon('folder', 'icon icon-sm'),
-        h('span', { className: 'org-name' },
-          f.status === 'skipped'
-            ? `${f.source_name} (skipped view)`
-            : `${f.source_name} to ${f.target_name}: ${f.imported} imported, ${f.skipped} skipped, ${f.failed} failed of ${f.total}`)))
-      const cancel = importJobActive(job) && !job.cancel_requested
-        ? btn('btn btn-ghost btn-sm', 'Cancel import', 'close', { onclick: async () => {
-            try {
-              await api(`${base}/import/jobs/${encodeURIComponent(job.id)}/cancel`, { method: 'POST', body: '{}' })
-              toast('Cancelling import')
-              await loadImportJobs()
-            } catch (err) { importFail(err) }
-          } })
-        : null
-      return h('div', { className: 'org-import-job' },
-        h('p', {}, `${job.username} at ${job.host}. ${importStatusLine(job)}`),
-        bar,
-        ...(folderRows.length ? [h('ul', { className: 'org-list' }, ...folderRows)] : []),
-        ...(cancel ? [cancel] : []))
-    }))
+    importJobsBox.replaceChildren(
+      ...jobs.map((job) => {
+        const bar = h(
+          'div',
+          {
+            className: 'org-import-bar',
+            role: 'progressbar',
+            'aria-valuemin': '0',
+            'aria-valuemax': '100',
+            'aria-valuenow': String(importProgressPercent(job)),
+            'aria-label': 'Import progress',
+          },
+          h('div', { className: 'org-import-fill' }),
+        )
+        ;(bar.firstChild as HTMLElement).style.width =
+          `${importProgressPercent(job)}%`
+        const folderRows = job.folders.map((f) =>
+          h(
+            'li',
+            { className: 'org-row' },
+            icon('folder', 'icon icon-sm'),
+            h(
+              'span',
+              { className: 'org-name' },
+              f.status === 'skipped'
+                ? `${f.source_name} (skipped view)`
+                : `${f.source_name} to ${f.target_name}: ${f.imported} imported, ${f.skipped} skipped, ${f.failed} failed of ${f.total}`,
+            ),
+          ),
+        )
+        const cancel =
+          importJobActive(job) && !job.cancel_requested
+            ? btn('btn btn-ghost btn-sm', 'Cancel import', 'close', {
+                onclick: async () => {
+                  try {
+                    await api(
+                      `${base}/import/jobs/${encodeURIComponent(job.id)}/cancel`,
+                      { method: 'POST', body: '{}' },
+                    )
+                    toast('Cancelling import')
+                    await loadImportJobs()
+                  } catch (err) {
+                    importFail(err)
+                  }
+                },
+              })
+            : null
+        return h(
+          'div',
+          { className: 'org-import-job' },
+          h(
+            'p',
+            {},
+            `${job.username} at ${job.host}. ${importStatusLine(job)}`,
+          ),
+          bar,
+          ...(folderRows.length
+            ? [h('ul', { className: 'org-list' }, ...folderRows)]
+            : []),
+          ...(cancel ? [cancel] : []),
+        )
+      }),
+    )
   }
   const loadImportJobs = async () => {
     try {
@@ -2991,13 +6023,23 @@ async function renderOrganize() {
       window.clearInterval(importPoll)
       if (jobs.some(importJobActive)) {
         importPoll = window.setInterval(() => {
-          if (!importJobsBox.isConnected) { window.clearInterval(importPoll); return }
+          if (!importJobsBox.isConnected) {
+            window.clearInterval(importPoll)
+            return
+          }
           void loadImportJobs()
         }, 3000)
       }
     } catch (err) {
-      if ((err as HttpError).status === 401) { account = null; return renderLogin() }
-      importJobsBox.replaceChildren(errorState('Import history could not load.', () => { void loadImportJobs() }))
+      if ((err as HttpError).status === 401) {
+        account = null
+        return renderLogin()
+      }
+      importJobsBox.replaceChildren(
+        errorState('Import history could not load.', () => {
+          void loadImportJobs()
+        }),
+      )
     }
   }
   importForm.onsubmit = async (e) => {
@@ -3026,75 +6068,233 @@ async function renderOrganize() {
   }
   drawProvider()
   importBody.replaceChildren(
-    h('p', { className: 'muted' }, 'Copy mail from Gmail or another IMAP server into this mailbox. Import runs in the background, skips mail that is already here, and never changes flags on the source. Your app password is used only while the import runs. IRIS does not store it. Import goes to your own mailbox only, not a shared mailbox.'),
-    importForm, gmailGuide, importJobsBox)
-  const importSection = section('Import mail', 'Bring an old mailbox into IRIS.', importBody)
+    h(
+      'p',
+      { className: 'muted' },
+      'Copy mail from Gmail or another IMAP server into this mailbox. Import runs in the background, skips mail that is already here, and never changes flags on the source. Your app password is used only while the import runs. IRIS does not store it. Import goes to your own mailbox only, not a shared mailbox.',
+    ),
+    importForm,
+    gmailGuide,
+    importJobsBox,
+  )
+  const importSection = section(
+    'Import mail',
+    'Bring an old mailbox into IRIS.',
+    importBody,
+  )
 
-  const sigSection = section('Signature', 'Added automatically to new messages. You can still edit or delete it in the composer.',
-    sigBox, h('div', { className: 'org-submit' }, sigSave, sigStatus))
+  const sigSection = section(
+    'Signature',
+    'Added automatically to new messages. You can still edit or delete it in the composer.',
+    sigBox,
+    h('div', { className: 'org-submit' }, sigSave, sigStatus),
+  )
 
   app.className = 'app-shell'
-  app.replaceChildren(topbar, h('main', { className: 'app-main organize' }, h('div', { className: 'organize-inner' },
-    h('h1', { className: 'pane-title' }, 'Organize'),
-    section('Folders', 'Your own folders, next to Inbox, Archive and Trash.', folderList,
-      btn('btn btn-secondary btn-sm', 'New folder', 'plus', { onclick: async () => { if (await newFolderDialog(base)) drawFolders() } })),
-    section('Labels', 'Tag messages without moving them. Starred is always available.', labelList,
-      btn('btn btn-secondary btn-sm', 'New label', 'plus', { onclick: async () => { if (await newLabelDialog(base)) { drawLabels(); drawForm() } } })),
-    section('Filters', 'Filters run on the mail server as new mail arrives, even when IRIS is closed. Moves run last; the first matching move wins.', filterList, form),
-    section('Contacts', 'People you email often. They show up as suggestions when you type in To, Cc or Bcc.', contactList, contactForm),
-    aliasSection, catchAllSection,
-    sigSection, securitySection, importSection)), mobileNav('organize', account?.is_admin === true))
+  app.replaceChildren(
+    topbar,
+    h(
+      'main',
+      { className: 'app-main organize' },
+      h(
+        'div',
+        { className: 'organize-inner' },
+        h('h1', { className: 'pane-title' }, 'Organize'),
+        section(
+          'Folders',
+          'Your own folders, next to Inbox, Archive and Trash.',
+          folderList,
+          btn('btn btn-secondary btn-sm', 'New folder', 'plus', {
+            onclick: async () => {
+              if (await newFolderDialog(base)) drawFolders()
+            },
+          }),
+        ),
+        section(
+          'Labels',
+          'Tag messages without moving them. Starred is always available.',
+          labelList,
+          btn('btn btn-secondary btn-sm', 'New label', 'plus', {
+            onclick: async () => {
+              if (await newLabelDialog(base)) {
+                drawLabels()
+                drawForm()
+              }
+            },
+          }),
+        ),
+        section(
+          'Filters',
+          'Filters run on the mail server as new mail arrives, even when IRIS is closed. Moves run last; the first matching move wins.',
+          filterList,
+          form,
+        ),
+        section(
+          'Contacts',
+          'People you email often. They show up as suggestions when you type in To, Cc or Bcc.',
+          contactList,
+          contactForm,
+        ),
+        aliasSection,
+        catchAllSection,
+        sigSection,
+        securitySection,
+        importSection,
+      ),
+    ),
+    mobileNav('organize', account?.is_admin === true),
+  )
   folderList.replaceChildren(skeleton(2))
   try {
-    const [, f, ct, sg] = await Promise.all([loadOrg(base), api<{ filters: FilterRule[] }>(`${base}/filters`), api<{ contacts: Contact[] }>('/api/v1/contacts?limit=100'),
-      api<Signature>(`${base}/signature`).catch(() => ({ text: '', html: '' }))])
+    const [, f, ct, sg] = await Promise.all([
+      loadOrg(base),
+      api<{ filters: FilterRule[] }>(`${base}/filters`),
+      api<{ contacts: Contact[] }>('/api/v1/contacts?limit=100'),
+      api<Signature>(`${base}/signature`).catch(() => ({ text: '', html: '' })),
+    ])
     filters = f.filters
     contacts = ct.contacts
     sigText.value = sg.text
     sigRich.setHtml(sg.html)
-    drawFolders(); drawLabels(); drawFilters(); drawContacts()
+    drawFolders()
+    drawLabels()
+    drawFilters()
+    drawContacts()
     await loadAliases()
     await loadDomains()
     await loadCatchAll()
     await loadSecurity()
   } catch (err) {
-    if ((err as HttpError).status === 401) { account = null; return renderLogin() }
-    folderList.replaceChildren(errorState(orgError(err), () => { void renderOrganize() }))
+    if ((err as HttpError).status === 401) {
+      account = null
+      return renderLogin()
+    }
+    folderList.replaceChildren(
+      errorState(orgError(err), () => {
+        void renderOrganize()
+      }),
+    )
   }
 }
 
 // ---------- DMARC dashboard ----------
-type DmarcDomainRow = { domain: string; reports: number; messages: number; passed: number; failed: number; last_end: number }
-type DmarcOffender = { source_ip: string; messages: number; passed: number; failed: number }
-type DmarcSummary = { reports: number; domains: number; messages: number; passed: number; failed: number; first_begin: number | null; last_end: number | null; per_domain: DmarcDomainRow[]; offenders: DmarcOffender[] }
-type DmarcReportRow = { id: string; org_name: string; report_id: string; date_begin: number; date_end: number; total_messages: number; passed_messages: number; failed_messages: number }
-type DmarcSourceRow = { source_ip: string; messages: number; passed: number; failed: number }
-type DmarcDomain = { domain: string; reports: number; messages: number; passed: number; failed: number; report_list: DmarcReportRow[]; sources: DmarcSourceRow[] }
+type DmarcDomainRow = {
+  domain: string
+  reports: number
+  messages: number
+  passed: number
+  failed: number
+  last_end: number
+}
+type DmarcOffender = {
+  source_ip: string
+  messages: number
+  passed: number
+  failed: number
+}
+type DmarcSummary = {
+  reports: number
+  domains: number
+  messages: number
+  passed: number
+  failed: number
+  first_begin: number | null
+  last_end: number | null
+  per_domain: DmarcDomainRow[]
+  offenders: DmarcOffender[]
+}
+type DmarcReportRow = {
+  id: string
+  org_name: string
+  report_id: string
+  date_begin: number
+  date_end: number
+  total_messages: number
+  passed_messages: number
+  failed_messages: number
+}
+type DmarcSourceRow = {
+  source_ip: string
+  messages: number
+  passed: number
+  failed: number
+}
+type DmarcDomain = {
+  domain: string
+  reports: number
+  messages: number
+  passed: number
+  failed: number
+  report_list: DmarcReportRow[]
+  sources: DmarcSourceRow[]
+}
 
-const fmtDay = (unix: number) => new Date(unix * 1000).toLocaleDateString(undefined, { month: 'short', day: 'numeric', year: 'numeric' })
-const pct = (part: number, total: number) => total > 0 ? `${Math.round((part / total) * 100)}%` : 'n/a'
+const fmtDay = (unix: number) =>
+  new Date(unix * 1000).toLocaleDateString(undefined, {
+    month: 'short',
+    day: 'numeric',
+    year: 'numeric',
+  })
+const pct = (part: number, total: number) =>
+  total > 0 ? `${Math.round((part / total) * 100)}%` : 'n/a'
 
 async function renderDmarc() {
   const { email, mb } = await ensureAccount()
   const base = `/api/v1/mailboxes/${mb}`
-  setPage({ title: 'DMARC reports', description: 'Aggregate DMARC reports for your domains.', path: '/#/dmarc', noindex: true })
+  setPage({
+    title: 'DMARC reports',
+    description: 'Aggregate DMARC reports for your domains.',
+    path: '/#/dmarc',
+    noindex: true,
+  })
 
-  const back = h('a', { href: '#/', className: 'btn btn-ghost btn-sm' }, icon('back'), h('span', { className: 'btn-label' }, 'Back to mail'))
-  const topbar = h('header', { className: 'topbar organize-top' }, brand(location.hostname), back,
-    h('div', { className: 'topbar-right' }, accountChip(email)))
-  const scanBtn = btn('btn btn-primary btn-sm', 'Scan inbox for reports', 'refresh') as HTMLButtonElement
+  const back = h(
+    'a',
+    { href: '#/', className: 'btn btn-ghost btn-sm' },
+    icon('back'),
+    h('span', { className: 'btn-label' }, 'Back to mail'),
+  )
+  const topbar = h(
+    'header',
+    { className: 'topbar organize-top' },
+    brand(location.hostname),
+    back,
+    h('div', { className: 'topbar-right' }, accountChip(email)),
+  )
+  const scanBtn = btn(
+    'btn btn-primary btn-sm',
+    'Scan inbox for reports',
+    'refresh',
+  ) as HTMLButtonElement
   const stats = h('div', { className: 'dmarc-stats' })
   const domainList = h('ul', { className: 'org-list' })
   const offenderList = h('ul', { className: 'org-list' })
-  const section = (heading: string, text: string, list: HTMLElement, ...extra: HTMLElement[]) =>
-    h('section', { className: 'org-section' }, h('h2', {}, heading), h('p', { className: 'muted' }, text), list, ...extra)
+  const section = (
+    heading: string,
+    text: string,
+    list: HTMLElement,
+    ...extra: HTMLElement[]
+  ) =>
+    h(
+      'section',
+      { className: 'org-section' },
+      h('h2', {}, heading),
+      h('p', { className: 'muted' }, text),
+      list,
+      ...extra,
+    )
 
   let summary: DmarcSummary | null = null
   let expanded: string | null = null
   const details = new Map<string, DmarcDomain>()
 
   const stat = (value: string, label: string) =>
-    h('div', { className: 'dmarc-stat' }, h('b', {}, value), h('span', {}, label))
+    h(
+      'div',
+      { className: 'dmarc-stat' },
+      h('b', {}, value),
+      h('span', {}, label),
+    )
 
   const drawStats = () => {
     if (!summary) return
@@ -3102,73 +6302,164 @@ async function renderDmarc() {
       stat(String(summary.reports), 'Reports'),
       stat(String(summary.domains), 'Domains'),
       stat(String(summary.messages), 'Messages checked'),
-      stat(pct(summary.passed, summary.messages), 'DMARC pass'))
+      stat(pct(summary.passed, summary.messages), 'DMARC pass'),
+    )
   }
 
   const drawOffenders = () => {
     if (!summary) return
-    offenderList.replaceChildren(...(summary.offenders.length ? summary.offenders.map((o) =>
-      h('li', { className: 'org-row' }, icon('shield', 'icon icon-sm'),
-        h('span', { className: 'org-name mono' }, o.source_ip),
-        h('span', { className: 'org-actions muted' }, `${o.messages} messages, ${o.failed} failed`)))
-      : [h('li', { className: 'org-empty muted' }, 'No failing sources. Every checked message passed DMARC.')]))
+    offenderList.replaceChildren(
+      ...(summary.offenders.length
+        ? summary.offenders.map((o) =>
+            h(
+              'li',
+              { className: 'org-row' },
+              icon('shield', 'icon icon-sm'),
+              h('span', { className: 'org-name mono' }, o.source_ip),
+              h(
+                'span',
+                { className: 'org-actions muted' },
+                `${o.messages} messages, ${o.failed} failed`,
+              ),
+            ),
+          )
+        : [
+            h(
+              'li',
+              { className: 'org-empty muted' },
+              'No failing sources. Every checked message passed DMARC.',
+            ),
+          ]),
+    )
   }
 
   const drawDomains = () => {
     if (!summary) return
     if (!summary.per_domain.length) {
-      domainList.replaceChildren(h('li', { className: 'org-empty muted' }, 'No reports yet. Receiving servers send aggregate reports as attachments to your inbox; scan to import them.'))
+      domainList.replaceChildren(
+        h(
+          'li',
+          { className: 'org-empty muted' },
+          'No reports yet. Receiving servers send aggregate reports as attachments to your inbox; scan to import them.',
+        ),
+      )
       return
     }
-    domainList.replaceChildren(...summary.per_domain.map((d) => {
-      const li = h('li', { className: 'dmarc-domain' })
-      const isOpen = expanded === d.domain
-      const row = h('button', { type: 'button', className: 'dmarc-row', 'aria-expanded': String(isOpen) },
-        h('span', { className: 'dmarc-domain-name' }, d.domain),
-        h('span', { className: 'muted' }, `${d.reports} report${d.reports === 1 ? '' : 's'}`),
-        h('span', { className: 'muted' }, `${d.messages} messages`),
-        h('span', { className: d.failed > 0 ? 'dmarc-fail' : '' }, `${pct(d.passed, d.messages)} pass`),
-        h('span', { className: 'muted' }, `last ${fmtDay(d.last_end)}`))
-      row.onclick = () => { void toggleDomain(d.domain) }
-      li.append(row)
-      if (isOpen) {
-        const detail = details.get(d.domain)
-        const box = h('div', { className: 'dmarc-detail' })
-        if (!detail) {
-          box.replaceChildren(h('p', { className: 'muted' }, 'Loading…'))
-        } else {
-          const reports = h('ul', { className: 'org-list' }, ...detail.report_list.map((r) =>
-            h('li', { className: 'org-row' }, icon('mail', 'icon icon-sm'),
-              h('span', { className: 'org-name' }, `${r.org_name} · ${fmtDay(r.date_begin)} to ${fmtDay(r.date_end)}`),
-              h('span', { className: 'org-actions muted' }, `${r.total_messages} messages, ${r.failed_messages} failed`))))
-          const sources = h('ul', { className: 'org-list' }, ...(detail.sources.length ? detail.sources.map((s) =>
-            h('li', { className: 'org-row' }, icon('shield', 'icon icon-sm'),
-              h('span', { className: 'org-name mono' }, s.source_ip),
-              h('span', { className: 'org-actions muted' }, `${s.messages} messages, ${s.failed} failed`)))
-            : [h('li', { className: 'org-empty muted' }, 'No sources in these reports.')]))
-          box.replaceChildren(
-            h('h3', {}, 'Reports'),
-            reports,
-            h('h3', {}, 'Sources'),
-            sources)
+    domainList.replaceChildren(
+      ...summary.per_domain.map((d) => {
+        const li = h('li', { className: 'dmarc-domain' })
+        const isOpen = expanded === d.domain
+        const row = h(
+          'button',
+          {
+            type: 'button',
+            className: 'dmarc-row',
+            'aria-expanded': String(isOpen),
+          },
+          h('span', { className: 'dmarc-domain-name' }, d.domain),
+          h(
+            'span',
+            { className: 'muted' },
+            `${d.reports} report${d.reports === 1 ? '' : 's'}`,
+          ),
+          h('span', { className: 'muted' }, `${d.messages} messages`),
+          h(
+            'span',
+            { className: d.failed > 0 ? 'dmarc-fail' : '' },
+            `${pct(d.passed, d.messages)} pass`,
+          ),
+          h('span', { className: 'muted' }, `last ${fmtDay(d.last_end)}`),
+        )
+        row.onclick = () => {
+          void toggleDomain(d.domain)
         }
-        li.append(box)
-      }
-      return li
-    }))
+        li.append(row)
+        if (isOpen) {
+          const detail = details.get(d.domain)
+          const box = h('div', { className: 'dmarc-detail' })
+          if (!detail) {
+            box.replaceChildren(h('p', { className: 'muted' }, 'Loading…'))
+          } else {
+            const reports = h(
+              'ul',
+              { className: 'org-list' },
+              ...detail.report_list.map((r) =>
+                h(
+                  'li',
+                  { className: 'org-row' },
+                  icon('mail', 'icon icon-sm'),
+                  h(
+                    'span',
+                    { className: 'org-name' },
+                    `${r.org_name} · ${fmtDay(r.date_begin)} to ${fmtDay(r.date_end)}`,
+                  ),
+                  h(
+                    'span',
+                    { className: 'org-actions muted' },
+                    `${r.total_messages} messages, ${r.failed_messages} failed`,
+                  ),
+                ),
+              ),
+            )
+            const sources = h(
+              'ul',
+              { className: 'org-list' },
+              ...(detail.sources.length
+                ? detail.sources.map((s) =>
+                    h(
+                      'li',
+                      { className: 'org-row' },
+                      icon('shield', 'icon icon-sm'),
+                      h('span', { className: 'org-name mono' }, s.source_ip),
+                      h(
+                        'span',
+                        { className: 'org-actions muted' },
+                        `${s.messages} messages, ${s.failed} failed`,
+                      ),
+                    ),
+                  )
+                : [
+                    h(
+                      'li',
+                      { className: 'org-empty muted' },
+                      'No sources in these reports.',
+                    ),
+                  ]),
+            )
+            box.replaceChildren(
+              h('h3', {}, 'Reports'),
+              reports,
+              h('h3', {}, 'Sources'),
+              sources,
+            )
+          }
+          li.append(box)
+        }
+        return li
+      }),
+    )
   }
 
   const toggleDomain = async (domain: string) => {
-    if (expanded === domain) { expanded = null; drawDomains(); return }
+    if (expanded === domain) {
+      expanded = null
+      drawDomains()
+      return
+    }
     expanded = domain
     drawDomains()
     if (!details.has(domain)) {
       try {
-        const { domain: d } = await api<{ domain: DmarcDomain }>(`${base}/dmarc/domains/${encodeURIComponent(domain)}`)
+        const { domain: d } = await api<{ domain: DmarcDomain }>(
+          `${base}/dmarc/domains/${encodeURIComponent(domain)}`,
+        )
         details.set(domain, d)
         drawDomains()
       } catch (err) {
-        if ((err as HttpError).status === 401) { account = null; return renderLogin() }
+        if ((err as HttpError).status === 401) {
+          account = null
+          return renderLogin()
+        }
         toast('Could not load this domain.')
         expanded = null
         drawDomains()
@@ -3178,39 +6469,82 @@ async function renderDmarc() {
 
   const load = async () => {
     try {
-      const { summary: s } = await api<{ summary: DmarcSummary }>(`${base}/dmarc/summary`)
+      const { summary: s } = await api<{ summary: DmarcSummary }>(
+        `${base}/dmarc/summary`,
+      )
       summary = s
-      drawStats(); drawDomains(); drawOffenders()
+      drawStats()
+      drawDomains()
+      drawOffenders()
     } catch (err) {
-      if ((err as HttpError).status === 401) { account = null; return renderLogin() }
-      domainList.replaceChildren(errorState('Could not load DMARC reports.', () => { void load() }))
+      if ((err as HttpError).status === 401) {
+        account = null
+        return renderLogin()
+      }
+      domainList.replaceChildren(
+        errorState('Could not load DMARC reports.', () => {
+          void load()
+        }),
+      )
     }
   }
 
   scanBtn.onclick = async () => {
     const restore = busy(scanBtn, 'Scanning…')
     try {
-      const r = await api<{ scanned: number; imported: number; skipped: number }>(`${base}/dmarc/scan`, { method: 'POST' })
+      const r = await api<{
+        scanned: number
+        imported: number
+        skipped: number
+      }>(`${base}/dmarc/scan`, { method: 'POST' })
       restore()
-      toast(r.imported > 0
-        ? `Imported ${r.imported} new report${r.imported === 1 ? '' : 's'} from ${r.scanned} message${r.scanned === 1 ? '' : 's'}.`
-        : 'No new reports found in your inbox.')
+      toast(
+        r.imported > 0
+          ? `Imported ${r.imported} new report${r.imported === 1 ? '' : 's'} from ${r.scanned} message${r.scanned === 1 ? '' : 's'}.`
+          : 'No new reports found in your inbox.',
+      )
       await load()
     } catch (err) {
       restore()
-      if ((err as HttpError).status === 401) { account = null; return renderLogin() }
+      if ((err as HttpError).status === 401) {
+        account = null
+        return renderLogin()
+      }
       toast('Scan failed. Try again.')
     }
   }
 
   app.className = 'app-shell'
-  app.replaceChildren(topbar, h('main', { className: 'app-main organize' }, h('div', { className: 'organize-inner' },
-    h('h1', { className: 'pane-title' }, 'DMARC reports'),
-    h('p', { className: 'muted' }, 'Aggregate reports show how receiving servers treat mail from your domains: how much passed DMARC, and which sources failed.'),
-    h('div', { className: 'org-submit' }, scanBtn),
-    section('Totals', 'Across all imported reports.', stats),
-    section('By domain', 'Open a domain to see its reports and the sources that sent mail for it.', domainList),
-    section('Worst offenders', 'Sources with the most failed messages, across all domains.', offenderList))), mobileNav('dmarc', account?.is_admin === true))
+  app.replaceChildren(
+    topbar,
+    h(
+      'main',
+      { className: 'app-main organize' },
+      h(
+        'div',
+        { className: 'organize-inner' },
+        h('h1', { className: 'pane-title' }, 'DMARC reports'),
+        h(
+          'p',
+          { className: 'muted' },
+          'Aggregate reports show how receiving servers treat mail from your domains: how much passed DMARC, and which sources failed.',
+        ),
+        h('div', { className: 'org-submit' }, scanBtn),
+        section('Totals', 'Across all imported reports.', stats),
+        section(
+          'By domain',
+          'Open a domain to see its reports and the sources that sent mail for it.',
+          domainList,
+        ),
+        section(
+          'Worst offenders',
+          'Sources with the most failed messages, across all domains.',
+          offenderList,
+        ),
+      ),
+    ),
+    mobileNav('dmarc', account?.is_admin === true),
+  )
   stats.replaceChildren()
   await load()
 }
@@ -3223,51 +6557,148 @@ let onVisible: (() => void) | null = null
 // stream open.
 let mailStream: EventSource | null = null
 document.addEventListener('visibilitychange', () => onVisible?.())
-const stopTemp = () => { tempTimers.forEach(clearInterval); tempTimers = []; onVisible = null; mailStream?.close(); mailStream = null }
+const stopTemp = () => {
+  tempTimers.forEach(clearInterval)
+  tempTimers = []
+  onVisible = null
+  mailStream?.close()
+  mailStream = null
+}
 const TEMP_KEY = 'iris_temp_inbox'
-const savedTemp = (): TempInbox | null => { try { return JSON.parse(sessionStorage.getItem(TEMP_KEY) ?? 'null') } catch { return null } }
-const saveTemp = (t: TempInbox | null) => { try { if (t) sessionStorage.setItem(TEMP_KEY, JSON.stringify(t)); else sessionStorage.removeItem(TEMP_KEY) } catch { /* storage blocked */ } }
+const savedTemp = (): TempInbox | null => {
+  try {
+    return JSON.parse(sessionStorage.getItem(TEMP_KEY) ?? 'null')
+  } catch {
+    return null
+  }
+}
+const saveTemp = (t: TempInbox | null) => {
+  try {
+    if (t) sessionStorage.setItem(TEMP_KEY, JSON.stringify(t))
+    else sessionStorage.removeItem(TEMP_KEY)
+  } catch {
+    /* storage blocked */
+  }
+}
 
 function simplePage(cls: string, ...kids: HTMLElement[]) {
   app.className = 'auth-shell'
-  app.replaceChildren(h('header', { className: 'simple-top' }, brand('Meow Labs')), h('main', { className: cls }, ...kids), footerLinks())
+  app.replaceChildren(
+    h('header', { className: 'simple-top' }, brand('Meow Labs')),
+    h('main', { className: cls }, ...kids),
+    footerLinks(),
+  )
 }
 
 async function renderTempStart(note = '') {
   stopTemp()
-  setPage({ title: 'Free temporary email', description: 'Get a free disposable email address in one click. Receive-only, no sign-up, deleted automatically after 1 hour.', path: '/#/temp' })
+  setPage({
+    title: 'Free temporary email',
+    description:
+      'Get a free disposable email address in one click. Receive-only, no sign-up, deleted automatically after 1 hour.',
+    path: '/#/temp',
+  })
   if (!account) {
-    try { const s = await api<{ email: string; role?: string; is_admin?: boolean }>('/api/v1/session'); account = { email: s.email, lifetime: nextAccountLifetime++, mb: '', role: s.role ?? (s.is_admin ? 'admin' : 'member'), is_admin: s.is_admin === true, boxes: [] } } catch { account = null }
+    try {
+      const s = await api<{ email: string; role?: string; is_admin?: boolean }>(
+        '/api/v1/session',
+      )
+      account = {
+        email: s.email,
+        lifetime: nextAccountLifetime++,
+        mb: '',
+        role: s.role ?? (s.is_admin ? 'admin' : 'member'),
+        is_admin: s.is_admin === true,
+        boxes: [],
+      }
+    } catch {
+      account = null
+    }
   }
   const loggedIn = !!account
-  const status = h('div', { className: 'form-error', role: 'alert' }, ...(note ? [icon('alert'), note] : []))
-  const create = btn('btn btn-primary btn-block', 'Create temporary address', 'pen') as HTMLButtonElement
+  const status = h(
+    'div',
+    { className: 'form-error', role: 'alert' },
+    ...(note ? [icon('alert'), note] : []),
+  )
+  const create = btn(
+    'btn btn-primary btn-block',
+    'Create temporary address',
+    'pen',
+  ) as HTMLButtonElement
   create.onclick = async () => {
     status.replaceChildren()
     const restore = busy(create, 'Creating…')
     try {
-      const inbox = await api<TempInbox>('/api/v1/temp-inboxes', { method: 'POST' })
+      const inbox = await api<TempInbox>('/api/v1/temp-inboxes', {
+        method: 'POST',
+      })
       saveTemp(inbox)
       renderTempInbox(inbox, true)
     } catch (err) {
-      status.replaceChildren(icon('alert'), h('span', {}, tempErrors[(err as HttpError).code] ?? 'Could not create an address. Please try again.'))
+      status.replaceChildren(
+        icon('alert'),
+        h(
+          'span',
+          {},
+          tempErrors[(err as HttpError).code] ??
+            'Could not create an address. Please try again.',
+        ),
+      )
       restore()
     }
   }
-  simplePage('auth-main',
-    h('section', { className: 'auth-card' },
+  simplePage(
+    'auth-main',
+    h(
+      'section',
+      { className: 'auth-card' },
       h('div', { className: 'cat-peek' }, mascot('cat-peek')),
-      h('header', { className: 'auth-head' },
+      h(
+        'header',
+        { className: 'auth-head' },
         h('p', { className: 'eyebrow' }, 'Temporary inbox'),
         h('h1', {}, 'Get a disposable address'),
-        h('p', { className: 'muted' }, 'One click. Receive-only. No sign-up.')),
-      h('ul', { className: 'facts' },
-        h('li', {}, icon('clock'), h('span', {}, 'Expires after 1 hour — messages are deleted with it.')),
-        h('li', {}, icon('inbox'), h('span', {}, 'Receive only. You can’t send from it.')),
-        h('li', {}, icon('shield'), h('span', {}, 'Not for sensitive or long-term mail.'))),
+        h('p', { className: 'muted' }, 'One click. Receive-only. No sign-up.'),
+      ),
+      h(
+        'ul',
+        { className: 'facts' },
+        h(
+          'li',
+          {},
+          icon('clock'),
+          h('span', {}, 'Expires after 1 hour — messages are deleted with it.'),
+        ),
+        h(
+          'li',
+          {},
+          icon('inbox'),
+          h('span', {}, 'Receive only. You can’t send from it.'),
+        ),
+        h(
+          'li',
+          {},
+          icon('shield'),
+          h('span', {}, 'Not for sensitive or long-term mail.'),
+        ),
+      ),
       status,
       h('div', { className: 'sticky-cta' }, create),
-      h('p', { className: 'auth-alt' }, loggedIn ? h('a', { href: '#/', className: 'link' }, 'Go to your mailbox →') : h('span', {}, 'Have an account? ', h('a', { href: '#/', className: 'link' }, 'Sign in →')))));
+      h(
+        'p',
+        { className: 'auth-alt' },
+        loggedIn
+          ? h('a', { href: '#/', className: 'link' }, 'Go to your mailbox →')
+          : h(
+              'span',
+              {},
+              'Have an account? ',
+              h('a', { href: '#/', className: 'link' }, 'Sign in →'),
+            ),
+      ),
+    ),
+  )
   // Logged-in users get the section nav too: the temp start page is a
   // simple page with no sidebar, so without this the Temp tab is a dead
   // end on phones (only "Go to your mailbox" leads out).
@@ -3278,97 +6709,221 @@ async function renderTempStart(note = '') {
 function renderTempExpired(inbox: TempInbox) {
   stopTemp()
   saveTemp(null)
-  setPage({ title: 'Address expired', description: 'This temporary address has expired.', path: '/#/temp', noindex: true })
+  setPage({
+    title: 'Address expired',
+    description: 'This temporary address has expired.',
+    path: '/#/temp',
+    noindex: true,
+  })
   const create = btn('btn btn-primary btn-block', 'Create new address', 'pen')
   create.onclick = () => renderTempStart()
-  simplePage('auth-main',
-    h('section', { className: 'auth-card expired' },
+  simplePage(
+    'auth-main',
+    h(
+      'section',
+      { className: 'auth-card expired' },
       mascot('cat-sleep', 'mascot expired-cat'),
       h('h1', {}, 'This address has expired.'),
       h('code', { className: 'temp-address strikethrough' }, inbox.address),
-      h('p', { className: 'muted' }, `Its messages were deleted at ${fmtTime(new Date(inbox.expires_at))} and can’t be recovered.`),
-      create))
+      h(
+        'p',
+        { className: 'muted' },
+        `Its messages were deleted at ${fmtTime(new Date(inbox.expires_at))} and can’t be recovered.`,
+      ),
+      create,
+    ),
+  )
   create.focus()
 }
 
 function renderTempDeleted(inbox: TempInbox) {
   stopTemp()
   saveTemp(null)
-  setPage({ title: 'Address deleted', description: 'This temporary address was deleted.', path: '/#/temp', noindex: true })
+  setPage({
+    title: 'Address deleted',
+    description: 'This temporary address was deleted.',
+    path: '/#/temp',
+    noindex: true,
+  })
   const create = btn('btn btn-primary btn-block', 'Create new address', 'pen')
   create.onclick = () => renderTempStart()
-  simplePage('auth-main',
-    h('section', { className: 'auth-card expired' },
+  simplePage(
+    'auth-main',
+    h(
+      'section',
+      { className: 'auth-card expired' },
       mascot('cat-sleep', 'mascot expired-cat'),
       h('h1', {}, 'This address is deleted.'),
       h('code', { className: 'temp-address strikethrough' }, inbox.address),
-      h('p', { className: 'muted' }, 'Its messages were deleted and can’t be recovered.'),
-      create))
+      h(
+        'p',
+        { className: 'muted' },
+        'Its messages were deleted and can’t be recovered.',
+      ),
+      create,
+    ),
+  )
   create.focus()
 }
 
 async function renderTempInbox(inbox: TempInbox, justCreated = false) {
   stopTemp()
-  setPage({ title: 'Your temporary inbox', description: 'Your disposable IRIS address.', path: '/#/temp', noindex: true })
+  setPage({
+    title: 'Your temporary inbox',
+    description: 'Your disposable IRIS address.',
+    path: '/#/temp',
+    noindex: true,
+  })
   // Resolve auth state so the topbar reflects a logged-in session instead of
   // always showing "Sign in" (issue: logged-in users saw "Sign in" on /#/temp).
   if (!account) {
-    try { const s = await api<{ email: string; role?: string; is_admin?: boolean }>('/api/v1/session'); account = { email: s.email, lifetime: nextAccountLifetime++, mb: '', role: s.role ?? (s.is_admin ? 'admin' : 'member'), is_admin: s.is_admin === true, boxes: [] } } catch { account = null }
+    try {
+      const s = await api<{ email: string; role?: string; is_admin?: boolean }>(
+        '/api/v1/session',
+      )
+      account = {
+        email: s.email,
+        lifetime: nextAccountLifetime++,
+        mb: '',
+        role: s.role ?? (s.is_admin ? 'admin' : 'member'),
+        is_admin: s.is_admin === true,
+        boxes: [],
+      }
+    } catch {
+      account = null
+    }
   }
   const loggedIn = !!account
   const auth = { headers: { authorization: `Bearer ${inbox.access_token}` } }
   const base = `/api/v1/temp-inboxes/${inbox.id}`
   const expired = () => renderTempExpired(inbox)
-  const discard = () => { saveTemp(null); renderTempStart() }
+  const discard = () => {
+    saveTemp(null)
+    renderTempStart()
+  }
 
   // countdown (rail on wide screens, sticky bar below that)
   const countdownEl = h('span', { className: 'countdown', role: 'timer' })
   const stickyCount = h('span', { className: 'sticky-count', role: 'timer' })
   const expiryChip = h('span', { className: 'expiry-chip' })
   const expiryTime = h('div', { className: 'expiry-time' })
-  const tickBar = h('div', { className: 'tick-bar', 'aria-hidden': 'true' }, ...Array.from({ length: 60 }, () => h('span', { className: 'tick' })))
+  const tickBar = h(
+    'div',
+    { className: 'tick-bar', 'aria-hidden': 'true' },
+    ...Array.from({ length: 60 }, () => h('span', { className: 'tick' })),
+  )
   const tick = () => {
-    const s = Math.max(0, Math.floor((Date.parse(inbox.expires_at) - Date.now()) / 1000))
-    const t = [Math.floor(s / 3600), Math.floor((s % 3600) / 60), s % 60].map((n) => String(n).padStart(2, '0')).join(':')
+    const s = Math.max(
+      0,
+      Math.floor((Date.parse(inbox.expires_at) - Date.now()) / 1000),
+    )
+    const t = [Math.floor(s / 3600), Math.floor((s % 3600) / 60), s % 60]
+      .map((n) => String(n).padStart(2, '0'))
+      .join(':')
     countdownEl.textContent = t
     stickyCount.textContent = `Expires in ${t.replace(/^00:/, '')}`
     expiryTime.textContent = `at ${fmtTime(new Date(inbox.expires_at))}`
-    ;[countdownEl, stickyCount].forEach((el) => { el.classList.toggle('urgent', s <= 600); el.classList.toggle('danger', s <= 60) })
+    ;[countdownEl, stickyCount].forEach((el) => {
+      el.classList.toggle('urgent', s <= 600)
+      el.classList.toggle('danger', s <= 60)
+    })
     expiryChip.classList.toggle('urgent', s <= 600)
-    expiryChip.replaceChildren(icon('timer', 'icon icon-sm'), s <= 60 ? 'Under a minute' : s <= 600 ? `${Math.ceil(s / 60)} min left · expiring` : `${Math.ceil(s / 60)} min left`)
+    expiryChip.replaceChildren(
+      icon('timer', 'icon icon-sm'),
+      s <= 60
+        ? 'Under a minute'
+        : s <= 600
+          ? `${Math.ceil(s / 60)} min left · expiring`
+          : `${Math.ceil(s / 60)} min left`,
+    )
     const remaining = Math.ceil((s / 3600) * 60)
-    tickBar.querySelectorAll('.tick').forEach((el, i) => el.classList.toggle('elapsed', i >= remaining))
+    tickBar
+      .querySelectorAll('.tick')
+      .forEach((el, i) => el.classList.toggle('elapsed', i >= remaining))
     if (s === 0) expired()
   }
 
-  const copyMain = copyButton(inbox.address, 'Copy address', 'btn btn-primary copy-btn', 'Copy')
-  const addressCard = h('div', { className: 'temp-card' },
+  const copyMain = copyButton(
+    inbox.address,
+    'Copy address',
+    'btn btn-primary copy-btn',
+    'Copy',
+  )
+  const addressCard = h(
+    'div',
+    { className: 'temp-card' },
     h('div', { className: 'cat-peek' }, mascot('cat-peek')),
-    h('span', { className: 'temp-label' }, justCreated ? 'Ready — your temporary address' : 'Your temporary address'),
+    h(
+      'span',
+      { className: 'temp-label' },
+      justCreated ? 'Ready — your temporary address' : 'Your temporary address',
+    ),
     h('code', { className: 'temp-address' }, inbox.address),
-    h('p', { className: 'temp-caption' }, 'Receive-only · Not for sensitive mail'),
-    h('div', { className: 'temp-actions' }, copyMain, expiryChip))
+    h(
+      'p',
+      { className: 'temp-caption' },
+      'Receive-only · Not for sensitive mail',
+    ),
+    h('div', { className: 'temp-actions' }, copyMain, expiryChip),
+  )
 
   const countLabel = h('span', { className: 'pane-count' })
-  const listHead = h('header', { className: 'temp-list-head' }, h('h2', { className: 'temp-list-title' }, 'Messages'), countLabel,
-    h('span', { className: 'live-status' }, h('span', { className: 'live-dot' }), 'Live'))
+  const listHead = h(
+    'header',
+    { className: 'temp-list-head' },
+    h('h2', { className: 'temp-list-title' }, 'Messages'),
+    countLabel,
+    h(
+      'span',
+      { className: 'live-status' },
+      h('span', { className: 'live-dot' }),
+      'Live',
+    ),
+  )
 
-  const newBtn = () => btn('btn btn-secondary btn-block', 'New address', 'pen', { onclick: discard })
+  const newBtn = () =>
+    btn('btn btn-secondary btn-block', 'New address', 'pen', {
+      onclick: discard,
+    })
   // Extend / delete: same Bearer token as every other temp call, so one
   // browser can only touch its own inbox.
   let extensionsLeft = inbox.extensions_left
   const extNote = h('p', { className: 'rail-note' })
-  const extendBtn = btn('btn btn-secondary btn-block', 'Extend by 1 hour', 'clock', { onclick: () => { void doExtend() } }) as HTMLButtonElement
-  const deleteBtn = btn('btn btn-ghost btn-block', 'Delete address', 'trash', { onclick: () => { void doDelete() } }) as HTMLButtonElement
+  const extendBtn = btn(
+    'btn btn-secondary btn-block',
+    'Extend by 1 hour',
+    'clock',
+    {
+      onclick: () => {
+        void doExtend()
+      },
+    },
+  ) as HTMLButtonElement
+  const deleteBtn = btn('btn btn-ghost btn-block', 'Delete address', 'trash', {
+    onclick: () => {
+      void doDelete()
+    },
+  }) as HTMLButtonElement
   const updateExt = () => {
     extendBtn.disabled = extensionsLeft !== undefined && extensionsLeft <= 0
-    extendBtn.title = extensionsLeft !== undefined && extensionsLeft <= 0 ? 'No extensions left for this address.' : 'Add 1 hour to this address.'
-    extNote.textContent = extensionsLeft === undefined ? '' : extensionsLeft <= 0 ? 'No extensions left for this address.' : `${extensionsLeft} extension${extensionsLeft === 1 ? '' : 's'} left, 1 hour each.`
+    extendBtn.title =
+      extensionsLeft !== undefined && extensionsLeft <= 0
+        ? 'No extensions left for this address.'
+        : 'Add 1 hour to this address.'
+    extNote.textContent =
+      extensionsLeft === undefined
+        ? ''
+        : extensionsLeft <= 0
+          ? 'No extensions left for this address.'
+          : `${extensionsLeft} extension${extensionsLeft === 1 ? '' : 's'} left, 1 hour each.`
   }
   const doExtend = async () => {
     const restore = busy(extendBtn, 'Extending…')
     try {
-      const updated = await api<TempInbox>(`${base}/extend`, { ...auth, method: 'POST' })
+      const updated = await api<TempInbox>(`${base}/extend`, {
+        ...auth,
+        method: 'POST',
+      })
       inbox.expires_at = updated.expires_at
       inbox.extensions_left = updated.extensions_left
       extensionsLeft = updated.extensions_left
@@ -3378,12 +6933,23 @@ async function renderTempInbox(inbox: TempInbox, justCreated = false) {
       toast('Address extended by 1 hour.')
     } catch (err) {
       if ([401, 404, 410].includes((err as HttpError).status)) return expired()
-      if ((err as HttpError).code === 'extension_limit_reached') { extensionsLeft = 0; updateExt() }
-      toast(tempErrors[(err as HttpError).code] ?? 'Could not extend this address.')
-    } finally { restore() }
+      if ((err as HttpError).code === 'extension_limit_reached') {
+        extensionsLeft = 0
+        updateExt()
+      }
+      toast(
+        tempErrors[(err as HttpError).code] ?? 'Could not extend this address.',
+      )
+    } finally {
+      restore()
+    }
   }
   const doDelete = async () => {
-    const ok = await confirmDialog('Delete this address?', 'The address stops working right away and its messages will be deleted. You cannot undo this.', 'Delete address')
+    const ok = await confirmDialog(
+      'Delete this address?',
+      'The address stops working right away and its messages will be deleted. You cannot undo this.',
+      'Delete address',
+    )
     if (!ok) return
     const restore = busy(deleteBtn, 'Deleting…')
     try {
@@ -3392,32 +6958,74 @@ async function renderTempInbox(inbox: TempInbox, justCreated = false) {
     } catch (err) {
       if ([401, 404, 410].includes((err as HttpError).status)) return expired()
       toast('Could not delete this address. Please try again.')
-    } finally { restore() }
+    } finally {
+      restore()
+    }
   }
   updateExt()
-  const rail = h('aside', { className: 'expiry-rail', ariaLabel: 'Expiry' },
-    h('div', { className: 'expiry-label' }, 'Expires in'), countdownEl,
-    expiryTime, tickBar,
-    extendBtn, extNote, deleteBtn,
+  const rail = h(
+    'aside',
+    { className: 'expiry-rail', ariaLabel: 'Expiry' },
+    h('div', { className: 'expiry-label' }, 'Expires in'),
+    countdownEl,
+    expiryTime,
+    tickBar,
+    extendBtn,
+    extNote,
+    deleteBtn,
     newBtn(),
-    h('p', { className: 'rail-note' }, 'Starting a new address forgets this one in this browser. Mail still arrives until it expires.'))
-  const stickyBar = h('div', { className: 'temp-sticky' }, stickyCount, copyButton(inbox.address, 'Copy address', 'btn btn-primary btn-sm', 'Copy'))
+    h(
+      'p',
+      { className: 'rail-note' },
+      'Starting a new address forgets this one in this browser. Mail still arrives until it expires.',
+    ),
+  )
+  const stickyBar = h(
+    'div',
+    { className: 'temp-sticky' },
+    stickyCount,
+    copyButton(inbox.address, 'Copy address', 'btn btn-primary btn-sm', 'Copy'),
+  )
 
-  const topbar = h('header', { className: 'topbar' },
+  const topbar = h(
+    'header',
+    { className: 'topbar' },
     brand('Temporary'),
-    searchBox((q) => { query = q; draw() }),
-    h('div', { className: 'topbar-right' },
+    searchBox((q) => {
+      query = q
+      draw()
+    }),
+    h(
+      'div',
+      { className: 'topbar-right' },
       loggedIn
         ? accountChip(account!.email)
-        : h('a', { href: '#/', className: 'btn btn-ghost btn-sm' }, icon('account'), h('span', { className: 'btn-label' }, 'Sign in')),
-      btn('btn btn-ghost btn-icon-sm', 'Discard address', 'close', { onclick: discard })))
+        : h(
+            'a',
+            { href: '#/', className: 'btn btn-ghost btn-sm' },
+            icon('account'),
+            h('span', { className: 'btn-label' }, 'Sign in'),
+          ),
+      btn('btn btn-ghost btn-icon-sm', 'Discard address', 'close', {
+        onclick: discard,
+      }),
+    ),
+  )
 
   const ui = mailShell({
     topbar,
-    nav: [navItem('#/', 'inbox', 'Mail'), navItem('#/temp', 'timer', 'Temp', true), footerLinks('sidebar-footer')],
+    nav: [
+      navItem('#/', 'inbox', 'Mail'),
+      navItem('#/temp', 'timer', 'Temp', true),
+      footerLinks('sidebar-footer'),
+    ],
     listTop: [addressCard, listHead],
     listBottom: stickyBar,
-    idle: emptyState('mail', 'No message selected', 'Messages sent to your temporary address open here.'),
+    idle: emptyState(
+      'mail',
+      'No message selected',
+      'Messages sent to your temporary address open here.',
+    ),
     rail,
   })
 
@@ -3429,23 +7037,53 @@ async function renderTempInbox(inbox: TempInbox, justCreated = false) {
     const shown = all.filter((m) => matches(m, query))
     countLabel.textContent = all.length ? String(all.length) : ''
     fillList(ui.list, shown, {
-      current, compact: true,
-      empty: query ? emptyState('search', 'No matches', `Nothing matches “${query}”.`) : emptyState('send', 'Waiting for mail', 'Share the address above. New messages show up here automatically.'),
-      onOpen: (m, i) => { current = m.id; ui.show(); openMessageAt(`${base}/messages/${encodeURIComponent(m.id)}`, ui.readerBody, auth, expired, `${i + 1} of ${shown.length}`) },
-      onIntent: (m) => prefetchMessage(`${base}/messages/${encodeURIComponent(m.id)}`, auth),
+      current,
+      compact: true,
+      empty: query
+        ? emptyState('search', 'No matches', `Nothing matches “${query}”.`)
+        : emptyState(
+            'send',
+            'Waiting for mail',
+            'Share the address above. New messages show up here automatically.',
+          ),
+      onOpen: (m, i) => {
+        current = m.id
+        ui.show()
+        openMessageAt(
+          `${base}/messages/${encodeURIComponent(m.id)}`,
+          ui.readerBody,
+          auth,
+          expired,
+          `${i + 1} of ${shown.length}`,
+        )
+      },
+      onIntent: (m) =>
+        prefetchMessage(`${base}/messages/${encodeURIComponent(m.id)}`, auth),
     })
   }
   const load = async () => {
     try {
-      const { messages } = await api<{ messages: Summary[] }>(`${base}/messages`, auth)
+      const { messages } = await api<{ messages: Summary[] }>(
+        `${base}/messages`,
+        auth,
+      )
       // keep read state that was set locally
       const read = new Set(all.filter((m) => m.is_read).map((m) => m.id))
-      all = messages.map((m) => ({ ...m, is_read: m.is_read || read.has(m.id) }))
+      all = messages.map((m) => ({
+        ...m,
+        is_read: m.is_read || read.has(m.id),
+      }))
       loaded = true
       draw()
     } catch (err) {
       if ([401, 404, 410].includes((err as HttpError).status)) return expired()
-      if (!loaded) ui.list.replaceChildren(errorState(tempErrors[(err as HttpError).code] ?? 'Could not load messages.', load))
+      if (!loaded)
+        ui.list.replaceChildren(
+          errorState(
+            tempErrors[(err as HttpError).code] ?? 'Could not load messages.',
+            load,
+          ),
+        )
     }
   }
   // Sync the expiry and remaining extensions with the server once, so a
@@ -3459,40 +7097,105 @@ async function renderTempInbox(inbox: TempInbox, justCreated = false) {
       updateExt()
       tick()
     })
-    .catch((err) => { if ([401, 404, 410].includes((err as HttpError).status)) expired() })
-  tick(); load()
-  tempTimers = [window.setInterval(tick, 1000), window.setInterval(() => { if (!document.hidden) load() }, 5_000)]
-  onVisible = () => { if (!document.hidden) { tick(); load() } }
+    .catch((err) => {
+      if ([401, 404, 410].includes((err as HttpError).status)) expired()
+    })
+  tick()
+  load()
+  tempTimers = [
+    window.setInterval(tick, 1000),
+    window.setInterval(() => {
+      if (!document.hidden) load()
+    }, 5_000),
+  ]
+  onVisible = () => {
+    if (!document.hidden) {
+      tick()
+      load()
+    }
+  }
   if (justCreated) copyMain.focus()
 }
 
 // ---------- Thank-you + 404 ----------
 function renderSignedOut() {
-  setPage({ title: 'Signed out', description: 'You have been signed out of IRIS.', path: '/#/signed-out', noindex: true })
-  simplePage('auth-main', h('section', { className: 'auth-card center' },
-    mascot('cat-sleep', 'mascot expired-cat'),
-    h('h1', {}, 'You’re signed out.'),
-    h('p', { className: 'muted' }, 'Thanks for using IRIS. Your session and its mail-server password were removed from this device.'),
-    h('a', { href: '#/', className: 'btn btn-ink btn-block' }, h('span', { className: 'btn-label' }, 'Sign in again')),
-    h('a', { href: '#/temp', className: 'link' }, 'Or get a temporary inbox →')))
+  setPage({
+    title: 'Signed out',
+    description: 'You have been signed out of IRIS.',
+    path: '/#/signed-out',
+    noindex: true,
+  })
+  simplePage(
+    'auth-main',
+    h(
+      'section',
+      { className: 'auth-card center' },
+      mascot('cat-sleep', 'mascot expired-cat'),
+      h('h1', {}, 'You’re signed out.'),
+      h(
+        'p',
+        { className: 'muted' },
+        'Thanks for using IRIS. Your session and its mail-server password were removed from this device.',
+      ),
+      h(
+        'a',
+        { href: '#/', className: 'btn btn-ink btn-block' },
+        h('span', { className: 'btn-label' }, 'Sign in again'),
+      ),
+      h(
+        'a',
+        { href: '#/temp', className: 'link' },
+        'Or get a temporary inbox →',
+      ),
+    ),
+  )
 }
 
 // ---------- Integration docs (public page, generated from docs/INTEGRATIONS.md) ----------
 function renderIntegrationDocs() {
-  setPage({ title: 'Integration docs', description: 'How companion apps send auth mail through the IRIS transactional email API.', path: '/#/docs/integrations', noindex: true })
+  setPage({
+    title: 'Integration docs',
+    description:
+      'How companion apps send auth mail through the IRIS transactional email API.',
+    path: '/#/docs/integrations',
+    noindex: true,
+  })
   const article = document.createElement('article')
   article.innerHTML = INTEGRATION_DOCS_HTML
-  simplePage('legal', h('p', {}, h('a', { href: '#/', className: 'link' }, '← Back to IRIS')), article)
+  simplePage(
+    'legal',
+    h('p', {}, h('a', { href: '#/', className: 'link' }, '← Back to IRIS')),
+    article,
+  )
 }
 
 function renderNotFound() {
-  setPage({ title: 'Page not found', description: 'This page does not exist.', path: '/404', noindex: true })
-  simplePage('auth-main', h('section', { className: 'auth-card center' },
-    h('p', { className: 'big-404', 'aria-hidden': 'true' }, '404'),
-    h('h1', {}, 'This message got lost.'),
-    h('p', { className: 'muted' }, 'The page you’re looking for doesn’t exist or has moved.'),
-    h('a', { href: '#/', className: 'btn btn-ink btn-block' }, h('span', { className: 'btn-label' }, 'Go to inbox')),
-    h('a', { href: '#/temp', className: 'link' }, 'Get a temporary inbox →')))
+  setPage({
+    title: 'Page not found',
+    description: 'This page does not exist.',
+    path: '/404',
+    noindex: true,
+  })
+  simplePage(
+    'auth-main',
+    h(
+      'section',
+      { className: 'auth-card center' },
+      h('p', { className: 'big-404', 'aria-hidden': 'true' }, '404'),
+      h('h1', {}, 'This message got lost.'),
+      h(
+        'p',
+        { className: 'muted' },
+        'The page you’re looking for doesn’t exist or has moved.',
+      ),
+      h(
+        'a',
+        { href: '#/', className: 'btn btn-ink btn-block' },
+        h('span', { className: 'btn-label' }, 'Go to inbox'),
+      ),
+      h('a', { href: '#/temp', className: 'link' }, 'Get a temporary inbox →'),
+    ),
+  )
 }
 
 // ---------- Invite / password-reset accept ----------
@@ -3509,55 +7212,165 @@ function renderAccept(purpose: 'invite' | 'password_reset', token: string) {
     noindex: true,
   })
   const status = h('div', { className: 'form-error', role: 'alert' })
-  const password = h('input', { type: 'password', id: 'accept-password', className: 'has-pw-toggle', autocomplete: 'new-password', autocapitalize: 'off', spellcheck: false }) as HTMLInputElement
-  const confirm = h('input', { type: 'password', id: 'accept-confirm', className: 'has-pw-toggle', autocomplete: 'new-password', autocapitalize: 'off', spellcheck: false }) as HTMLInputElement
-  const submit = h('button', { type: 'submit', className: 'btn btn-ink btn-block' },
-    h('span', { className: 'btn-label' }, isInvite ? 'Set password' : 'Reset password')) as HTMLButtonElement
+  const password = h('input', {
+    type: 'password',
+    id: 'accept-password',
+    className: 'has-pw-toggle',
+    autocomplete: 'new-password',
+    autocapitalize: 'off',
+    spellcheck: false,
+  }) as HTMLInputElement
+  const confirm = h('input', {
+    type: 'password',
+    id: 'accept-confirm',
+    className: 'has-pw-toggle',
+    autocomplete: 'new-password',
+    autocapitalize: 'off',
+    spellcheck: false,
+  }) as HTMLInputElement
+  const submit = h(
+    'button',
+    { type: 'submit', className: 'btn btn-ink btn-block' },
+    h(
+      'span',
+      { className: 'btn-label' },
+      isInvite ? 'Set password' : 'Reset password',
+    ),
+  ) as HTMLButtonElement
   // Live requirement state under each field, in words, shown
   // before submit. Inline errors sit under the wrong field.
-  const pwHint = h('p', { className: 'field-hint', id: 'accept-password-hint', 'aria-live': 'polite' })
-  const cfHint = h('p', { className: 'field-hint', id: 'accept-confirm-hint', 'aria-live': 'polite' })
-  const pwF = field('accept-password', 'New password', 'lock', password, createPasswordToggle(password), pwHint)
-  const cfF = field('accept-confirm', 'Repeat password', 'lock', confirm, createPasswordToggle(confirm), cfHint)
+  const pwHint = h('p', {
+    className: 'field-hint',
+    id: 'accept-password-hint',
+    'aria-live': 'polite',
+  })
+  const cfHint = h('p', {
+    className: 'field-hint',
+    id: 'accept-confirm-hint',
+    'aria-live': 'polite',
+  })
+  const pwF = field(
+    'accept-password',
+    'New password',
+    'lock',
+    password,
+    createPasswordToggle(password),
+    pwHint,
+  )
+  const cfF = field(
+    'accept-confirm',
+    'Repeat password',
+    'lock',
+    confirm,
+    createPasswordToggle(confirm),
+    cfHint,
+  )
   // Strength meter, checklist, and guidance. State is in words
   // and check marks, never color alone.
-  const meterSegs = [0, 1, 2, 3].map(() => h('span', { className: 'pw-meter-seg' }))
-  const meterLabel = h('span', { className: 'pw-meter-label' }, 'Password strength')
-  const meter = h('div', { className: 'pw-meter', role: 'img', 'aria-label': 'Password strength: not entered yet' },
-    h('div', { className: 'pw-meter-bar', 'aria-hidden': 'true' }, ...meterSegs), meterLabel)
+  const meterSegs = [0, 1, 2, 3].map(() =>
+    h('span', { className: 'pw-meter-seg' }),
+  )
+  const meterLabel = h(
+    'span',
+    { className: 'pw-meter-label' },
+    'Password strength',
+  )
+  const meter = h(
+    'div',
+    {
+      className: 'pw-meter',
+      role: 'img',
+      'aria-label': 'Password strength: not entered yet',
+    },
+    h(
+      'div',
+      { className: 'pw-meter-bar', 'aria-hidden': 'true' },
+      ...meterSegs,
+    ),
+    meterLabel,
+  )
   const checklist = h('ul', { className: 'pw-checks' })
-  const guidance = h('p', { className: 'field-hint', 'aria-live': 'polite' },
-    'Use a passphrase of a few uncommon words plus a number. Example shape: three words you can picture, then a number only you know.')
-  const strengthBlock = h('div', { className: 'pw-strength' }, meter, checklist, guidance)
+  const guidance = h(
+    'p',
+    { className: 'field-hint', 'aria-live': 'polite' },
+    'Use a passphrase of a few uncommon words plus a number. Example shape: three words you can picture, then a number only you know.',
+  )
+  const strengthBlock = h(
+    'div',
+    { className: 'pw-strength' },
+    meter,
+    checklist,
+    guidance,
+  )
   pwF.wrap.append(strengthBlock)
   const updateHints = () => {
     const len = passwordLengthState(password.value)
     pwHint.textContent = len.text
     pwHint.dataset.state = len.ok ? 'ok' : 'todo'
     const strength = passwordStrength(password.value)
-    meterSegs.forEach((seg, i) => { seg.dataset.on = String(i < strength.score) })
+    meterSegs.forEach((seg, i) => {
+      seg.dataset.on = String(i < strength.score)
+    })
     meter.dataset.score = String(strength.score)
-    meterLabel.textContent = password.value ? `Password strength: ${strength.label}` : 'Password strength'
-    meter.setAttribute('aria-label', password.value ? `Password strength: ${strength.label}` : 'Password strength: not entered yet')
-    checklist.replaceChildren(...strength.checks.map((check) =>
-      h('li', { className: 'pw-check', 'data-ok': String(check.ok) },
-        h('span', { className: 'pw-check-mark', 'aria-hidden': 'true' }, check.ok ? '✓' : '○'),
-        h('span', {}, check.label),
-        h('span', { className: 'visually-hidden' }, check.ok ? 'done' : 'not yet'))))
+    meterLabel.textContent = password.value
+      ? `Password strength: ${strength.label}`
+      : 'Password strength'
+    meter.setAttribute(
+      'aria-label',
+      password.value
+        ? `Password strength: ${strength.label}`
+        : 'Password strength: not entered yet',
+    )
+    checklist.replaceChildren(
+      ...strength.checks.map((check) =>
+        h(
+          'li',
+          { className: 'pw-check', 'data-ok': String(check.ok) },
+          h(
+            'span',
+            { className: 'pw-check-mark', 'aria-hidden': 'true' },
+            check.ok ? '✓' : '○',
+          ),
+          h('span', {}, check.label),
+          h(
+            'span',
+            { className: 'visually-hidden' },
+            check.ok ? 'done' : 'not yet',
+          ),
+        ),
+      ),
+    )
     guidance.textContent = password.value
       ? strength.feedback
       : 'Use a passphrase of a few uncommon words plus a number. Example shape: three words you can picture, then a number only you know.'
     const match = passwordMatchState(password.value, confirm.value)
     cfHint.textContent = match.text
-    cfHint.dataset.state = match.state === 'match' ? 'ok' : match.state === 'mismatch' ? 'bad' : 'todo'
+    cfHint.dataset.state =
+      match.state === 'match'
+        ? 'ok'
+        : match.state === 'mismatch'
+          ? 'bad'
+          : 'todo'
     if (passwordStrength(password.value).acceptable) pwF.set('')
     if (match.state === 'match') cfF.set('')
   }
-  password.addEventListener('input', () => { status.replaceChildren(); updateHints() })
-  confirm.addEventListener('input', () => { status.replaceChildren(); updateHints() })
+  password.addEventListener('input', () => {
+    status.replaceChildren()
+    updateHints()
+  })
+  confirm.addEventListener('input', () => {
+    status.replaceChildren()
+    updateHints()
+  })
   updateHints()
-  const form = h('form', { className: 'login-form', noValidate: true },
-    pwF.wrap, cfF.wrap, status, submit)
+  const form = h(
+    'form',
+    { className: 'login-form', noValidate: true },
+    pwF.wrap,
+    cfF.wrap,
+    status,
+    submit,
+  )
   let submitting = false
   form.addEventListener('submit', async (e) => {
     e.preventDefault()
@@ -3565,7 +7378,8 @@ function renderAccept(purpose: 'invite' | 'password_reset', token: string) {
     status.replaceChildren()
     const strength = passwordStrength(password.value)
     const pwMsg = strength.acceptable ? '' : strength.feedback
-    const cfMsg = password.value === confirm.value ? '' : 'The passwords do not match.'
+    const cfMsg =
+      password.value === confirm.value ? '' : 'The passwords do not match.'
     pwF.set(pwMsg)
     cfF.set(cfMsg)
     if (pwMsg || cfMsg) {
@@ -3575,8 +7389,13 @@ function renderAccept(purpose: 'invite' | 'password_reset', token: string) {
     submitting = true
     const restore = busy(submit, 'Saving…')
     try {
-      const path = isInvite ? '/api/v1/auth/invite/accept' : '/api/v1/auth/password-reset/accept'
-      await api(path, { method: 'POST', body: JSON.stringify({ token, password: password.value }) })
+      const path = isInvite
+        ? '/api/v1/auth/invite/accept'
+        : '/api/v1/auth/password-reset/accept'
+      await api(path, {
+        method: 'POST',
+        body: JSON.stringify({ token, password: password.value }),
+      })
       // Drop the token from the address bar before moving on.
       // Clear any cached account and move the hash without firing
       // hashchange: setting location.hash would queue route(),
@@ -3584,7 +7403,11 @@ function renderAccept(purpose: 'invite' | 'password_reset', token: string) {
       // sign-in page with its mailbox.
       account = null
       history.replaceState(null, '', `${location.pathname}#/`)
-      toast(isInvite ? 'Password set. Sign in with your company email.' : 'Password reset. Sign in again.')
+      toast(
+        isInvite
+          ? 'Password set. Sign in with your company email.'
+          : 'Password reset. Sign in again.',
+      )
       renderLogin()
     } catch (err) {
       const code = (err as HttpError).code
@@ -3592,23 +7415,28 @@ function renderAccept(purpose: 'invite' | 'password_reset', token: string) {
       // provisioning not configured, database down) do not burn
       // the link: say so, so the user retries instead of asking
       // for a new link or guessing at the password.
-      const serverDown = code === 'company_unavailable'
-        || code === 'mail_server_unavailable'
-        || code === 'mail_server_error'
-        || code === 'database_unavailable'
-        || code === 'internal_error'
+      const serverDown =
+        code === 'company_unavailable' ||
+        code === 'mail_server_unavailable' ||
+        code === 'mail_server_error' ||
+        code === 'database_unavailable' ||
+        code === 'internal_error'
       if (code === 'weak_password') {
         // Server strength gate refused it. Show its reason
         // inline; the link still works.
-        pwF.set((err as HttpError).messageText || 'That password is too weak. Use a passphrase of a few uncommon words plus a number.')
+        pwF.set(
+          (err as HttpError).messageText ||
+            'That password is too weak. Use a passphrase of a few uncommon words plus a number.',
+        )
         password.focus()
         submitting = false
         restore()
         return
       }
-      const text = code === 'invalid_token'
-        ? 'This link is invalid, expired, or already used. Ask your admin for a new one.'
-        : code === 'too_many_attempts'
+      const text =
+        code === 'invalid_token'
+          ? 'This link is invalid, expired, or already used. Ask your admin for a new one.'
+          : code === 'too_many_attempts'
             ? 'Too many attempts. Wait a minute and try again.'
             : serverDown
               ? 'The mail server could not save your password. Your link still works. Wait a minute and try again, or ask your admin if it keeps failing.'
@@ -3618,32 +7446,91 @@ function renderAccept(purpose: 'invite' | 'password_reset', token: string) {
       restore()
     }
   })
-  simplePage('auth-main', h('section', { className: 'auth-card center' },
-    h('h1', {}, isInvite ? 'Set your password' : 'Reset your password'),
-    h('p', { className: 'muted' }, isInvite
-      ? 'Your company mailbox is ready. Choose a password to finish setting it up.'
-      : 'Choose a new password. Your other sessions will be signed out.'),
-    form))
+  simplePage(
+    'auth-main',
+    h(
+      'section',
+      { className: 'auth-card center' },
+      h('h1', {}, isInvite ? 'Set your password' : 'Reset your password'),
+      h(
+        'p',
+        { className: 'muted' },
+        isInvite
+          ? 'Your company mailbox is ready. Choose a password to finish setting it up.'
+          : 'Choose a new password. Your other sessions will be signed out.',
+      ),
+      form,
+    ),
+  )
   password.focus({ preventScroll: true })
 }
 
 // ---------- Admin dashboard ----------
 type AdminUser = {
-  id: string; email: string; display_name: string; role: string; status: string; created_at: string
+  id: string
+  email: string
+  display_name: string
+  role: string
+  status: string
+  created_at: string
   mailboxes: { email_address: string; quota_bytes: number; status: string }[]
-  active_sessions: number; last_seen_at: string | null; totp_enabled?: boolean
+  active_sessions: number
+  last_seen_at: string | null
+  totp_enabled?: boolean
 }
-type CompanyPeople = { total: number; truncated: boolean; limit: number; offset: number; next_offset: number | null; people: AdminUser[] }
-type SharedMember = { user_id: string; email: string; display_name: string; role: string; status: string; access_role: string }
-type SharedMailbox = { id: string; email_address: string; display_name: string; status: string; quota_bytes: number; members: SharedMember[] }
-type DnsRecord = { kind: string; host: string; type: string; value: string; ttl: number; required: boolean }
+type CompanyPeople = {
+  total: number
+  truncated: boolean
+  limit: number
+  offset: number
+  next_offset: number | null
+  people: AdminUser[]
+}
+type SharedMember = {
+  user_id: string
+  email: string
+  display_name: string
+  role: string
+  status: string
+  access_role: string
+}
+type SharedMailbox = {
+  id: string
+  email_address: string
+  display_name: string
+  status: string
+  quota_bytes: number
+  members: SharedMember[]
+}
+type DnsRecord = {
+  kind: string
+  host: string
+  type: string
+  value: string
+  ttl: number
+  required: boolean
+}
 type DnsRecordCheck = DnsRecord & { status: string; found: string[] }
-type CompanyDomain = { id: string; name: string; created_at: string; last_checked_at: string | null; last_check: { checked_at: string; ready: boolean; records: DnsRecordCheck[] } | null }
+type CompanyDomain = {
+  id: string
+  name: string
+  created_at: string
+  last_checked_at: string | null
+  last_check: {
+    checked_at: string
+    ready: boolean
+    records: DnsRecordCheck[]
+  } | null
+}
 let peopleSearch = ''
 let peopleOffset = 0
 // Records from a just-created domain, shown open after the
 // admin page reloads. Cleared when another domain is added.
-let openDomain: { id: string; records: DnsRecord[]; warning: string | null } | null = null
+let openDomain: {
+  id: string
+  records: DnsRecord[]
+  warning: string | null
+} | null = null
 const PEOPLE_PAGE_SIZE = 25
 type IntegrationAppFull = {
   id: string
@@ -3653,13 +7540,35 @@ type IntegrationAppFull = {
 }
 
 type AdminSummary = {
-  users: { total: number; active: number; disabled: number; truncated: boolean; list: AdminUser[] }
+  users: {
+    total: number
+    active: number
+    disabled: number
+    truncated: boolean
+    list: AdminUser[]
+  }
   quotas: {
     sends_per_hour: number
     reads: { max: number; window_minutes: number }
-    temp_inbox: { domain: string; default_expiry_hours: number; creates_per_ip_per_hour: number; active_per_client: number; message_limit: number }
-    compose: { max_recipients: number; max_body_bytes: number; max_attachments: number; max_attachment_bytes: number; max_total_attachment_bytes: number }
-    organize: { max_labels: number; max_custom_folders: number; max_filters: number }
+    temp_inbox: {
+      domain: string
+      default_expiry_hours: number
+      creates_per_ip_per_hour: number
+      active_per_client: number
+      message_limit: number
+    }
+    compose: {
+      max_recipients: number
+      max_body_bytes: number
+      max_attachments: number
+      max_attachment_bytes: number
+      max_total_attachment_bytes: number
+    }
+    organize: {
+      max_labels: number
+      max_custom_folders: number
+      max_filters: number
+    }
     integration_email_enabled: boolean
     relay_configured: boolean
     relay_providers: string[]
@@ -3668,21 +7577,53 @@ type AdminSummary = {
     transactional_last_24h: Record<string, number>
     transactional_last_7d: Record<string, number>
     transactional_per_app_last_7d: Record<string, Record<string, number>>
-    transactional_recent: { id: string; app_id: string; template_id: string; status: string; provider: string | null; provider_message_id: string | null; error_message: string | null; created_at: string }[]
-    integration_keys: { key_id: string; app_id: string; status: string; daily_send_limit: number; last_used_at: string | null; expires_at: string | null }[]
+    transactional_recent: {
+      id: string
+      app_id: string
+      template_id: string
+      status: string
+      provider: string | null
+      provider_message_id: string | null
+      error_message: string | null
+      created_at: string
+    }[]
+    integration_keys: {
+      key_id: string
+      app_id: string
+      status: string
+      daily_send_limit: number
+      last_used_at: string | null
+      expires_at: string | null
+    }[]
     integration_apps: { id: string; host: string; templates: string[] }[]
     user_sends_last_24h: number
   }
   temp_inboxes: {
-    by_status: Record<string, { count: number; messages: number; bytes: number }>
+    by_status: Record<
+      string,
+      { count: number; messages: number; bytes: number }
+    >
     created_last_24h: number
-    active_list: { id: string; address: string; created_at: string; expires_at: string; message_count: number }[]
+    active_list: {
+      id: string
+      address: string
+      created_at: string
+      expires_at: string
+      message_count: number
+    }[]
   }
 }
 
 type AuditEvent = {
-  id: string; user_id: string | null; actor_email: string; action: string
-  target_type: string | null; target_id: string | null; detail: Record<string, unknown>; ip: string | null; created_at: string
+  id: string
+  user_id: string | null
+  actor_email: string
+  action: string
+  target_type: string | null
+  target_id: string | null
+  detail: Record<string, unknown>
+  ip: string | null
+  created_at: string
 }
 type AuditPage = { events: AuditEvent[]; next_before: string | null }
 
@@ -3701,7 +7642,10 @@ async function renderAdmin() {
     // Navigated away (or a newer Admin render started) while waiting:
     // do not paint Admin, a toast, or the login page over the new route.
     if (myRender !== renderSeq) return
-    if ((err as HttpError).status === 401) { account = null; return renderLogin() }
+    if ((err as HttpError).status === 401) {
+      account = null
+      return renderLogin()
+    }
     if (!account) {
       toast('Could not load your account. Try again.')
       return
@@ -3711,83 +7655,167 @@ async function renderAdmin() {
     toast('Could not refresh your role. Showing the last known role.')
   }
   if (myRender !== renderSeq) return
-  setPage({ title: 'Admin', description: 'IRIS admin dashboard: users, quotas and delivery status.', path: '/', noindex: true })
-  const back = h('a', { href: '#/', className: 'btn btn-ghost btn-sm' }, icon('back'), h('span', { className: 'btn-label' }, 'Back to mail'))
-  const topbar = h('header', { className: 'topbar organize-top' }, brand(location.hostname), back,
-    h('div', { className: 'topbar-right' }, accountChip(email)))
+  setPage({
+    title: 'Admin',
+    description: 'IRIS admin dashboard: users, quotas and delivery status.',
+    path: '/',
+    noindex: true,
+  })
+  const back = h(
+    'a',
+    { href: '#/', className: 'btn btn-ghost btn-sm' },
+    icon('back'),
+    h('span', { className: 'btn-label' }, 'Back to mail'),
+  )
+  const topbar = h(
+    'header',
+    { className: 'topbar organize-top' },
+    brand(location.hostname),
+    back,
+    h('div', { className: 'topbar-right' }, accountChip(email)),
+  )
   const title = h('h1', { className: 'pane-title' }, 'Admin')
-  const intro = h('p', { className: 'muted' }, 'People, shared mailboxes and domains first. Stats, quotas and delivery status are below.')
+  const intro = h(
+    'p',
+    { className: 'muted' },
+    'People, shared mailboxes and domains first. Stats, quotas and delivery status are below.',
+  )
   const body = h('div', { className: 'admin-inner' })
   app.className = 'app-shell'
-  app.replaceChildren(topbar, h('main', { className: 'app-main organize' }, body), mobileNav('admin', account?.is_admin === true))
+  app.replaceChildren(
+    topbar,
+    h('main', { className: 'app-main organize' }, body),
+    mobileNav('admin', account?.is_admin === true),
+  )
   body.replaceChildren(title, intro, skeleton(4))
 
   const stat = (label: string, value: string) =>
-    h('div', { className: 'admin-stat' }, h('strong', {}, value), h('span', {}, label))
+    h(
+      'div',
+      { className: 'admin-stat' },
+      h('strong', {}, value),
+      h('span', {}, label),
+    )
   const countsText = (m: Record<string, number>) => {
-    const parts = Object.entries(m).sort(([a], [b]) => a.localeCompare(b)).map(([k, v]) => `${k} ${v}`)
+    const parts = Object.entries(m)
+      .sort(([a], [b]) => a.localeCompare(b))
+      .map(([k, v]) => `${k} ${v}`)
     return parts.length ? parts.join(' · ') : 'none yet'
   }
   const table = (headers: string[], rows: (string | HTMLElement)[][]) =>
-    h('div', { className: 'admin-scroll' }, h('table', { className: 'admin-table' },
-      h('thead', {}, h('tr', {}, ...headers.map((x) => h('th', { scope: 'col' }, x)))),
-      h('tbody', {}, ...rows.map((r) => h('tr', {}, ...r.map((c) => h('td', {}, c)))))))
+    h(
+      'div',
+      { className: 'admin-scroll' },
+      h(
+        'table',
+        { className: 'admin-table' },
+        h(
+          'thead',
+          {},
+          h('tr', {}, ...headers.map((x) => h('th', { scope: 'col' }, x))),
+        ),
+        h(
+          'tbody',
+          {},
+          ...rows.map((r) => h('tr', {}, ...r.map((c) => h('td', {}, c)))),
+        ),
+      ),
+    )
   const section = (heading: string, text: string, ...kids: HTMLElement[]) =>
-    h('section', { className: 'org-section' }, h('h2', {}, heading), h('p', { className: 'muted' }, text), ...kids)
+    h(
+      'section',
+      { className: 'org-section' },
+      h('h2', {}, heading),
+      h('p', { className: 'muted' }, text),
+      ...kids,
+    )
   /** Friendly text for the error codes the admin actions can answer. */
-  const adminError = (err: unknown) => ({
-    user_not_active: 'That user is already disabled.',
-    user_not_disabled: 'That user is already active.',
-    cannot_disable_self: 'You cannot disable your own account.',
-    totp_not_enabled: 'That person does not have two-factor authentication on.',
-    cannot_reset_own_totp: 'You cannot reset your own two-factor authentication here. Use Security in Organize.',
-    step_up_required: 'Enter your password to confirm this reset.',
-    invalid_credentials: 'That password is not correct.',
-    totp_invalid: 'That code is not correct.',
-    last_owner: 'That is the last active owner. Make another person owner first.',
-    invalid_role: 'That role is not valid. Choose owner, admin or member.',
-    forbidden: 'Your role does not allow that. Admins can only create and manage members.',
-    role_changed: 'That role just changed. Reload the page to see the latest state.',
-    key_not_active: 'That key is already revoked.',
-    temp_inbox_not_active: 'That inbox is already gone.',
-    not_found: 'That item no longer exists. Reload the page to see the latest state.',
-    unknown_app: 'That app no longer exists. Reload the page to see the latest state.',
-    invalid_app: 'App names use lowercase letters, digits and hyphens.',
-    unsupported_app: 'That app is not registered. Check the app name.',
-    invalid_host: 'The host must be a bare hostname, no scheme or port.',
-    invalid_templates: 'Each app needs 1 to 4 templates with an id, subject, intro and closing.',
-    duplicate_app: 'An app with that id is already registered.',
-    duplicate_host: 'Another app already uses that host.',
-    app_has_active_keys: 'That app still has active keys. Revoke them first, then delete the app.',
-    invalid_limits: 'Expiry must be 1 to 365 days and the daily limit 1 to 10000.',
-    invalid_scopes: 'Those scopes are not allowed for this app.',
-    address_taken: 'That address is already in use.',
-    unknown_domain: 'That domain is not on this mail server yet. Add it in Domains below first.',
-    invalid_domain: 'That is not a valid public domain name. Use a name like company.id.',
-    domain_taken: 'That domain is already added.',
-    company_unavailable: 'Company provisioning is not configured on this server.',
-    user_not_pending: 'That person is not waiting for an invite.',
-    invalid_quota: 'Quota must be between 1 byte and 10 TB.',
-    no_mailbox: 'That person has no mailbox to set a quota on.',
-    invalid_request: 'Check the name, email and quota, then try again.',
-  }[(err as HttpError).code] ?? 'Something went wrong. Try again.')
+  const adminError = (err: unknown) =>
+    ({
+      user_not_active: 'That user is already disabled.',
+      user_not_disabled: 'That user is already active.',
+      cannot_disable_self: 'You cannot disable your own account.',
+      totp_not_enabled:
+        'That person does not have two-factor authentication on.',
+      cannot_reset_own_totp:
+        'You cannot reset your own two-factor authentication here. Use Security in Organize.',
+      step_up_required: 'Enter your password to confirm this reset.',
+      invalid_credentials: 'That password is not correct.',
+      totp_invalid: 'That code is not correct.',
+      last_owner:
+        'That is the last active owner. Make another person owner first.',
+      invalid_role: 'That role is not valid. Choose owner, admin or member.',
+      forbidden:
+        'Your role does not allow that. Admins can only create and manage members.',
+      role_changed:
+        'That role just changed. Reload the page to see the latest state.',
+      key_not_active: 'That key is already revoked.',
+      temp_inbox_not_active: 'That inbox is already gone.',
+      not_found:
+        'That item no longer exists. Reload the page to see the latest state.',
+      unknown_app:
+        'That app no longer exists. Reload the page to see the latest state.',
+      invalid_app: 'App names use lowercase letters, digits and hyphens.',
+      unsupported_app: 'That app is not registered. Check the app name.',
+      invalid_host: 'The host must be a bare hostname, no scheme or port.',
+      invalid_templates:
+        'Each app needs 1 to 4 templates with an id, subject, intro and closing.',
+      duplicate_app: 'An app with that id is already registered.',
+      duplicate_host: 'Another app already uses that host.',
+      app_has_active_keys:
+        'That app still has active keys. Revoke them first, then delete the app.',
+      invalid_limits:
+        'Expiry must be 1 to 365 days and the daily limit 1 to 10000.',
+      invalid_scopes: 'Those scopes are not allowed for this app.',
+      address_taken: 'That address is already in use.',
+      unknown_domain:
+        'That domain is not on this mail server yet. Add it in Domains below first.',
+      invalid_domain:
+        'That is not a valid public domain name. Use a name like company.id.',
+      domain_taken: 'That domain is already added.',
+      company_unavailable:
+        'Company provisioning is not configured on this server.',
+      user_not_pending: 'That person is not waiting for an invite.',
+      invalid_quota: 'Quota must be between 1 byte and 10 TB.',
+      no_mailbox: 'That person has no mailbox to set a quota on.',
+      invalid_request: 'Check the name, email and quota, then try again.',
+    })[(err as HttpError).code] ?? 'Something went wrong. Try again.'
   /** Confirm, run one admin action, toast the outcome, reload the page. */
-  const adminAction = async (confirm: [string, string, string], path: string, done: string) => {
+  const adminAction = async (
+    confirm: [string, string, string],
+    path: string,
+    done: string,
+  ) => {
     if (!(await confirmDialog(confirm[0], confirm[1], confirm[2]))) return
-    try { await api(path, { method: 'POST' }); toast(done); void renderAdmin() } catch (err) { toast(adminError(err)) }
+    try {
+      await api(path, { method: 'POST' })
+      toast(done)
+      void renderAdmin()
+    } catch (err) {
+      toast(adminError(err))
+    }
   }
 
   try {
-    const peopleParams = new URLSearchParams({ limit: String(PEOPLE_PAGE_SIZE), offset: String(peopleOffset) })
+    const peopleParams = new URLSearchParams({
+      limit: String(PEOPLE_PAGE_SIZE),
+      offset: String(peopleOffset),
+    })
     if (peopleSearch) peopleParams.set('q', peopleSearch)
     const [s, people, shared, domains, pickerPeople] = await Promise.all([
       api<AdminSummary>('/api/v1/admin/summary'),
       api<CompanyPeople>(`/api/v1/company/people?${peopleParams.toString()}`),
-      api<{ shared_mailboxes: SharedMailbox[] }>('/api/v1/company/shared-mailboxes'),
+      api<{ shared_mailboxes: SharedMailbox[] }>(
+        '/api/v1/company/shared-mailboxes',
+      ),
       api<{ domains: CompanyDomain[] }>('/api/v1/company/domains'),
       // Every page, not just the first 100: the picker must be
       // able to add anyone in the company.
-      fetchAllPeoplePages((offset) => api<CompanyPeople>(`/api/v1/company/people?limit=${PICKER_PAGE_SIZE}&offset=${offset}`)),
+      fetchAllPeoplePages((offset) =>
+        api<CompanyPeople>(
+          `/api/v1/company/people?limit=${PICKER_PAGE_SIZE}&offset=${offset}`,
+        ),
+      ),
     ])
     const t24 = s.delivery.transactional_last_24h
     const tempActive = s.temp_inboxes.by_status.active?.count ?? 0
@@ -3796,18 +7824,49 @@ async function renderAdmin() {
     // reset. The token is shown once here; the server stores a hash.
     const linkBox = h('div', { className: 'admin-secret', hidden: true })
     const showLink = (label: string, link: string, expiresAt: string) => {
-      const input = h('input', { type: 'text', readonly: true, value: link, autocomplete: 'off', spellcheck: false, 'aria-label': label }) as HTMLInputElement
+      const input = h('input', {
+        type: 'text',
+        readonly: true,
+        value: link,
+        autocomplete: 'off',
+        spellcheck: false,
+        'aria-label': label,
+      }) as HTMLInputElement
       input.onclick = () => input.select()
       linkBox.hidden = false
       linkBox.replaceChildren(
-        h('p', {}, `${label} Copy it now and send it to the person. It expires ${fmtDate(expiresAt)} and works once.`),
-        h('div', { className: 'admin-secret-row' }, input,
-          btn('btn btn-ghost btn-sm', 'Copy', undefined, { onclick: async () => { try { await navigator.clipboard.writeText(link); toast('Link copied.') } catch { toast('Copy failed. Select the link and copy it by hand.') } } })),
-        btn('btn btn-ghost btn-sm', 'Done', undefined, { onclick: () => { void renderAdmin() } }))
+        h(
+          'p',
+          {},
+          `${label} Copy it now and send it to the person. It expires ${fmtDate(expiresAt)} and works once.`,
+        ),
+        h(
+          'div',
+          { className: 'admin-secret-row' },
+          input,
+          btn('btn btn-ghost btn-sm', 'Copy', undefined, {
+            onclick: async () => {
+              try {
+                await navigator.clipboard.writeText(link)
+                toast('Link copied.')
+              } catch {
+                toast('Copy failed. Select the link and copy it by hand.')
+              }
+            },
+          }),
+        ),
+        btn('btn btn-ghost btn-sm', 'Done', undefined, {
+          onclick: () => {
+            void renderAdmin()
+          },
+        }),
+      )
       linkBox.scrollIntoView({ behavior: 'smooth', block: 'center' })
     }
-    const inviteLink = (token: string) => `${location.origin}${location.pathname}#/invite?token=${encodeURIComponent(token)}`
-    const resetLink = (token: string) => `${location.origin}${location.pathname}#/reset-password?token=${encodeURIComponent(token)}`
+    const inviteLink = (token: string) =>
+      `${location.origin}${location.pathname}#/invite?token=${encodeURIComponent(token)}`
+    const resetLink = (token: string) =>
+      `${location.origin}${location.pathname}#/reset-password?token=${encodeURIComponent(token)}`
     // Single-flight per person: overlapping issuance can display
     // a link the later request already invalidated.
     const issuingLinks = new Set<string>()
@@ -3816,19 +7875,51 @@ async function renderAdmin() {
       issuingLinks.add(u.id)
       try {
         if (kind === 'invite') {
-          const r = await api<{ invite_token: string; invite_expires_at: string }>(`/api/v1/company/people/${encodeURIComponent(u.id)}/invite`, { method: 'POST' })
-          showLink(`New invite link for ${u.email}.`, inviteLink(r.invite_token), r.invite_expires_at)
+          const r = await api<{
+            invite_token: string
+            invite_expires_at: string
+          }>(`/api/v1/company/people/${encodeURIComponent(u.id)}/invite`, {
+            method: 'POST',
+          })
+          showLink(
+            `New invite link for ${u.email}.`,
+            inviteLink(r.invite_token),
+            r.invite_expires_at,
+          )
         } else {
-          if (!(await confirmDialog(`Reset password for ${u.email}?`, 'A one-hour reset link is created. Their current password keeps working until they use it.', 'Create reset link'))) return
-          const r = await api<{ reset_token: string; reset_expires_at: string }>(`/api/v1/company/people/${encodeURIComponent(u.id)}/password-reset`, { method: 'POST' })
-          showLink(`Password reset link for ${u.email}.`, resetLink(r.reset_token), r.reset_expires_at)
+          if (
+            !(await confirmDialog(
+              `Reset password for ${u.email}?`,
+              'A one-hour reset link is created. Their current password keeps working until they use it.',
+              'Create reset link',
+            ))
+          )
+            return
+          const r = await api<{
+            reset_token: string
+            reset_expires_at: string
+          }>(
+            `/api/v1/company/people/${encodeURIComponent(u.id)}/password-reset`,
+            { method: 'POST' },
+          )
+          showLink(
+            `Password reset link for ${u.email}.`,
+            resetLink(r.reset_token),
+            r.reset_expires_at,
+          )
         }
-      } catch (err) { toast(adminError(err)) } finally { issuingLinks.delete(u.id) }
+      } catch (err) {
+        toast(adminError(err))
+      } finally {
+        issuingLinks.delete(u.id)
+      }
     }
     const editQuota = async (u: AdminUser) => {
       // mailboxes[0] is the primary (oldest) mailbox, the one the
       // quota endpoint writes to; the server orders it first.
-      const currentGb = u.mailboxes.length ? u.mailboxes[0].quota_bytes / 1073741824 : 1
+      const currentGb = u.mailboxes.length
+        ? u.mailboxes[0].quota_bytes / 1073741824
+        : 1
       await promptDialog({
         title: `Quota for ${u.email}`,
         label: 'Mailbox quota (GB)',
@@ -3836,82 +7927,184 @@ async function renderAdmin() {
         confirm: 'Save quota',
         submit: async (v) => {
           const gb = Number(v)
-          if (!Number.isFinite(gb) || gb <= 0 || gb > 10240) return 'Enter a quota between 0 and 10240 GB.'
+          if (!Number.isFinite(gb) || gb <= 0 || gb > 10240)
+            return 'Enter a quota between 0 and 10240 GB.'
           try {
-            await api(`/api/v1/company/people/${encodeURIComponent(u.id)}/quota`, {
-              method: 'PATCH',
-              body: JSON.stringify({ quota_bytes: Math.round(gb * 1073741824) }),
-            })
+            await api(
+              `/api/v1/company/people/${encodeURIComponent(u.id)}/quota`,
+              {
+                method: 'PATCH',
+                body: JSON.stringify({
+                  quota_bytes: Math.round(gb * 1073741824),
+                }),
+              },
+            )
             toast(`Quota updated for ${u.email}`)
             void renderAdmin()
             return null
-          } catch (err) { return adminError(err) }
+          } catch (err) {
+            return adminError(err)
+          }
         },
       })
     }
     const userRows = people.people.map((u) => {
-      const actions = u.email === email
-        ? h('span', { className: 'muted' }, 'This is you')
-        : h('span', { className: 'admin-actions' },
-          ...(u.status === 'pending'
-            ? [btn('btn btn-ghost btn-sm', 'Invite link', undefined, { onclick: () => void issueLink(u, 'invite') })]
-            : []),
-          ...(u.status === 'active'
-            ? [btn('btn btn-ghost btn-sm', 'Reset password', undefined, { onclick: () => void issueLink(u, 'reset') }),
-              btn('btn btn-ghost btn-sm', 'Disable', undefined, { onclick: () => void adminAction(
-                [`Disable ${u.email}?`, 'The account cannot sign in to IRIS until you enable it again.', 'Disable user'],
-                `/api/v1/company/people/${encodeURIComponent(u.id)}/disable`, `${u.email} disabled`) })]
-            : u.status === 'disabled'
-              ? [btn('btn btn-ghost btn-sm', 'Enable', undefined, { onclick: () => void adminAction(
-                [`Enable ${u.email}?`, 'The account can sign in again.', 'Enable user'],
-                `/api/v1/company/people/${encodeURIComponent(u.id)}/enable`, `${u.email} enabled`) })]
-              : []),
-          ...(isOwner && u.totp_enabled
-            ? [btn('btn btn-ghost btn-sm', 'Reset 2FA', undefined, { onclick: () => void promptDialog({
-              title: `Reset two-factor for ${u.email}?`,
-              label: 'Your password',
-              type: 'password',
-              confirm: 'Reset 2FA',
-              hint: 'Their authenticator and recovery codes stop working. They are signed out everywhere and sign in with the password alone until they set it up again.',
-              submit: async (password) => {
-                try {
-                  await api(`/api/v1/company/people/${encodeURIComponent(u.id)}/totp-reset`, { method: 'POST', body: JSON.stringify({ password }) })
-                  toast(`Two-factor reset for ${u.email}`); void renderAdmin(); return null
-                } catch (err) { return adminError(err) }
-              },
-            }) })]
-            : []),
-          btn('btn btn-ghost btn-sm', 'Quota', undefined, { onclick: () => void editQuota(u) }),
-          btn('btn btn-ghost btn-sm', 'Revoke sessions', undefined, { onclick: () => void adminAction(
-            [`Revoke sessions for ${u.email}?`, 'The account is signed out everywhere at once.', 'Revoke sessions'],
-            `/api/v1/admin/users/${u.id}/revoke-sessions`, `Sessions revoked for ${u.email}`) }))
+      const actions =
+        u.email === email
+          ? h('span', { className: 'muted' }, 'This is you')
+          : h(
+              'span',
+              { className: 'admin-actions' },
+              ...(u.status === 'pending'
+                ? [
+                    btn('btn btn-ghost btn-sm', 'Invite link', undefined, {
+                      onclick: () => void issueLink(u, 'invite'),
+                    }),
+                  ]
+                : []),
+              ...(u.status === 'active'
+                ? [
+                    btn('btn btn-ghost btn-sm', 'Reset password', undefined, {
+                      onclick: () => void issueLink(u, 'reset'),
+                    }),
+                    btn('btn btn-ghost btn-sm', 'Disable', undefined, {
+                      onclick: () =>
+                        void adminAction(
+                          [
+                            `Disable ${u.email}?`,
+                            'The account cannot sign in to IRIS until you enable it again.',
+                            'Disable user',
+                          ],
+                          `/api/v1/company/people/${encodeURIComponent(u.id)}/disable`,
+                          `${u.email} disabled`,
+                        ),
+                    }),
+                  ]
+                : u.status === 'disabled'
+                  ? [
+                      btn('btn btn-ghost btn-sm', 'Enable', undefined, {
+                        onclick: () =>
+                          void adminAction(
+                            [
+                              `Enable ${u.email}?`,
+                              'The account can sign in again.',
+                              'Enable user',
+                            ],
+                            `/api/v1/company/people/${encodeURIComponent(u.id)}/enable`,
+                            `${u.email} enabled`,
+                          ),
+                      }),
+                    ]
+                  : []),
+              ...(isOwner && u.totp_enabled
+                ? [
+                    btn('btn btn-ghost btn-sm', 'Reset 2FA', undefined, {
+                      onclick: () =>
+                        void promptDialog({
+                          title: `Reset two-factor for ${u.email}?`,
+                          label: 'Your password',
+                          type: 'password',
+                          confirm: 'Reset 2FA',
+                          hint: 'Their authenticator and recovery codes stop working. They are signed out everywhere and sign in with the password alone until they set it up again.',
+                          submit: async (password) => {
+                            try {
+                              await api(
+                                `/api/v1/company/people/${encodeURIComponent(u.id)}/totp-reset`,
+                                {
+                                  method: 'POST',
+                                  body: JSON.stringify({ password }),
+                                },
+                              )
+                              toast(`Two-factor reset for ${u.email}`)
+                              void renderAdmin()
+                              return null
+                            } catch (err) {
+                              return adminError(err)
+                            }
+                          },
+                        }),
+                    }),
+                  ]
+                : []),
+              btn('btn btn-ghost btn-sm', 'Quota', undefined, {
+                onclick: () => void editQuota(u),
+              }),
+              btn('btn btn-ghost btn-sm', 'Revoke sessions', undefined, {
+                onclick: () =>
+                  void adminAction(
+                    [
+                      `Revoke sessions for ${u.email}?`,
+                      'The account is signed out everywhere at once.',
+                      'Revoke sessions',
+                    ],
+                    `/api/v1/admin/users/${u.id}/revoke-sessions`,
+                    `Sessions revoked for ${u.email}`,
+                  ),
+              }),
+            )
       const roleCell = isOwner
         ? (() => {
-          const sel = h('select', { className: 'org-select admin-role-select', 'aria-label': `Role for ${u.email}` },
-            ...['owner', 'admin', 'member'].map((r) => h('option', { value: r, selected: r === u.role }, r))) as HTMLSelectElement
-          sel.onchange = async () => {
-            const next = sel.value
-            sel.disabled = true
-            try {
-              if (!(await confirmDialog(`Change role for ${u.email}?`, `Their company role changes from ${u.role} to ${next} at once.`, 'Change role'))) { sel.value = u.role; return }
-              await api(`/api/v1/company/people/${encodeURIComponent(u.id)}/role`, { method: 'PATCH', body: JSON.stringify({ role: next }) })
-              u.role = next
-              toast(`${u.email} is now ${next}`)
-            } catch (err) { sel.value = u.role; toast(adminError(err)); return } finally { sel.disabled = false }
-            // The role change already succeeded; a failed refresh
-            // must not read as a failed change. renderAdmin handles
-            // its own errors, this catch is the last resort.
-            try { await renderAdmin() } catch { toast('Role changed, but the page could not refresh. Reload to see the latest state.') }
-          }
-          return sel
-        })()
+            const sel = h(
+              'select',
+              {
+                className: 'org-select admin-role-select',
+                'aria-label': `Role for ${u.email}`,
+              },
+              ...['owner', 'admin', 'member'].map((r) =>
+                h('option', { value: r, selected: r === u.role }, r),
+              ),
+            ) as HTMLSelectElement
+            sel.onchange = async () => {
+              const next = sel.value
+              sel.disabled = true
+              try {
+                if (
+                  !(await confirmDialog(
+                    `Change role for ${u.email}?`,
+                    `Their company role changes from ${u.role} to ${next} at once.`,
+                    'Change role',
+                  ))
+                ) {
+                  sel.value = u.role
+                  return
+                }
+                await api(
+                  `/api/v1/company/people/${encodeURIComponent(u.id)}/role`,
+                  { method: 'PATCH', body: JSON.stringify({ role: next }) },
+                )
+                u.role = next
+                toast(`${u.email} is now ${next}`)
+              } catch (err) {
+                sel.value = u.role
+                toast(adminError(err))
+                return
+              } finally {
+                sel.disabled = false
+              }
+              // The role change already succeeded; a failed refresh
+              // must not read as a failed change. renderAdmin handles
+              // its own errors, this catch is the last resort.
+              try {
+                await renderAdmin()
+              } catch {
+                toast(
+                  'Role changed, but the page could not refresh. Reload to see the latest state.',
+                )
+              }
+            }
+            return sel
+          })()
         : u.role
       return [
         u.email,
         u.display_name,
         roleCell,
         u.status,
-        u.mailboxes.length ? u.mailboxes.map((m) => `${m.email_address} (${fmtBytes(m.quota_bytes)})`).join(', ') : '—',
+        u.mailboxes.length
+          ? u.mailboxes
+              .map((m) => `${m.email_address} (${fmtBytes(m.quota_bytes)})`)
+              .join(', ')
+          : '—',
         String(u.active_sessions),
         u.last_seen_at ? fmtDate(u.last_seen_at) : '—',
         fmtDate(u.created_at),
@@ -3920,95 +8113,288 @@ async function renderAdmin() {
     })
     const perAppRows = Object.entries(s.delivery.transactional_per_app_last_7d)
       .sort(([a], [b]) => a.localeCompare(b))
-      .map(([app, c]) => [app, String(c.accepted ?? 0), String(c.failed ?? 0), String(c.sending ?? 0), String(c.unknown ?? 0)])
+      .map(([app, c]) => [
+        app,
+        String(c.accepted ?? 0),
+        String(c.failed ?? 0),
+        String(c.sending ?? 0),
+        String(c.unknown ?? 0),
+      ])
     // Create-key form. Scopes follow the selected app: one per template
     // it owns, plus email:status. All are checked by default, which is
     // what the API does when scopes are omitted.
     const keyApps = s.delivery.integration_apps
-    const keyApp = h('select', { id: 'key-app', className: 'org-select' },
-      ...keyApps.map((a) => h('option', { value: a.id }, `${a.id} (${a.host})`))) as HTMLSelectElement
-    const keyExpires = h('input', { id: 'key-expires', type: 'number', min: '1', max: '365', value: '365', autocomplete: 'off', spellcheck: false }) as HTMLInputElement
-    const keyLimit = h('input', { id: 'key-limit', type: 'number', min: '1', max: '10000', value: '100', autocomplete: 'off', spellcheck: false }) as HTMLInputElement
+    const keyApp = h(
+      'select',
+      { id: 'key-app', className: 'org-select' },
+      ...keyApps.map((a) =>
+        h('option', { value: a.id }, `${a.id} (${a.host})`),
+      ),
+    ) as HTMLSelectElement
+    const keyExpires = h('input', {
+      id: 'key-expires',
+      type: 'number',
+      min: '1',
+      max: '365',
+      value: '365',
+      autocomplete: 'off',
+      spellcheck: false,
+    }) as HTMLInputElement
+    const keyLimit = h('input', {
+      id: 'key-limit',
+      type: 'number',
+      min: '1',
+      max: '10000',
+      value: '100',
+      autocomplete: 'off',
+      spellcheck: false,
+    }) as HTMLInputElement
     const keyScopes = h('div', { className: 'admin-scopes' })
     const keyFormError = h('div', { className: 'form-error', role: 'alert' })
     const keySecret = h('div', { className: 'admin-secret', hidden: true })
     const drawKeyScopes = () => {
       const app = keyApps.find((a) => a.id === keyApp.value)
-      const scopes = app ? [...app.templates.map((t) => `email:template:${t}`), 'email:status'] : []
-      keyScopes.replaceChildren(...scopes.map((scope) => {
-        const cb = h('input', { type: 'checkbox', value: scope, checked: true }) as HTMLInputElement
-        return h('label', { className: 'admin-scope' }, cb, ` ${scope}`)
-      }))
+      const scopes = app
+        ? [...app.templates.map((t) => `email:template:${t}`), 'email:status']
+        : []
+      keyScopes.replaceChildren(
+        ...scopes.map((scope) => {
+          const cb = h('input', {
+            type: 'checkbox',
+            value: scope,
+            checked: true,
+          }) as HTMLInputElement
+          return h('label', { className: 'admin-scope' }, cb, ` ${scope}`)
+        }),
+      )
     }
     keyApp.onchange = drawKeyScopes
     drawKeyScopes()
-    const keyForm = h('form', { className: 'org-form' },
-      h('div', { className: 'field' }, h('label', { htmlFor: 'key-app' }, 'App'), keyApp),
-      h('div', { className: 'field' }, h('label', { htmlFor: 'key-expires' }, 'Expires in (days, 1 to 365)'), keyExpires),
-      h('div', { className: 'field' }, h('label', { htmlFor: 'key-limit' }, 'Daily limit (1 to 10000)'), keyLimit),
+    const keyForm = h(
+      'form',
+      { className: 'org-form' },
+      h(
+        'div',
+        { className: 'field' },
+        h('label', { htmlFor: 'key-app' }, 'App'),
+        keyApp,
+      ),
+      h(
+        'div',
+        { className: 'field' },
+        h('label', { htmlFor: 'key-expires' }, 'Expires in (days, 1 to 365)'),
+        keyExpires,
+      ),
+      h(
+        'div',
+        { className: 'field' },
+        h('label', { htmlFor: 'key-limit' }, 'Daily limit (1 to 10000)'),
+        keyLimit,
+      ),
       h('div', { className: 'field' }, h('label', {}, 'Scopes'), keyScopes),
       keyFormError,
-      h('button', { type: 'submit', className: 'btn btn-primary' }, h('span', { className: 'btn-label' }, 'Create integration key')))
+      h(
+        'button',
+        { type: 'submit', className: 'btn btn-primary' },
+        h('span', { className: 'btn-label' }, 'Create integration key'),
+      ),
+    )
     keyForm.onsubmit = async (e) => {
       e.preventDefault()
       keyFormError.replaceChildren()
       const expires = Number(keyExpires.value)
       const limit = Number(keyLimit.value)
-      if (!Number.isInteger(expires) || expires < 1 || expires > 365 || !Number.isInteger(limit) || limit < 1 || limit > 10000) {
-        keyFormError.replaceChildren(h('span', {}, 'Expiry must be 1 to 365 days and the daily limit 1 to 10000.'))
+      if (
+        !Number.isInteger(expires) ||
+        expires < 1 ||
+        expires > 365 ||
+        !Number.isInteger(limit) ||
+        limit < 1 ||
+        limit > 10000
+      ) {
+        keyFormError.replaceChildren(
+          h(
+            'span',
+            {},
+            'Expiry must be 1 to 365 days and the daily limit 1 to 10000.',
+          ),
+        )
         return
       }
-      const scopes = [...keyScopes.querySelectorAll('input:checked')].map((cb) => (cb as HTMLInputElement).value)
+      const scopes = [...keyScopes.querySelectorAll('input:checked')].map(
+        (cb) => (cb as HTMLInputElement).value,
+      )
       if (!scopes.length) {
         keyFormError.replaceChildren(h('span', {}, 'Pick at least one scope.'))
         return
       }
       try {
-        const created = await api<{ key_id: string; app: string; secret: string; expires_at: string; daily_limit: number; scopes: string[] }>('/api/v1/admin/integration-keys', {
+        const created = await api<{
+          key_id: string
+          app: string
+          secret: string
+          expires_at: string
+          daily_limit: number
+          scopes: string[]
+        }>('/api/v1/admin/integration-keys', {
           method: 'POST',
-          body: JSON.stringify({ app: keyApp.value, expires_days: expires, daily_limit: limit, scopes }),
+          body: JSON.stringify({
+            app: keyApp.value,
+            expires_days: expires,
+            daily_limit: limit,
+            scopes,
+          }),
         })
         keyForm.hidden = true
         keySecret.hidden = false
-        const secretInput = h('input', { type: 'text', readonly: true, value: created.secret, autocomplete: 'off', spellcheck: false, 'aria-label': 'New integration key secret' }) as HTMLInputElement
+        const secretInput = h('input', {
+          type: 'text',
+          readonly: true,
+          value: created.secret,
+          autocomplete: 'off',
+          spellcheck: false,
+          'aria-label': 'New integration key secret',
+        }) as HTMLInputElement
         secretInput.onclick = () => secretInput.select()
         keySecret.replaceChildren(
-          h('p', {}, 'Key created. Copy the secret now, it will never be shown again.'),
-          h('div', { className: 'admin-secret-row' }, secretInput,
-            btn('btn btn-ghost btn-sm', 'Copy', undefined, { onclick: async () => { try { await navigator.clipboard.writeText(created.secret); toast('Secret copied.') } catch { toast('Copy failed. Select the secret and copy it by hand.') } } })),
-          btn('btn btn-ghost btn-sm', 'Done', undefined, { onclick: () => { void renderAdmin() } }))
-      } catch (err) { keyFormError.replaceChildren(h('span', {}, adminError(err))) }
+          h(
+            'p',
+            {},
+            'Key created. Copy the secret now, it will never be shown again.',
+          ),
+          h(
+            'div',
+            { className: 'admin-secret-row' },
+            secretInput,
+            btn('btn btn-ghost btn-sm', 'Copy', undefined, {
+              onclick: async () => {
+                try {
+                  await navigator.clipboard.writeText(created.secret)
+                  toast('Secret copied.')
+                } catch {
+                  toast('Copy failed. Select the secret and copy it by hand.')
+                }
+              },
+            }),
+          ),
+          btn('btn btn-ghost btn-sm', 'Done', undefined, {
+            onclick: () => {
+              void renderAdmin()
+            },
+          }),
+        )
+      } catch (err) {
+        keyFormError.replaceChildren(h('span', {}, adminError(err)))
+      }
     }
     // Integration apps. The table reads the dedicated list endpoint
     // (full template text); the key form above reads the summary's
     // id-only list. Both refresh together when the page reloads.
-    const appsList = await api<{ apps: IntegrationAppFull[] }>('/api/v1/admin/integration-apps')
+    const appsList = await api<{ apps: IntegrationAppFull[] }>(
+      '/api/v1/admin/integration-apps',
+    )
     const appFormError = h('div', { className: 'form-error', role: 'alert' })
-    const appId = h('input', { id: 'app-id', type: 'text', autocomplete: 'off', spellcheck: false, placeholder: 'myapp' }) as HTMLInputElement
-    const appHost = h('input', { id: 'app-host', type: 'text', autocomplete: 'off', spellcheck: false, placeholder: 'myapp.example.com' }) as HTMLInputElement
+    const appId = h('input', {
+      id: 'app-id',
+      type: 'text',
+      autocomplete: 'off',
+      spellcheck: false,
+      placeholder: 'myapp',
+    }) as HTMLInputElement
+    const appHost = h('input', {
+      id: 'app-host',
+      type: 'text',
+      autocomplete: 'off',
+      spellcheck: false,
+      placeholder: 'myapp.example.com',
+    }) as HTMLInputElement
     const templateRows = h('div', { className: 'admin-templates' })
-    const appSubmit = h('button', { type: 'submit', className: 'btn btn-primary' }, h('span', { className: 'btn-label' }, 'Register app'))
-    const appCancel = h('button', { type: 'button', className: 'btn btn-ghost', hidden: true }, h('span', { className: 'btn-label' }, 'Cancel'))
-    const appFormTitle = h('p', {}, 'Register a new app. It can send and take keys at once, no restart needed.')
-    type TemplateRow = { row: HTMLElement; id: HTMLInputElement; subject: HTMLInputElement; intro: HTMLTextAreaElement; closing: HTMLTextAreaElement }
+    const appSubmit = h(
+      'button',
+      { type: 'submit', className: 'btn btn-primary' },
+      h('span', { className: 'btn-label' }, 'Register app'),
+    )
+    const appCancel = h(
+      'button',
+      { type: 'button', className: 'btn btn-ghost', hidden: true },
+      h('span', { className: 'btn-label' }, 'Cancel'),
+    )
+    const appFormTitle = h(
+      'p',
+      {},
+      'Register a new app. It can send and take keys at once, no restart needed.',
+    )
+    type TemplateRow = {
+      row: HTMLElement
+      id: HTMLInputElement
+      subject: HTMLInputElement
+      intro: HTMLTextAreaElement
+      closing: HTMLTextAreaElement
+    }
     let templateRowList: TemplateRow[] = []
     let editingAppId: string | null = null
-    const addTemplateRow = (t?: { id: string; subject: string; intro: string; closing: string }) => {
-      const id = h('input', { type: 'text', autocomplete: 'off', spellcheck: false, placeholder: 'auth.verify', value: t?.id ?? '' }) as HTMLInputElement
-      const subject = h('input', { type: 'text', autocomplete: 'off', spellcheck: false, placeholder: 'Verify your email', value: t?.subject ?? '' }) as HTMLInputElement
-      const intro = h('textarea', { rows: '2', spellcheck: false, placeholder: 'Use this link to verify your email address.' }, t?.intro ?? '') as HTMLTextAreaElement
-      const closing = h('textarea', { rows: '2', spellcheck: false, placeholder: 'If you did not create this account, ignore this message.' }, t?.closing ?? '') as HTMLTextAreaElement
-      const row = h('div', { className: 'admin-template' },
-        h('div', { className: 'admin-template-row' },
+    const addTemplateRow = (t?: {
+      id: string
+      subject: string
+      intro: string
+      closing: string
+    }) => {
+      const id = h('input', {
+        type: 'text',
+        autocomplete: 'off',
+        spellcheck: false,
+        placeholder: 'auth.verify',
+        value: t?.id ?? '',
+      }) as HTMLInputElement
+      const subject = h('input', {
+        type: 'text',
+        autocomplete: 'off',
+        spellcheck: false,
+        placeholder: 'Verify your email',
+        value: t?.subject ?? '',
+      }) as HTMLInputElement
+      const intro = h(
+        'textarea',
+        {
+          rows: '2',
+          spellcheck: false,
+          placeholder: 'Use this link to verify your email address.',
+        },
+        t?.intro ?? '',
+      ) as HTMLTextAreaElement
+      const closing = h(
+        'textarea',
+        {
+          rows: '2',
+          spellcheck: false,
+          placeholder:
+            'If you did not create this account, ignore this message.',
+        },
+        t?.closing ?? '',
+      ) as HTMLTextAreaElement
+      const row = h(
+        'div',
+        { className: 'admin-template' },
+        h(
+          'div',
+          { className: 'admin-template-row' },
           h('div', { className: 'field' }, h('label', {}, 'Template id'), id),
-          h('div', { className: 'field' }, h('label', {}, 'Subject'), subject)),
+          h('div', { className: 'field' }, h('label', {}, 'Subject'), subject),
+        ),
         h('div', { className: 'field' }, h('label', {}, 'Intro'), intro),
         h('div', { className: 'field' }, h('label', {}, 'Closing'), closing),
-        h('div', {}, btn('btn btn-ghost btn-sm', 'Remove template', undefined, { onclick: () => {
-          if (templateRowList.length <= 1) return
-          templateRowList = templateRowList.filter((r) => r.row !== row)
-          row.remove()
-        } })))
+        h(
+          'div',
+          {},
+          btn('btn btn-ghost btn-sm', 'Remove template', undefined, {
+            onclick: () => {
+              if (templateRowList.length <= 1) return
+              templateRowList = templateRowList.filter((r) => r.row !== row)
+              row.remove()
+            },
+          }),
+        ),
+      )
       templateRowList.push({ row, id, subject, intro, closing })
       templateRows.append(row)
     }
@@ -4020,9 +8406,13 @@ async function renderAdmin() {
       templateRowList = []
       templateRows.replaceChildren()
       addTemplateRow()
-      appSubmit.replaceChildren(h('span', { className: 'btn-label' }, 'Register app'))
+      appSubmit.replaceChildren(
+        h('span', { className: 'btn-label' }, 'Register app'),
+      )
       appCancel.hidden = true
-      appFormTitle.replaceChildren('Register a new app. It can send and take keys at once, no restart needed.')
+      appFormTitle.replaceChildren(
+        'Register a new app. It can send and take keys at once, no restart needed.',
+      )
       appFormError.replaceChildren()
     }
     const startEditApp = (a: IntegrationAppFull) => {
@@ -4033,22 +8423,64 @@ async function renderAdmin() {
       templateRowList = []
       templateRows.replaceChildren()
       a.templates.forEach((t) => addTemplateRow(t))
-      appSubmit.replaceChildren(h('span', { className: 'btn-label' }, 'Save changes'))
+      appSubmit.replaceChildren(
+        h('span', { className: 'btn-label' }, 'Save changes'),
+      )
       appCancel.hidden = false
-      appFormTitle.replaceChildren(`Editing ${a.id}. The id cannot change; the host and templates are replaced.`)
+      appFormTitle.replaceChildren(
+        `Editing ${a.id}. The id cannot change; the host and templates are replaced.`,
+      )
       appFormError.replaceChildren()
     }
     const deleteApp = async (a: IntegrationAppFull) => {
-      if (!(await confirmDialog(`Delete ${a.id}?`, 'The app and its templates are removed. This cannot be undone.', 'Delete app'))) return
-      try { await api(`/api/v1/admin/integration-apps/${encodeURIComponent(a.id)}`, { method: 'DELETE' }); toast(`${a.id} deleted`); void renderAdmin() } catch (err) { toast(adminError(err)) }
+      if (
+        !(await confirmDialog(
+          `Delete ${a.id}?`,
+          'The app and its templates are removed. This cannot be undone.',
+          'Delete app',
+        ))
+      )
+        return
+      try {
+        await api(
+          `/api/v1/admin/integration-apps/${encodeURIComponent(a.id)}`,
+          { method: 'DELETE' },
+        )
+        toast(`${a.id} deleted`)
+        void renderAdmin()
+      } catch (err) {
+        toast(adminError(err))
+      }
     }
-    const appForm = h('form', { className: 'admin-app-form' },
-      h('div', { className: 'field' }, h('label', { htmlFor: 'app-id' }, 'App id'), appId),
-      h('div', { className: 'field' }, h('label', { htmlFor: 'app-host' }, 'Host'), appHost),
-      h('div', { className: 'field' }, h('label', {}, 'Templates'), templateRows,
-        btn('btn btn-ghost btn-sm', 'Add template', undefined, { onclick: () => { addTemplateRow() } })),
+    const appForm = h(
+      'form',
+      { className: 'admin-app-form' },
+      h(
+        'div',
+        { className: 'field' },
+        h('label', { htmlFor: 'app-id' }, 'App id'),
+        appId,
+      ),
+      h(
+        'div',
+        { className: 'field' },
+        h('label', { htmlFor: 'app-host' }, 'Host'),
+        appHost,
+      ),
+      h(
+        'div',
+        { className: 'field' },
+        h('label', {}, 'Templates'),
+        templateRows,
+        btn('btn btn-ghost btn-sm', 'Add template', undefined, {
+          onclick: () => {
+            addTemplateRow()
+          },
+        }),
+      ),
       appFormError,
-      h('div', { className: 'admin-actions' }, appSubmit, appCancel))
+      h('div', { className: 'admin-actions' }, appSubmit, appCancel),
+    )
     appCancel.onclick = () => resetAppForm()
     appForm.onsubmit = async (e) => {
       e.preventDefault()
@@ -4062,19 +8494,33 @@ async function renderAdmin() {
         closing: r.closing.value.trim(),
       }))
       if (!id || !host) {
-        appFormError.replaceChildren(h('span', {}, 'Fill in the app id and host.'))
+        appFormError.replaceChildren(
+          h('span', {}, 'Fill in the app id and host.'),
+        )
         return
       }
-      if (!templates.length || templates.some((t) => !t.id || !t.subject || !t.intro || !t.closing)) {
-        appFormError.replaceChildren(h('span', {}, 'Each template needs an id, subject, intro and closing.'))
+      if (
+        !templates.length ||
+        templates.some((t) => !t.id || !t.subject || !t.intro || !t.closing)
+      ) {
+        appFormError.replaceChildren(
+          h(
+            'span',
+            {},
+            'Each template needs an id, subject, intro and closing.',
+          ),
+        )
         return
       }
       try {
         if (editingAppId) {
-          await api(`/api/v1/admin/integration-apps/${encodeURIComponent(editingAppId)}`, {
-            method: 'PUT',
-            body: JSON.stringify({ host, templates }),
-          })
+          await api(
+            `/api/v1/admin/integration-apps/${encodeURIComponent(editingAppId)}`,
+            {
+              method: 'PUT',
+              body: JSON.stringify({ host, templates }),
+            },
+          )
           toast(`${editingAppId} updated`)
         } else {
           await api('/api/v1/admin/integration-apps', {
@@ -4084,7 +8530,9 @@ async function renderAdmin() {
           toast(`${id} registered`)
         }
         void renderAdmin()
-      } catch (err) { appFormError.replaceChildren(h('span', {}, adminError(err))) }
+      } catch (err) {
+        appFormError.replaceChildren(h('span', {}, adminError(err)))
+      }
     }
     resetAppForm()
     const appRows = appsList.apps.map((a) => [
@@ -4092,9 +8540,16 @@ async function renderAdmin() {
       a.host,
       a.templates.map((t) => `${t.id} (${t.subject})`).join(', '),
       fmtDate(a.created_at),
-      h('span', { className: 'admin-actions' },
-        btn('btn btn-ghost btn-sm', 'Edit', undefined, { onclick: () => startEditApp(a) }),
-        btn('btn btn-ghost btn-sm', 'Delete', undefined, { onclick: () => void deleteApp(a) })),
+      h(
+        'span',
+        { className: 'admin-actions' },
+        btn('btn btn-ghost btn-sm', 'Edit', undefined, {
+          onclick: () => startEditApp(a),
+        }),
+        btn('btn btn-ghost btn-sm', 'Delete', undefined, {
+          onclick: () => void deleteApp(a),
+        }),
+      ),
     ])
     // Audit trail. Loads after the dashboard renders, so a failure
     // here never takes the whole page down; the section shows a note
@@ -4103,66 +8558,190 @@ async function renderAdmin() {
     let auditEvents: AuditEvent[] = []
     let auditNext: string | null = null
     const auditWrap = h('div', {})
-    const auditAction = h('input', { type: 'text', autocomplete: 'off', spellcheck: false, placeholder: 'login.success', 'aria-label': 'Filter by action' }) as HTMLInputElement
-    const auditUser = h('input', { type: 'text', autocomplete: 'off', spellcheck: false, placeholder: 'actor email or user id', 'aria-label': 'Filter by user' }) as HTMLInputElement
-    const auditDetail = (d: Record<string, unknown>) => { const s = JSON.stringify(d); return s === '{}' ? '—' : s }
+    const auditAction = h('input', {
+      type: 'text',
+      autocomplete: 'off',
+      spellcheck: false,
+      placeholder: 'login.success',
+      'aria-label': 'Filter by action',
+    }) as HTMLInputElement
+    const auditUser = h('input', {
+      type: 'text',
+      autocomplete: 'off',
+      spellcheck: false,
+      placeholder: 'actor email or user id',
+      'aria-label': 'Filter by user',
+    }) as HTMLInputElement
+    const auditDetail = (d: Record<string, unknown>) => {
+      const s = JSON.stringify(d)
+      return s === '{}' ? '—' : s
+    }
     const drawAudit = () => {
       auditWrap.replaceChildren(
         auditEvents.length
-          ? table(['Time', 'Actor', 'Action', 'Target', 'Detail'], auditEvents.map((e) => [
-            fmtDate(e.created_at), e.actor_email, e.action,
-            e.target_type && e.target_id ? `${e.target_type} ${e.target_id}` : '—',
-            auditDetail(e.detail),
-          ]))
+          ? table(
+              ['Time', 'Actor', 'Action', 'Target', 'Detail'],
+              auditEvents.map((e) => [
+                fmtDate(e.created_at),
+                e.actor_email,
+                e.action,
+                e.target_type && e.target_id
+                  ? `${e.target_type} ${e.target_id}`
+                  : '—',
+                auditDetail(e.detail),
+              ]),
+            )
           : h('p', { className: 'muted' }, 'No audit events match.'),
-        ...(auditNext ? [h('div', { className: 'load-more' },
-          h('span', { className: 'load-more-count' }, `Showing ${auditEvents.length}`),
-          btn('btn btn-secondary btn-sm', 'Load more', undefined, { onclick: () => { void loadAudit() } }))] : []))
+        ...(auditNext
+          ? [
+              h(
+                'div',
+                { className: 'load-more' },
+                h(
+                  'span',
+                  { className: 'load-more-count' },
+                  `Showing ${auditEvents.length}`,
+                ),
+                btn('btn btn-secondary btn-sm', 'Load more', undefined, {
+                  onclick: () => {
+                    void loadAudit()
+                  },
+                }),
+              ),
+            ]
+          : []),
+      )
     }
     const loadAudit = async (reset = false) => {
-      if (reset) { auditEvents = []; auditNext = null }
+      if (reset) {
+        auditEvents = []
+        auditNext = null
+      }
       const params = new URLSearchParams({ limit: '50' })
       if (auditNext) params.set('before', auditNext)
-      if (auditAction.value.trim()) params.set('action', auditAction.value.trim())
+      if (auditAction.value.trim())
+        params.set('action', auditAction.value.trim())
       if (auditUser.value.trim()) params.set('user', auditUser.value.trim())
       try {
-        const page = await api<AuditPage>(`/api/v1/admin/audit?${params.toString()}`)
+        const page = await api<AuditPage>(
+          `/api/v1/admin/audit?${params.toString()}`,
+        )
         auditEvents = [...auditEvents, ...page.events]
         auditNext = page.next_before
         drawAudit()
       } catch {
-        auditWrap.replaceChildren(h('p', { className: 'muted' }, 'Could not load the audit trail. Try again later.'))
+        auditWrap.replaceChildren(
+          h(
+            'p',
+            { className: 'muted' },
+            'Could not load the audit trail. Try again later.',
+          ),
+        )
       }
     }
-    const auditFilters = h('div', { className: 'org-form' },
+    const auditFilters = h(
+      'div',
+      { className: 'org-form' },
       h('div', { className: 'field' }, h('label', {}, 'Action'), auditAction),
       h('div', { className: 'field' }, h('label', {}, 'User'), auditUser),
-      btn('btn btn-secondary btn-sm', 'Filter', undefined, { onclick: () => { void loadAudit(true) } }))
+      btn('btn btn-secondary btn-sm', 'Filter', undefined, {
+        onclick: () => {
+          void loadAudit(true)
+        },
+      }),
+    )
     // Create-person form. Admins create members only; the role
     // select only offers what the server will accept for this actor.
-    const personName = h('input', { id: 'person-name', type: 'text', autocomplete: 'off', placeholder: 'Full name' }) as HTMLInputElement
-    const personEmail = h('input', { id: 'person-email', type: 'email', autocomplete: 'off', spellcheck: false, placeholder: 'name@company.id' }) as HTMLInputElement
-    const personRole = h('select', { id: 'person-role', className: 'org-select' },
-      ...(isOwner ? ['member', 'admin', 'owner'] : ['member']).map((r) => h('option', { value: r }, r))) as HTMLSelectElement
-    const personQuota = h('input', { id: 'person-quota', type: 'number', min: '0.1', max: '10240', step: 'any', value: '1', autocomplete: 'off' }) as HTMLInputElement
+    const personName = h('input', {
+      id: 'person-name',
+      type: 'text',
+      autocomplete: 'off',
+      placeholder: 'Full name',
+    }) as HTMLInputElement
+    const personEmail = h('input', {
+      id: 'person-email',
+      type: 'email',
+      autocomplete: 'off',
+      spellcheck: false,
+      placeholder: 'name@company.id',
+    }) as HTMLInputElement
+    const personRole = h(
+      'select',
+      { id: 'person-role', className: 'org-select' },
+      ...(isOwner ? ['member', 'admin', 'owner'] : ['member']).map((r) =>
+        h('option', { value: r }, r),
+      ),
+    ) as HTMLSelectElement
+    const personQuota = h('input', {
+      id: 'person-quota',
+      type: 'number',
+      min: '0.1',
+      max: '10240',
+      step: 'any',
+      value: '1',
+      autocomplete: 'off',
+    }) as HTMLInputElement
     const personError = h('div', { className: 'form-error', role: 'alert' })
-    const personForm = h('form', { className: 'org-form' },
-      h('div', { className: 'field' }, h('label', { htmlFor: 'person-name' }, 'Name'), personName),
-      h('div', { className: 'field' }, h('label', { htmlFor: 'person-email' }, 'Email'), personEmail),
-      h('div', { className: 'field' }, h('label', { htmlFor: 'person-role' }, 'Role'), personRole),
-      h('div', { className: 'field' }, h('label', { htmlFor: 'person-quota' }, 'Quota (GB)'), personQuota),
+    const personForm = h(
+      'form',
+      { className: 'org-form' },
+      h(
+        'div',
+        { className: 'field' },
+        h('label', { htmlFor: 'person-name' }, 'Name'),
+        personName,
+      ),
+      h(
+        'div',
+        { className: 'field' },
+        h('label', { htmlFor: 'person-email' }, 'Email'),
+        personEmail,
+      ),
+      h(
+        'div',
+        { className: 'field' },
+        h('label', { htmlFor: 'person-role' }, 'Role'),
+        personRole,
+      ),
+      h(
+        'div',
+        { className: 'field' },
+        h('label', { htmlFor: 'person-quota' }, 'Quota (GB)'),
+        personQuota,
+      ),
       personError,
-      h('button', { type: 'submit', className: 'btn btn-primary' }, h('span', { className: 'btn-label' }, 'Create person')))
+      h(
+        'button',
+        { type: 'submit', className: 'btn btn-primary' },
+        h('span', { className: 'btn-label' }, 'Create person'),
+      ),
+    )
     personForm.onsubmit = async (e) => {
       e.preventDefault()
       personError.replaceChildren()
       const gb = Number(personQuota.value)
-      if (!personName.value.trim() || !personEmail.value.trim() || !Number.isFinite(gb) || gb <= 0 || gb > 10240) {
-        personError.replaceChildren(h('span', {}, 'Fill in name, email and a quota between 0 and 10240 GB.'))
+      if (
+        !personName.value.trim() ||
+        !personEmail.value.trim() ||
+        !Number.isFinite(gb) ||
+        gb <= 0 ||
+        gb > 10240
+      ) {
+        personError.replaceChildren(
+          h(
+            'span',
+            {},
+            'Fill in name, email and a quota between 0 and 10240 GB.',
+          ),
+        )
         return
       }
       try {
-        const created = await api<{ email: string; invite_token: string; invite_expires_at: string }>('/api/v1/company/people', {
+        const created = await api<{
+          email: string
+          invite_token: string
+          invite_expires_at: string
+        }>('/api/v1/company/people', {
           method: 'POST',
           body: JSON.stringify({
             display_name: personName.value.trim(),
@@ -4172,43 +8751,129 @@ async function renderAdmin() {
           }),
         })
         personForm.hidden = true
-        showLink(`Invite link for ${created.email}.`, inviteLink(created.invite_token), created.invite_expires_at)
-      } catch (err) { personError.replaceChildren(h('span', {}, adminError(err))) }
+        showLink(
+          `Invite link for ${created.email}.`,
+          inviteLink(created.invite_token),
+          created.invite_expires_at,
+        )
+      } catch (err) {
+        personError.replaceChildren(h('span', {}, adminError(err)))
+      }
     }
-    const peopleControls = createPeopleSearchControls(peopleSearch,
-      (query) => { peopleSearch = query; peopleOffset = 0; void renderAdmin() },
-      () => { peopleSearch = ''; peopleOffset = 0; void renderAdmin() })
-    const peoplePager = h('div', { className: 'load-more' },
-      h('span', { className: 'load-more-count' }, people.total ? `Showing ${people.offset + 1} to ${people.offset + people.people.length} of ${people.total}` : 'No people match'),
+    const peopleControls = createPeopleSearchControls(
+      peopleSearch,
+      (query) => {
+        peopleSearch = query
+        peopleOffset = 0
+        void renderAdmin()
+      },
+      () => {
+        peopleSearch = ''
+        peopleOffset = 0
+        void renderAdmin()
+      },
+    )
+    const peoplePager = h(
+      'div',
+      { className: 'load-more' },
+      h(
+        'span',
+        { className: 'load-more-count' },
+        people.total
+          ? `Showing ${people.offset + 1} to ${people.offset + people.people.length} of ${people.total}`
+          : 'No people match',
+      ),
       btn('btn btn-secondary btn-sm', 'Previous', undefined, {
         disabled: people.offset === 0,
-        onclick: () => { peopleOffset = Math.max(0, people.offset - PEOPLE_PAGE_SIZE); void renderAdmin() },
+        onclick: () => {
+          peopleOffset = Math.max(0, people.offset - PEOPLE_PAGE_SIZE)
+          void renderAdmin()
+        },
       }),
       btn('btn btn-secondary btn-sm', 'Next', undefined, {
         disabled: people.next_offset === null,
-        onclick: () => { if (people.next_offset !== null) { peopleOffset = people.next_offset; void renderAdmin() } },
-      }))
+        onclick: () => {
+          if (people.next_offset !== null) {
+            peopleOffset = people.next_offset
+            void renderAdmin()
+          }
+        },
+      }),
+    )
 
     // Shared mailboxes (Slice 3): team addresses with no shared
     // password. Members open them with their own login and send
     // as the shared address; the sent copy lands in the shared
     // Sent for the whole team.
-    const sharedName = h('input', { id: 'shared-name', type: 'text', autocomplete: 'off', placeholder: 'Support' }) as HTMLInputElement
-    const sharedEmail = h('input', { id: 'shared-email', type: 'email', autocomplete: 'off', spellcheck: false, placeholder: 'support@company.id' }) as HTMLInputElement
-    const sharedQuota = h('input', { id: 'shared-quota', type: 'number', min: '0.1', max: '10240', step: 'any', value: '1', autocomplete: 'off' }) as HTMLInputElement
+    const sharedName = h('input', {
+      id: 'shared-name',
+      type: 'text',
+      autocomplete: 'off',
+      placeholder: 'Support',
+    }) as HTMLInputElement
+    const sharedEmail = h('input', {
+      id: 'shared-email',
+      type: 'email',
+      autocomplete: 'off',
+      spellcheck: false,
+      placeholder: 'support@company.id',
+    }) as HTMLInputElement
+    const sharedQuota = h('input', {
+      id: 'shared-quota',
+      type: 'number',
+      min: '0.1',
+      max: '10240',
+      step: 'any',
+      value: '1',
+      autocomplete: 'off',
+    }) as HTMLInputElement
     const sharedError = h('div', { className: 'form-error', role: 'alert' })
-    const sharedForm = h('form', { className: 'org-form' },
-      h('div', { className: 'field' }, h('label', { htmlFor: 'shared-name' }, 'Name'), sharedName),
-      h('div', { className: 'field' }, h('label', { htmlFor: 'shared-email' }, 'Email'), sharedEmail),
-      h('div', { className: 'field' }, h('label', { htmlFor: 'shared-quota' }, 'Quota (GB)'), sharedQuota),
+    const sharedForm = h(
+      'form',
+      { className: 'org-form' },
+      h(
+        'div',
+        { className: 'field' },
+        h('label', { htmlFor: 'shared-name' }, 'Name'),
+        sharedName,
+      ),
+      h(
+        'div',
+        { className: 'field' },
+        h('label', { htmlFor: 'shared-email' }, 'Email'),
+        sharedEmail,
+      ),
+      h(
+        'div',
+        { className: 'field' },
+        h('label', { htmlFor: 'shared-quota' }, 'Quota (GB)'),
+        sharedQuota,
+      ),
       sharedError,
-      h('button', { type: 'submit', className: 'btn btn-primary' }, h('span', { className: 'btn-label' }, 'Create shared mailbox')))
+      h(
+        'button',
+        { type: 'submit', className: 'btn btn-primary' },
+        h('span', { className: 'btn-label' }, 'Create shared mailbox'),
+      ),
+    )
     sharedForm.onsubmit = async (e) => {
       e.preventDefault()
       sharedError.replaceChildren()
       const gb = Number(sharedQuota.value)
-      if (!sharedName.value.trim() || !sharedEmail.value.trim() || !Number.isFinite(gb) || gb <= 0 || gb > 10240) {
-        sharedError.replaceChildren(h('span', {}, 'Fill in name, email and a quota between 0 and 10240 GB.'))
+      if (
+        !sharedName.value.trim() ||
+        !sharedEmail.value.trim() ||
+        !Number.isFinite(gb) ||
+        gb <= 0 ||
+        gb > 10240
+      ) {
+        sharedError.replaceChildren(
+          h(
+            'span',
+            {},
+            'Fill in name, email and a quota between 0 and 10240 GB.',
+          ),
+        )
         return
       }
       try {
@@ -4222,47 +8887,90 @@ async function renderAdmin() {
         })
         toast('Shared mailbox created. Add members below.')
         void renderAdmin()
-      } catch (err) { sharedError.replaceChildren(h('span', {}, adminError(err))) }
+      } catch (err) {
+        sharedError.replaceChildren(h('span', {}, adminError(err)))
+      }
     }
     const sharedRows = shared.shared_mailboxes.map((mb) => {
       const memberIds = new Set(mb.members.map((m) => m.user_id))
-      const candidates = pickerPeople.filter((person) => person.status === 'active' && !memberIds.has(person.id))
-      const pick = h('select', { className: 'org-select', 'aria-label': `Add member to ${mb.email_address}` },
-        ...candidates.map((person) => h('option', { value: person.id }, `${person.display_name} <${person.email}>`))) as HTMLSelectElement
+      const candidates = pickerPeople.filter(
+        (person) => person.status === 'active' && !memberIds.has(person.id),
+      )
+      const pick = h(
+        'select',
+        {
+          className: 'org-select',
+          'aria-label': `Add member to ${mb.email_address}`,
+        },
+        ...candidates.map((person) =>
+          h(
+            'option',
+            { value: person.id },
+            `${person.display_name} <${person.email}>`,
+          ),
+        ),
+      ) as HTMLSelectElement
       const addBtn = btn('btn btn-secondary btn-sm', 'Add member', undefined, {
         disabled: candidates.length === 0,
         onclick: async () => {
           try {
-            await api(`/api/v1/company/shared-mailboxes/${encodeURIComponent(mb.id)}/members`, {
-              method: 'POST',
-              body: JSON.stringify({ user_id: pick.value }),
-            })
+            await api(
+              `/api/v1/company/shared-mailboxes/${encodeURIComponent(mb.id)}/members`,
+              {
+                method: 'POST',
+                body: JSON.stringify({ user_id: pick.value }),
+              },
+            )
             toast('Member added.')
             void renderAdmin()
-          } catch (err) { toast(adminError(err)) }
+          } catch (err) {
+            toast(adminError(err))
+          }
         },
       })
-      const memberCell = h('span', { className: 'admin-actions' },
+      const memberCell = h(
+        'span',
+        { className: 'admin-actions' },
         ...(mb.members.length
           ? mb.members.flatMap((m) => [
-            h('span', {}, `${m.display_name} <${m.email}> (${m.access_role})`),
-            btn('btn btn-ghost btn-sm', 'Remove', undefined, {
-              onclick: async () => {
-                if (!(await confirmDialog(`Remove ${m.email} from ${mb.email_address}?`, 'They lose access to this shared mailbox right away. Their own mailbox is untouched.', 'Remove member'))) return
-                try {
-                  await api(`/api/v1/company/shared-mailboxes/${encodeURIComponent(mb.id)}/members/${encodeURIComponent(m.user_id)}`, { method: 'DELETE' })
-                  toast('Member removed.')
-                  void renderAdmin()
-                } catch (err) { toast(adminError(err)) }
-              },
-            }),
-          ])
-          : [h('span', { className: 'muted' }, 'No members yet.')]))
+              h(
+                'span',
+                {},
+                `${m.display_name} <${m.email}> (${m.access_role})`,
+              ),
+              btn('btn btn-ghost btn-sm', 'Remove', undefined, {
+                onclick: async () => {
+                  if (
+                    !(await confirmDialog(
+                      `Remove ${m.email} from ${mb.email_address}?`,
+                      'They lose access to this shared mailbox right away. Their own mailbox is untouched.',
+                      'Remove member',
+                    ))
+                  )
+                    return
+                  try {
+                    await api(
+                      `/api/v1/company/shared-mailboxes/${encodeURIComponent(mb.id)}/members/${encodeURIComponent(m.user_id)}`,
+                      { method: 'DELETE' },
+                    )
+                    toast('Member removed.')
+                    void renderAdmin()
+                  } catch (err) {
+                    toast(adminError(err))
+                  }
+                },
+              }),
+            ])
+          : [h('span', { className: 'muted' }, 'No members yet.')]),
+      )
       const editBtn = btn('btn btn-ghost btn-sm', 'Name & quota', undefined, {
         onclick: async () => {
           let newName = ''
           const named = await promptDialog({
-            title: `Rename ${mb.email_address}`, label: 'Display name', value: mb.display_name, confirm: 'Continue',
+            title: `Rename ${mb.email_address}`,
+            label: 'Display name',
+            value: mb.display_name,
+            confirm: 'Continue',
             submit: async (v) => {
               if (!v.trim()) return 'Name cannot be empty.'
               newName = v.trim()
@@ -4271,19 +8979,31 @@ async function renderAdmin() {
           })
           if (!named) return
           await promptDialog({
-            title: `Quota for ${mb.email_address}`, label: 'Quota (GB)', value: String(mb.quota_bytes / 1073741824), confirm: 'Save',
+            title: `Quota for ${mb.email_address}`,
+            label: 'Quota (GB)',
+            value: String(mb.quota_bytes / 1073741824),
+            confirm: 'Save',
             submit: async (v) => {
               const gb = Number(v)
-              if (!Number.isFinite(gb) || gb <= 0 || gb > 10240) return 'Quota must be between 0 and 10240 GB.'
+              if (!Number.isFinite(gb) || gb <= 0 || gb > 10240)
+                return 'Quota must be between 0 and 10240 GB.'
               try {
-                await api(`/api/v1/company/shared-mailboxes/${encodeURIComponent(mb.id)}`, {
-                  method: 'PATCH',
-                  body: JSON.stringify({ display_name: newName, quota_bytes: Math.round(gb * 1073741824) }),
-                })
+                await api(
+                  `/api/v1/company/shared-mailboxes/${encodeURIComponent(mb.id)}`,
+                  {
+                    method: 'PATCH',
+                    body: JSON.stringify({
+                      display_name: newName,
+                      quota_bytes: Math.round(gb * 1073741824),
+                    }),
+                  },
+                )
                 toast('Shared mailbox updated.')
                 void renderAdmin()
                 return null
-              } catch (err) { return adminError(err) }
+              } catch (err) {
+                return adminError(err)
+              }
             },
           })
         },
@@ -4299,119 +9019,241 @@ async function renderAdmin() {
     // Domains (Slice 4): add a company domain, publish the
     // records Stalwart computed, check public DNS. IRIS never
     // writes the company DNS; it only reads and reports.
-    const domainName = h('input', { id: 'domain-name', type: 'text', autocomplete: 'off', spellcheck: false, placeholder: 'company.id' }) as HTMLInputElement
+    const domainName = h('input', {
+      id: 'domain-name',
+      type: 'text',
+      autocomplete: 'off',
+      spellcheck: false,
+      placeholder: 'company.id',
+    }) as HTMLInputElement
     const domainError = h('div', { className: 'form-error', role: 'alert' })
-    const domainForm = h('form', { className: 'org-form' },
-      h('div', { className: 'field' }, h('label', { htmlFor: 'domain-name' }, 'Domain'), domainName),
+    const domainForm = h(
+      'form',
+      { className: 'org-form' },
+      h(
+        'div',
+        { className: 'field' },
+        h('label', { htmlFor: 'domain-name' }, 'Domain'),
+        domainName,
+      ),
       domainError,
-      h('button', { type: 'submit', className: 'btn btn-primary' }, h('span', { className: 'btn-label' }, 'Add domain')))
+      h(
+        'button',
+        { type: 'submit', className: 'btn btn-primary' },
+        h('span', { className: 'btn-label' }, 'Add domain'),
+      ),
+    )
     domainForm.onsubmit = async (e) => {
       e.preventDefault()
       domainError.replaceChildren()
       if (!domainName.value.trim()) {
-        domainError.replaceChildren(h('span', {}, 'Enter a domain like company.id.'))
+        domainError.replaceChildren(
+          h('span', {}, 'Enter a domain like company.id.'),
+        )
         return
       }
-      const submit = domainForm.querySelector<HTMLButtonElement>('button[type="submit"]')
+      const submit = domainForm.querySelector<HTMLButtonElement>(
+        'button[type="submit"]',
+      )
       if (submit) submit.disabled = true
       try {
-        const created = await api<{ domain: CompanyDomain; records: DnsRecord[]; records_warning: string | null }>('/api/v1/company/domains', {
+        const created = await api<{
+          domain: CompanyDomain
+          records: DnsRecord[]
+          records_warning: string | null
+        }>('/api/v1/company/domains', {
           method: 'POST',
           body: JSON.stringify({ name: domainName.value.trim() }),
         })
-        openDomain = { id: created.domain.id, records: created.records, warning: created.records_warning }
-        toast(created.records_warning ?? 'Domain added. Publish the records below, then run the DNS check.')
+        openDomain = {
+          id: created.domain.id,
+          records: created.records,
+          warning: created.records_warning,
+        }
+        toast(
+          created.records_warning ??
+            'Domain added. Publish the records below, then run the DNS check.',
+        )
         // Navigated away while the POST ran: do not paint
         // Admin over the new route. openDomain keeps the
         // records for the next Admin visit.
         if (myRender === renderSeq) void renderAdmin()
-      } catch (err) { domainError.replaceChildren(h('span', {}, adminError(err))) }
-      finally { if (submit) submit.disabled = false }
+      } catch (err) {
+        domainError.replaceChildren(h('span', {}, adminError(err)))
+      } finally {
+        if (submit) submit.disabled = false
+      }
     }
-    const statusLabel = (status: string) => ({
-      ok: 'Correct',
-      wrong: 'Wrong value',
-      missing: 'Not found',
-      error: 'Check failed',
-    }[status] ?? status)
+    const statusLabel = (status: string) =>
+      ({
+        ok: 'Correct',
+        wrong: 'Wrong value',
+        missing: 'Not found',
+        error: 'Check failed',
+      })[status] ?? status
     const domainBlocks = domains.domains.map((d) => {
       const detail = h('div', {})
-      const showRecords = (records: DnsRecordCheck[] | DnsRecord[], checked: boolean) => {
-        detail.replaceChildren(table(
-          ['Record', 'Host', 'Type', 'Value to publish', 'TTL', ...(checked ? ['Status', 'Found in DNS'] : []), ''],
-          records.map((r) => {
-            const check = r as DnsRecordCheck
-            // PTR is a reverse-DNS diagnostic, not a record to
-            // publish at the company DNS provider: it belongs
-            // to the IP owner. No publish value, no copy.
-            if (r.kind === 'ptr') {
-              return [
-                'PTR (info)',
-                r.host,
-                r.type,
-                `Reverse DNS should answer ${r.value}. Set it with the IP provider, not in company DNS.`,
-                String(r.ttl),
-                ...(checked ? [statusLabel(check.status), check.found.length ? check.found.join(' | ') : 'nothing'] : []),
-                '',
-              ]
-            }
-            return [
-              `${r.kind.toUpperCase().replace('_', '-')}${r.required ? '' : ' (info)'}`,
-              r.host,
-              r.type,
-              r.value,
-              String(r.ttl),
-              ...(checked ? [statusLabel(check.status), check.found.length ? check.found.join(' | ') : 'nothing'] : []),
-              btn('btn btn-ghost btn-sm', 'Copy value', undefined, {
-                onclick: async () => {
-                  try { await navigator.clipboard.writeText(r.value); toast('Record value copied.') }
-                  catch { toast('Copy failed. Select the value and copy it by hand.') }
-                },
-              }),
-            ]
-          })))
+      const showRecords = (
+        records: DnsRecordCheck[] | DnsRecord[],
+        checked: boolean,
+      ) => {
+        // Cards, not a wide table: on a phone the table squeezed host
+        // names into one letter per line. Each record reads top to
+        // bottom at any width.
+        detail.replaceChildren(
+          h(
+            'div',
+            { className: 'dns-records' },
+            ...records.map((r) => {
+              const check = r as DnsRecordCheck
+              const kind =
+                r.kind === 'ptr'
+                  ? 'PTR (info)'
+                  : `${r.kind.toUpperCase().replace('_', '-')}${r.required ? '' : ' (info)'}`
+              const value =
+                r.kind === 'ptr'
+                  ? `Reverse DNS should answer ${r.value}. Set it with the IP provider, not in company DNS.`
+                  : r.value
+              return h(
+                'article',
+                { className: 'dns-record' },
+                h(
+                  'header',
+                  { className: 'dns-record-head' },
+                  h('strong', {}, kind),
+                  ...(checked
+                    ? [
+                        h(
+                          'span',
+                          {
+                            className: `dns-status dns-status-${check.status}`,
+                          },
+                          statusLabel(check.status),
+                        ),
+                      ]
+                    : []),
+                ),
+                h(
+                  'p',
+                  { className: 'dns-record-host' },
+                  `${r.host} · ${r.type} · TTL ${r.ttl}`,
+                ),
+                h('p', { className: 'dns-record-value' }, value),
+                ...(checked
+                  ? [
+                      h(
+                        'p',
+                        { className: 'muted' },
+                        `Found in DNS: ${check.found.length ? check.found.join(' | ') : 'nothing'}`,
+                      ),
+                    ]
+                  : []),
+                ...(r.kind === 'ptr'
+                  ? []
+                  : [
+                      btn('btn btn-ghost btn-sm', 'Copy value', undefined, {
+                        onclick: async () => {
+                          try {
+                            await navigator.clipboard.writeText(r.value)
+                            toast('Record value copied.')
+                          } catch {
+                            toast(
+                              'Copy failed. Select the value and copy it by hand.',
+                            )
+                          }
+                        },
+                      }),
+                    ]),
+              )
+            }),
+          ),
+        )
       }
       if (openDomain && openDomain.id === d.id) {
         if (openDomain.warning) {
-          detail.replaceChildren(h('p', { className: 'muted' }, openDomain.warning))
+          detail.replaceChildren(
+            h('p', { className: 'muted' }, openDomain.warning),
+          )
         } else if (openDomain.records.length) {
           showRecords(openDomain.records, false)
         }
       } else if (d.last_check) showRecords(d.last_check.records, true)
       const summaryText = (ready: boolean, checkedAt: string) =>
-        (ready ? 'DNS ready' : 'DNS not ready yet') + `, checked ${fmtDate(checkedAt)}`
-      const summary = h('p', { className: 'muted' },
-        d.last_check ? summaryText(d.last_check.ready, d.last_check.checked_at) : 'DNS not checked yet')
-      const recordsBtn = btn('btn btn-secondary btn-sm', 'Show records to publish', undefined, {
-        onclick: async (e: Event) => {
-          const button = e.currentTarget as HTMLButtonElement
-          button.disabled = true
-          try {
-            const r = await api<{ records: DnsRecord[] }>(`/api/v1/company/domains/${encodeURIComponent(d.id)}/dns-records`)
-            showRecords(r.records, false)
-          } catch (err) { toast(adminError(err)) }
-          finally { button.disabled = false }
+        (ready ? 'DNS ready' : 'DNS not ready yet') +
+        `, checked ${fmtDate(checkedAt)}`
+      const summary = h(
+        'p',
+        { className: 'muted' },
+        d.last_check
+          ? summaryText(d.last_check.ready, d.last_check.checked_at)
+          : 'DNS not checked yet',
+      )
+      const recordsBtn = btn(
+        'btn btn-secondary btn-sm',
+        'Show records to publish',
+        undefined,
+        {
+          onclick: async (e: Event) => {
+            const button = e.currentTarget as HTMLButtonElement
+            button.disabled = true
+            try {
+              const r = await api<{ records: DnsRecord[] }>(
+                `/api/v1/company/domains/${encodeURIComponent(d.id)}/dns-records`,
+              )
+              showRecords(r.records, false)
+            } catch (err) {
+              toast(adminError(err))
+            } finally {
+              button.disabled = false
+            }
+          },
         },
-      })
-      const checkBtn = btn('btn btn-secondary btn-sm', 'Check DNS now', undefined, {
-        onclick: async (e: Event) => {
-          const button = e.currentTarget as HTMLButtonElement
-          button.disabled = true
-          try {
-            const r = await api<{ check: { checked_at: string; ready: boolean; records: DnsRecordCheck[] } }>(
-              `/api/v1/company/domains/${encodeURIComponent(d.id)}/dns-check`, { method: 'POST' })
-            showRecords(r.check.records, true)
-            summary.textContent = summaryText(r.check.ready, r.check.checked_at)
-            toast(r.check.ready ? `${d.name} DNS is ready.` : `${d.name} DNS is not ready yet. See the record status below.`)
-          } catch (err) { toast(adminError(err)) }
-          finally { button.disabled = false }
+      )
+      const checkBtn = btn(
+        'btn btn-secondary btn-sm',
+        'Check DNS now',
+        undefined,
+        {
+          onclick: async (e: Event) => {
+            const button = e.currentTarget as HTMLButtonElement
+            button.disabled = true
+            try {
+              const r = await api<{
+                check: {
+                  checked_at: string
+                  ready: boolean
+                  records: DnsRecordCheck[]
+                }
+              }>(
+                `/api/v1/company/domains/${encodeURIComponent(d.id)}/dns-check`,
+                { method: 'POST' },
+              )
+              showRecords(r.check.records, true)
+              summary.textContent = summaryText(
+                r.check.ready,
+                r.check.checked_at,
+              )
+              toast(
+                r.check.ready
+                  ? `${d.name} DNS is ready.`
+                  : `${d.name} DNS is not ready yet. See the record status below.`,
+              )
+            } catch (err) {
+              toast(adminError(err))
+            } finally {
+              button.disabled = false
+            }
+          },
         },
-      })
-      return h('div', {},
+      )
+      return h(
+        'div',
+        {},
         h('h3', {}, d.name),
         summary,
         h('span', { className: 'admin-actions' }, recordsBtn, checkBtn),
-        detail)
+        detail,
+      )
     })
     // Backup (Slice C): owner-only download of the IRIS database
     // and staged restore. The scope warning is part of the section
@@ -4420,7 +9262,13 @@ async function renderAdmin() {
     const backupBody = h('div', {})
     const backupSection = section('Backup', BACKUP_SCOPE_WARNING, backupBody)
     if (!isOwner) {
-      backupBody.append(h('p', { className: 'muted' }, 'Only the company owner can download a backup or restore one.'))
+      backupBody.append(
+        h(
+          'p',
+          { className: 'muted' },
+          'Only the company owner can download a backup or restore one.',
+        ),
+      )
     } else {
       const backupError = h('div', { className: 'form-error', role: 'alert' })
       const pendingBox = h('div', {})
@@ -4428,68 +9276,120 @@ async function renderAdmin() {
       let backupFile: File | null = null
       let reportOk = false
       const csrfHeaders = async (): Promise<Record<string, string>> => {
-        if (!csrfCookie()) await fetch('/auth/csrf', { credentials: 'same-origin' }).catch(() => {})
+        if (!csrfCookie())
+          await fetch('/auth/csrf', { credentials: 'same-origin' }).catch(
+            () => {},
+          )
         return { 'x-csrf-token': csrfCookie() ?? '' }
       }
       const backupFetch = async (path: string, init: RequestInit = {}) => {
         const res = await fetch(path, {
           credentials: 'same-origin',
           ...init,
-          headers: { ...(await csrfHeaders()), ...(init.headers as Record<string, string>) },
+          headers: {
+            ...(await csrfHeaders()),
+            ...(init.headers as Record<string, string>),
+          },
         })
         if (!res.ok) {
-          const body = await res.json().catch(() => ({})) as { error?: string }
+          const body = (await res.json().catch(() => ({}))) as {
+            error?: string
+          }
           throw new HttpError(res.status, body.error ?? 'request_failed')
         }
         return res
       }
       const showBackupError = (err: unknown) => {
-        backupError.replaceChildren(h('span', {}, backupErrorText((err as HttpError).code ?? '')))
+        backupError.replaceChildren(
+          h('span', {}, backupErrorText((err as HttpError).code ?? '')),
+        )
       }
-      const downloadBtn = btn('btn btn-primary btn-sm', 'Download IRIS database backup', undefined, {
-        onclick: async (e: Event) => {
-          const button = e.currentTarget as HTMLButtonElement
-          button.disabled = true
-          backupError.replaceChildren()
-          try {
-            const res = await backupFetch('/api/v1/company/backup/download', { method: 'POST' })
-            const blob = await res.blob()
-            const disposition = res.headers.get('content-disposition') ?? ''
-            const name = disposition.match(/filename="([^"]+)"/)?.[1] ?? 'iris-backup.irisbak'
-            const url = URL.createObjectURL(blob)
-            const link = h('a', { href: url, download: name })
-            document.body.append(link)
-            link.click()
-            link.remove()
-            URL.revokeObjectURL(url)
-            toast('Backup downloaded. Store it like a password, and back up Stalwart separately.')
-          } catch (err) { showBackupError(err) }
-          finally { button.disabled = false }
+      const downloadBtn = btn(
+        'btn btn-primary btn-sm',
+        'Download IRIS database backup',
+        undefined,
+        {
+          onclick: async (e: Event) => {
+            const button = e.currentTarget as HTMLButtonElement
+            button.disabled = true
+            backupError.replaceChildren()
+            try {
+              const res = await backupFetch('/api/v1/company/backup/download', {
+                method: 'POST',
+              })
+              const blob = await res.blob()
+              const disposition = res.headers.get('content-disposition') ?? ''
+              const name =
+                disposition.match(/filename="([^"]+)"/)?.[1] ??
+                'iris-backup.irisbak'
+              const url = URL.createObjectURL(blob)
+              const link = h('a', { href: url, download: name })
+              document.body.append(link)
+              link.click()
+              link.remove()
+              URL.revokeObjectURL(url)
+              toast(
+                'Backup downloaded. Store it like a password, and back up Stalwart separately.',
+              )
+            } catch (err) {
+              showBackupError(err)
+            } finally {
+              button.disabled = false
+            }
+          },
         },
-      })
-      const fileInput = h('input', { type: 'file', accept: '.irisbak,application/octet-stream', 'aria-label': 'Backup file to restore' }) as HTMLInputElement
-      const confirmInput = h('input', { type: 'text', autocomplete: 'off', spellcheck: false, placeholder: RESTORE_CONFIRM_WORD, 'aria-label': `Type ${RESTORE_CONFIRM_WORD} to confirm` }) as HTMLInputElement
-      const confirmBtn = btn('btn btn-primary btn-sm', 'Stage restore for next restart', undefined, {
-        onclick: async (e: Event) => {
-          if (!backupFile || !reportOk) return
-          const button = e.currentTarget as HTMLButtonElement
-          button.disabled = true
-          backupError.replaceChildren()
-          try {
-            const res = await backupFetch('/api/v1/company/backup/restore/confirm', {
-              method: 'POST',
-              headers: { 'content-type': 'application/octet-stream', 'x-iris-restore-confirm': confirmInput.value.trim() },
-              body: await backupFile.arrayBuffer(),
-            })
-            const body = await res.json() as { pre_restore_backup: string }
-            toast(`Restore staged. Restart IRIS to apply it. Every change made from now until that restart will be lost. Current database backed up as ${body.pre_restore_backup}.`)
-            if (myRender === renderSeq) void renderAdmin()
-          } catch (err) { showBackupError(err); button.disabled = false }
+      )
+      const fileInput = h('input', {
+        type: 'file',
+        accept: '.irisbak,application/octet-stream',
+        'aria-label': 'Backup file to restore',
+      }) as HTMLInputElement
+      const confirmInput = h('input', {
+        type: 'text',
+        autocomplete: 'off',
+        spellcheck: false,
+        placeholder: RESTORE_CONFIRM_WORD,
+        'aria-label': `Type ${RESTORE_CONFIRM_WORD} to confirm`,
+      }) as HTMLInputElement
+      const confirmBtn = btn(
+        'btn btn-primary btn-sm',
+        'Stage restore for next restart',
+        undefined,
+        {
+          onclick: async (e: Event) => {
+            if (!backupFile || !reportOk) return
+            const button = e.currentTarget as HTMLButtonElement
+            button.disabled = true
+            backupError.replaceChildren()
+            try {
+              const res = await backupFetch(
+                '/api/v1/company/backup/restore/confirm',
+                {
+                  method: 'POST',
+                  headers: {
+                    'content-type': 'application/octet-stream',
+                    'x-iris-restore-confirm': confirmInput.value.trim(),
+                  },
+                  body: await backupFile.arrayBuffer(),
+                },
+              )
+              const body = (await res.json()) as { pre_restore_backup: string }
+              toast(
+                `Restore staged. Restart IRIS to apply it. Every change made from now until that restart will be lost. Current database backed up as ${body.pre_restore_backup}.`,
+              )
+              if (myRender === renderSeq) void renderAdmin()
+            } catch (err) {
+              showBackupError(err)
+              button.disabled = false
+            }
+          },
         },
-      }) as HTMLButtonElement
+      ) as HTMLButtonElement
       confirmBtn.disabled = true
       const refreshConfirm = () => {
-        confirmBtn.disabled = !(reportOk && confirmInput.value.trim() === RESTORE_CONFIRM_WORD)
+        confirmBtn.disabled = !(
+          reportOk && confirmInput.value.trim() === RESTORE_CONFIRM_WORD
+        )
       }
       confirmInput.oninput = refreshConfirm
       fileInput.onchange = () => {
@@ -4498,164 +9398,409 @@ async function renderAdmin() {
         reportBox.replaceChildren()
         refreshConfirm()
       }
-      const dryRunBtn = btn('btn btn-secondary btn-sm', 'Check backup file (dry run)', undefined, {
-        onclick: async (e: Event) => {
-          if (!backupFile) {
-            backupError.replaceChildren(h('span', {}, 'Pick a .irisbak backup file first.'))
-            return
-          }
-          const button = e.currentTarget as HTMLButtonElement
-          button.disabled = true
-          backupError.replaceChildren()
-          reportOk = false
-          refreshConfirm()
-          try {
-            const res = await backupFetch('/api/v1/company/backup/restore/dry-run', {
-              method: 'POST',
-              headers: { 'content-type': 'application/octet-stream' },
-              body: await backupFile.arrayBuffer(),
-            })
-            const report = await res.json() as RestoreReport
-            reportOk = report.ok === true
-            reportBox.replaceChildren(
-              h('h3', {}, 'Dry-run report'),
-              ...restoreReportLines(report).map((line) => h('p', { className: 'muted' }, line)),
-              h('p', {}, `To stage this restore, type ${RESTORE_CONFIRM_WORD} below. IRIS backs up the current database first. The restore applies on the next restart, not at once, and every change made after you confirm, until that restart, will be lost.`))
+      const dryRunBtn = btn(
+        'btn btn-secondary btn-sm',
+        'Check backup file (dry run)',
+        undefined,
+        {
+          onclick: async (e: Event) => {
+            if (!backupFile) {
+              backupError.replaceChildren(
+                h('span', {}, 'Pick a .irisbak backup file first.'),
+              )
+              return
+            }
+            const button = e.currentTarget as HTMLButtonElement
+            button.disabled = true
+            backupError.replaceChildren()
+            reportOk = false
             refreshConfirm()
-          } catch (err) { showBackupError(err) }
-          finally { button.disabled = false }
+            try {
+              const res = await backupFetch(
+                '/api/v1/company/backup/restore/dry-run',
+                {
+                  method: 'POST',
+                  headers: { 'content-type': 'application/octet-stream' },
+                  body: await backupFile.arrayBuffer(),
+                },
+              )
+              const report = (await res.json()) as RestoreReport
+              reportOk = report.ok === true
+              reportBox.replaceChildren(
+                h('h3', {}, 'Dry-run report'),
+                ...restoreReportLines(report).map((line) =>
+                  h('p', { className: 'muted' }, line),
+                ),
+                h(
+                  'p',
+                  {},
+                  `To stage this restore, type ${RESTORE_CONFIRM_WORD} below. IRIS backs up the current database first. The restore applies on the next restart, not at once, and every change made after you confirm, until that restart, will be lost.`,
+                ),
+              )
+              refreshConfirm()
+            } catch (err) {
+              showBackupError(err)
+            } finally {
+              button.disabled = false
+            }
+          },
         },
-      })
+      )
       backupBody.append(
         pendingBox,
         h('div', { className: 'admin-actions' }, downloadBtn),
         h('h3', {}, 'Restore from a backup file'),
-        h('p', { className: 'muted' }, 'Pick a backup file, run the dry run, read the report, then confirm. Nothing changes until IRIS restarts, but every change made after you confirm, until that restart, will be lost when the restore applies.'),
-        h('div', { className: 'field' }, h('label', {}, 'Backup file'), fileInput),
+        h(
+          'p',
+          { className: 'muted' },
+          'Pick a backup file, run the dry run, read the report, then confirm. Nothing changes until IRIS restarts, but every change made after you confirm, until that restart, will be lost when the restore applies.',
+        ),
+        h(
+          'div',
+          { className: 'field' },
+          h('label', {}, 'Backup file'),
+          fileInput,
+        ),
         h('div', { className: 'admin-actions' }, dryRunBtn),
         reportBox,
-        h('div', { className: 'field' }, h('label', {}, `Type ${RESTORE_CONFIRM_WORD} to confirm`), confirmInput),
+        h(
+          'div',
+          { className: 'field' },
+          h('label', {}, `Type ${RESTORE_CONFIRM_WORD} to confirm`),
+          confirmInput,
+        ),
         h('div', { className: 'admin-actions' }, confirmBtn),
-        backupError)
+        backupError,
+      )
       void (async () => {
         try {
-          const status = await api<BackupStatus>('/api/v1/company/backup/status')
+          const status = await api<BackupStatus>(
+            '/api/v1/company/backup/status',
+          )
           if (myRender !== renderSeq || !status.pending_restore) return
           const pending = status.pending_restore
           pendingBox.replaceChildren(
-            h('p', {}, `A restore is staged${pending.staged_by ? ` by ${pending.staged_by}` : ''}${pending.staged_at ? ` at ${fmtDate(pending.staged_at)}` : ''}. It applies on the next IRIS restart.`),
-            h('p', { className: 'form-error', role: 'alert' }, pending.warning ?? PENDING_RESTORE_WARNING),
+            h(
+              'p',
+              {},
+              `A restore is staged${pending.staged_by ? ` by ${pending.staged_by}` : ''}${pending.staged_at ? ` at ${fmtDate(pending.staged_at)}` : ''}. It applies on the next IRIS restart.`,
+            ),
+            h(
+              'p',
+              { className: 'form-error', role: 'alert' },
+              pending.warning ?? PENDING_RESTORE_WARNING,
+            ),
             btn('btn btn-ghost btn-sm', 'Cancel staged restore', undefined, {
               onclick: async () => {
                 try {
-                  await api('/api/v1/company/backup/restore/pending', { method: 'DELETE' })
+                  await api('/api/v1/company/backup/restore/pending', {
+                    method: 'DELETE',
+                  })
                   toast('Staged restore cancelled.')
                   if (myRender === renderSeq) void renderAdmin()
-                } catch (err) { showBackupError(err) }
+                } catch (err) {
+                  showBackupError(err)
+                }
               },
-            }))
-        } catch (err) { if (myRender === renderSeq) showBackupError(err) }
+            }),
+          )
+        } catch (err) {
+          if (myRender === renderSeq) showBackupError(err)
+        }
       })()
     }
-    body.replaceChildren(title, intro,
-      section('People', `${people.total} matching people. ` +
-        (isOwner ? 'You are the owner, so you can change roles. The last active owner cannot be demoted or disabled.' : 'Admins can create and manage members. Only the owner can change roles.'),
+    body.replaceChildren(
+      title,
+      intro,
+      section(
+        'People',
+        `${people.total} matching people. ` +
+          (isOwner
+            ? 'You are the owner, so you can change roles. The last active owner cannot be demoted or disabled.'
+            : 'Admins can create and manage members. Only the owner can change roles.'),
         personForm,
         linkBox,
         peopleControls,
         ...(userRows.length
-          ? [table(['Email', 'Name', 'Role', 'Status', 'Mailboxes', 'Sessions', 'Last seen', 'Joined', 'Actions'], userRows)]
+          ? [
+              table(
+                [
+                  'Email',
+                  'Name',
+                  'Role',
+                  'Status',
+                  'Mailboxes',
+                  'Sessions',
+                  'Last seen',
+                  'Joined',
+                  'Actions',
+                ],
+                userRows,
+              ),
+            ]
           : [h('p', { className: 'muted' }, 'No people match.')]),
-        peoplePager),
-      section('Shared mailboxes', 'Team addresses like support@ or billing@, with no shared password. Members open them with their own login, send as the shared address, and see the same Sent. ' +
-        (isOwner ? 'You can add or remove anyone.' : 'Admins can add or remove members; only the owner manages owner/admin access.'),
+        peoplePager,
+      ),
+      section(
+        'Shared mailboxes',
+        'Team addresses like support@ or billing@, with no shared password. Members open them with their own login, send as the shared address, and see the same Sent. ' +
+          (isOwner
+            ? 'You can add or remove anyone.'
+            : 'Admins can add or remove members; only the owner manages owner/admin access.'),
         sharedForm,
         ...(sharedRows.length
-          ? [table(['Shared mailbox', 'Quota', 'Members', 'Add member'], sharedRows)]
-          : [h('p', { className: 'muted' }, 'No shared mailboxes yet.')])),
-      section('Domains', 'Company domains on this mail server. Add a domain, publish the records at your DNS provider, then check DNS. IRIS only reads public DNS, it never changes your DNS. Publish DKIM records before people send mail from a new domain.',
+          ? [
+              table(
+                ['Shared mailbox', 'Quota', 'Members', 'Add member'],
+                sharedRows,
+              ),
+            ]
+          : [h('p', { className: 'muted' }, 'No shared mailboxes yet.')]),
+      ),
+      section(
+        'Domains',
+        'Company domains on this mail server. Add a domain, publish the records at your DNS provider, then check DNS. IRIS only reads public DNS, it never changes your DNS. Publish DKIM records before people send mail from a new domain.',
         domainForm,
-        ...(domainBlocks.length ? domainBlocks : [h('p', { className: 'muted' }, 'No domains yet.')])),
+        ...(domainBlocks.length
+          ? domainBlocks
+          : [h('p', { className: 'muted' }, 'No domains yet.')]),
+      ),
       backupSection,
-      h('div', { className: 'admin-stats' },
+      h(
+        'div',
+        { className: 'admin-stats' },
         stat('People', String(s.users.total)),
         stat('Active people', String(s.users.active)),
         stat('Transactional accepted, 24h', String(t24.accepted ?? 0)),
         stat('Transactional failed, 24h', String(t24.failed ?? 0)),
         stat('User sends, 24h', String(s.delivery.user_sends_last_24h)),
-        stat('Active temp inboxes', String(tempActive))),
-      section('Quotas', 'Limits in force for every user. Mailbox quotas are per mailbox, in the users table above.',
-        table(['Limit', 'Value'], [
-          ['Sends', `${s.quotas.sends_per_hour} per hour`],
-          ['Message reads', `${s.quotas.reads.max} per ${s.quotas.reads.window_minutes} minutes`],
-          ['Temp inbox domain', s.quotas.temp_inbox.domain],
-          ['Temp inbox lifetime', `${s.quotas.temp_inbox.default_expiry_hours} hour`],
-          ['Temp inbox creates', `${s.quotas.temp_inbox.creates_per_ip_per_hour} per IP per hour`],
-          ['Temp inboxes per browser', String(s.quotas.temp_inbox.active_per_client)],
-          ['Temp inbox message list', String(s.quotas.temp_inbox.message_limit)],
-          ['Compose recipients', String(s.quotas.compose.max_recipients)],
-          ['Compose body', fmtBytes(s.quotas.compose.max_body_bytes)],
-          ['Compose attachments', `${s.quotas.compose.max_attachments} files, ${fmtBytes(s.quotas.compose.max_attachment_bytes)} each, ${fmtBytes(s.quotas.compose.max_total_attachment_bytes)} total`],
-          ['Labels', String(s.quotas.organize.max_labels)],
-          ['Custom folders', String(s.quotas.organize.max_custom_folders)],
-          ['Filters', String(s.quotas.organize.max_filters)],
-          ['Transactional email', s.quotas.integration_email_enabled ? 'enabled' : 'disabled'],
-          ['Outbound relay', s.quotas.relay_providers.length ? s.quotas.relay_providers.join(', ') : 'not configured'],
-        ])),
-      section('Delivery', 'Transactional email is the API that lets companion apps send auth mail. User sends are counted in aggregate only; individual sends are not attributed.',
+        stat('Active temp inboxes', String(tempActive)),
+      ),
+      section(
+        'Quotas',
+        'Limits in force for every user. Mailbox quotas are per mailbox, in the users table above.',
+        table(
+          ['Limit', 'Value'],
+          [
+            ['Sends', `${s.quotas.sends_per_hour} per hour`],
+            [
+              'Message reads',
+              `${s.quotas.reads.max} per ${s.quotas.reads.window_minutes} minutes`,
+            ],
+            ['Temp inbox domain', s.quotas.temp_inbox.domain],
+            [
+              'Temp inbox lifetime',
+              `${s.quotas.temp_inbox.default_expiry_hours} hour`,
+            ],
+            [
+              'Temp inbox creates',
+              `${s.quotas.temp_inbox.creates_per_ip_per_hour} per IP per hour`,
+            ],
+            [
+              'Temp inboxes per browser',
+              String(s.quotas.temp_inbox.active_per_client),
+            ],
+            [
+              'Temp inbox message list',
+              String(s.quotas.temp_inbox.message_limit),
+            ],
+            ['Compose recipients', String(s.quotas.compose.max_recipients)],
+            ['Compose body', fmtBytes(s.quotas.compose.max_body_bytes)],
+            [
+              'Compose attachments',
+              `${s.quotas.compose.max_attachments} files, ${fmtBytes(s.quotas.compose.max_attachment_bytes)} each, ${fmtBytes(s.quotas.compose.max_total_attachment_bytes)} total`,
+            ],
+            ['Labels', String(s.quotas.organize.max_labels)],
+            ['Custom folders', String(s.quotas.organize.max_custom_folders)],
+            ['Filters', String(s.quotas.organize.max_filters)],
+            [
+              'Transactional email',
+              s.quotas.integration_email_enabled ? 'enabled' : 'disabled',
+            ],
+            [
+              'Outbound relay',
+              s.quotas.relay_providers.length
+                ? s.quotas.relay_providers.join(', ')
+                : 'not configured',
+            ],
+          ],
+        ),
+      ),
+      section(
+        'Delivery',
+        'Transactional email is the API that lets companion apps send auth mail. User sends are counted in aggregate only; individual sends are not attributed.',
         h('p', { className: 'muted' }, `Last 24h: ${countsText(t24)}`),
-        h('p', { className: 'muted' }, `Last 7 days: ${countsText(s.delivery.transactional_last_7d)}`),
-        table(['App', 'Accepted', 'Failed', 'Sending', 'Unknown'], perAppRows.length ? perAppRows : [['—', '0', '0', '0', '0']]),
-        table(['Time', 'App', 'Template', 'Status', 'Provider', 'Provider id', 'Error'], s.delivery.transactional_recent.map((r) => [
-          fmtDate(r.created_at), r.app_id, r.template_id, r.status, r.provider ?? '—', r.provider_message_id ?? '—', r.error_message ?? '—',
-        ])),
-        table(['App', 'Status', 'Daily limit', 'Last used', 'Expires', 'Actions'], s.delivery.integration_keys.map((k) => [
-          k.app_id, k.status, String(k.daily_send_limit), k.last_used_at ? fmtDate(k.last_used_at) : '—', k.expires_at ? fmtDate(k.expires_at) : '—',
-          k.status === 'active'
-            ? btn('btn btn-ghost btn-sm', 'Revoke', undefined, { onclick: () => void adminAction(
-              [`Revoke the ${k.app_id} key?`, 'Apps using this key stop authenticating at once.', 'Revoke key'],
-              `/api/v1/admin/integration-keys/${k.key_id}/revoke`, `Key revoked for ${k.app_id}`) })
-            : h('span', { className: 'muted' }, '—'),
-        ])),
+        h(
+          'p',
+          { className: 'muted' },
+          `Last 7 days: ${countsText(s.delivery.transactional_last_7d)}`,
+        ),
+        table(
+          ['App', 'Accepted', 'Failed', 'Sending', 'Unknown'],
+          perAppRows.length ? perAppRows : [['—', '0', '0', '0', '0']],
+        ),
+        table(
+          [
+            'Time',
+            'App',
+            'Template',
+            'Status',
+            'Provider',
+            'Provider id',
+            'Error',
+          ],
+          s.delivery.transactional_recent.map((r) => [
+            fmtDate(r.created_at),
+            r.app_id,
+            r.template_id,
+            r.status,
+            r.provider ?? '—',
+            r.provider_message_id ?? '—',
+            r.error_message ?? '—',
+          ]),
+        ),
+        table(
+          ['App', 'Status', 'Daily limit', 'Last used', 'Expires', 'Actions'],
+          s.delivery.integration_keys.map((k) => [
+            k.app_id,
+            k.status,
+            String(k.daily_send_limit),
+            k.last_used_at ? fmtDate(k.last_used_at) : '—',
+            k.expires_at ? fmtDate(k.expires_at) : '—',
+            k.status === 'active'
+              ? btn('btn btn-ghost btn-sm', 'Revoke', undefined, {
+                  onclick: () =>
+                    void adminAction(
+                      [
+                        `Revoke the ${k.app_id} key?`,
+                        'Apps using this key stop authenticating at once.',
+                        'Revoke key',
+                      ],
+                      `/api/v1/admin/integration-keys/${k.key_id}/revoke`,
+                      `Key revoked for ${k.app_id}`,
+                    ),
+                })
+              : h('span', { className: 'muted' }, '—'),
+          ]),
+        ),
         h('h3', {}, 'Integration apps'),
-        h('p', { className: 'muted' }, 'Apps registered here can send transactional email and take keys. Changes take effect at once, no restart needed.'),
-        table(['App', 'Host', 'Templates', 'Registered', 'Actions'], appRows.length ? appRows : [['—', '—', '—', '—', 'No apps registered yet.']]),
+        h(
+          'p',
+          { className: 'muted' },
+          'Apps registered here can send transactional email and take keys. Changes take effect at once, no restart needed.',
+        ),
+        table(
+          ['App', 'Host', 'Templates', 'Registered', 'Actions'],
+          appRows.length
+            ? appRows
+            : [['—', '—', '—', '—', 'No apps registered yet.']],
+        ),
         appFormTitle,
         appForm,
-        h('p', { className: 'muted' }, 'Setup guide for companion apps: ', h('a', { href: '#/docs/integrations' }, 'Integration docs')),
-        h('p', {}, 'Create an integration key for a companion app. The secret is shown once, copy it before you press Done.'),
+        h(
+          'p',
+          { className: 'muted' },
+          'Setup guide for companion apps: ',
+          h('a', { href: '#/docs/integrations' }, 'Integration docs'),
+        ),
+        h(
+          'p',
+          {},
+          'Create an integration key for a companion app. The secret is shown once, copy it before you press Done.',
+        ),
         keyForm,
-        keySecret),
-      section('Temp inboxes', `${s.temp_inboxes.created_last_24h} created in the last 24 hours.`,
-        table(['Status', 'Inboxes', 'Messages', 'Bytes'], Object.entries(s.temp_inboxes.by_status)
-          .sort(([a], [b]) => a.localeCompare(b))
-          .map(([status, c]) => [status, String(c.count), String(c.messages), fmtBytes(c.bytes)])),
+        keySecret,
+      ),
+      section(
+        'Temp inboxes',
+        `${s.temp_inboxes.created_last_24h} created in the last 24 hours.`,
+        table(
+          ['Status', 'Inboxes', 'Messages', 'Bytes'],
+          Object.entries(s.temp_inboxes.by_status)
+            .sort(([a], [b]) => a.localeCompare(b))
+            .map(([status, c]) => [
+              status,
+              String(c.count),
+              String(c.messages),
+              fmtBytes(c.bytes),
+            ]),
+        ),
         ...(s.temp_inboxes.active_list.length
-          ? [table(['Address', 'Created', 'Expires', 'Messages', 'Actions'], s.temp_inboxes.active_list.map((t) => [
-            t.address, fmtDate(t.created_at), fmtDate(t.expires_at), String(t.message_count),
-            btn('btn btn-ghost btn-sm', 'Delete', undefined, { onclick: () => void adminAction(
-              [`Delete ${t.address}?`, 'The address stops working right away and its messages will be deleted. You cannot undo this.', 'Delete address'],
-              `/api/v1/admin/temp-inboxes/${t.id}/delete`, `${t.address} deleted`) }),
-          ]))]
-          : [h('p', { className: 'muted' }, 'No active temp inboxes right now.')])),
-      section('Audit trail', 'Who did what, when. Logins, sends, admin actions, key and mailbox changes. Reads are never recorded, and rows are kept forever.',
-        auditFilters, auditWrap))
+          ? [
+              table(
+                ['Address', 'Created', 'Expires', 'Messages', 'Actions'],
+                s.temp_inboxes.active_list.map((t) => [
+                  t.address,
+                  fmtDate(t.created_at),
+                  fmtDate(t.expires_at),
+                  String(t.message_count),
+                  btn('btn btn-ghost btn-sm', 'Delete', undefined, {
+                    onclick: () =>
+                      void adminAction(
+                        [
+                          `Delete ${t.address}?`,
+                          'The address stops working right away and its messages will be deleted. You cannot undo this.',
+                          'Delete address',
+                        ],
+                        `/api/v1/admin/temp-inboxes/${t.id}/delete`,
+                        `${t.address} deleted`,
+                      ),
+                  }),
+                ]),
+              ),
+            ]
+          : [
+              h(
+                'p',
+                { className: 'muted' },
+                'No active temp inboxes right now.',
+              ),
+            ]),
+      ),
+      section(
+        'Audit trail',
+        'Who did what, when. Logins, sends, admin actions, key and mailbox changes. Reads are never recorded, and rows are kept forever.',
+        auditFilters,
+        auditWrap,
+      ),
+    )
     void loadAudit()
-
   } catch (err) {
-    if ((err as HttpError).status === 401) { account = null; return renderLogin() }
+    if ((err as HttpError).status === 401) {
+      account = null
+      return renderLogin()
+    }
     if ((err as HttpError).status === 403) {
-      body.replaceChildren(title, h('p', { className: 'muted' }, 'This page is only for the company owner and admins. Your role does not allow it.'))
+      body.replaceChildren(
+        title,
+        h(
+          'p',
+          { className: 'muted' },
+          'This page is only for the company owner and admins. Your role does not allow it.',
+        ),
+      )
       return
     }
     // While a People search is active the error state must offer
     // Clear search: plain retry would resend the same query and
     // lock the dashboard on the same failure.
-    body.replaceChildren(title, peopleSearch
-      ? peopleSearchError(
-        () => { peopleSearch = ''; peopleOffset = 0; void renderAdmin() },
-        () => { void renderAdmin() })
-      : errorState('Could not load the dashboard. Try again.', () => { void renderAdmin() }))
+    body.replaceChildren(
+      title,
+      peopleSearch
+        ? peopleSearchError(
+            () => {
+              peopleSearch = ''
+              peopleOffset = 0
+              void renderAdmin()
+            },
+            () => {
+              void renderAdmin()
+            },
+          )
+        : errorState('Could not load the dashboard. Try again.', () => {
+            void renderAdmin()
+          }),
+    )
   }
 }
 
@@ -4672,7 +9817,10 @@ function route() {
   const r = location.hash.replace(/^#/, '') || '/'
   if (r === '/temp') {
     const saved = savedTemp()
-    if (saved) { renderTempInbox(saved).catch(() => {}); return }
+    if (saved) {
+      renderTempInbox(saved).catch(() => {})
+      return
+    }
     return renderTempStart()
   }
   if (r.startsWith('/invite') || r.startsWith('/reset-password')) {
@@ -4686,21 +9834,50 @@ function route() {
   try {
     if (r === '/') view = { kind: 'role', role: 'inbox' }
     else if (r === '/starred') view = { kind: 'starred' }
-    else if (r.startsWith('/folder/')) view = { kind: 'folder', id: decodeURIComponent(r.slice(8)) }
-    else if (r.startsWith('/label/')) view = { kind: 'label', name: decodeURIComponent(r.slice(7)) }
+    else if (r.startsWith('/folder/'))
+      view = { kind: 'folder', id: decodeURIComponent(r.slice(8)) }
+    else if (r.startsWith('/label/'))
+      view = { kind: 'label', name: decodeURIComponent(r.slice(7)) }
     else {
       const role = FOLDERS.find((f) => `/${f.role}` === r)?.role
       if (role) view = { kind: 'role', role }
     }
-  } catch { /* malformed escape in the hash */ }
-  const page = r === '/organize' ? renderOrganize() : r === '/dmarc' ? renderDmarc() : r === '/admin' ? renderAdmin() : view ? renderMailbox(view) : undefined
+  } catch {
+    /* malformed escape in the hash */
+  }
+  const page =
+    r === '/organize'
+      ? renderOrganize()
+      : r === '/dmarc'
+        ? renderDmarc()
+        : r === '/admin'
+          ? renderAdmin()
+          : view
+            ? renderMailbox(view)
+            : undefined
   if (!page) return renderNotFound()
   page.catch((err) => {
-    if ((err as HttpError).status === 401) { account = null; return renderLogin() }
-    setPage({ title: 'Unavailable', description: 'IRIS is temporarily unavailable.', noindex: true })
-    simplePage('auth-main', h('section', { className: 'auth-card center' },
-      h('h1', {}, 'IRIS is unavailable.'),
-      errorState(errorText[(err as HttpError).code] ?? 'The service did not respond.', route)))
+    if ((err as HttpError).status === 401) {
+      account = null
+      return renderLogin()
+    }
+    setPage({
+      title: 'Unavailable',
+      description: 'IRIS is temporarily unavailable.',
+      noindex: true,
+    })
+    simplePage(
+      'auth-main',
+      h(
+        'section',
+        { className: 'auth-card center' },
+        h('h1', {}, 'IRIS is unavailable.'),
+        errorState(
+          errorText[(err as HttpError).code] ?? 'The service did not respond.',
+          route,
+        ),
+      ),
+    )
   })
 }
 window.addEventListener('hashchange', route)
