@@ -1,0 +1,40 @@
+# APP-MAP — IRIS
+
+Dibuat: 19 Desember 2026
+Checkout: `~/workspace/iris75-014-fix`
+Checkout git paling baru dari kandidat (commit 2 Desember 2026); lebih tua dari pilot live Desember, jadi layar baru sesudah tanggal itu belum tentu ada di sini. Web adalah SPA hash-route satu file; semua layar di bawah pemiliknya sama, dibedakan nama fungsi render. Shell/nav: `mobileNav` dan `mailShell` di file yang sama.
+
+| Layar/Route | Seksi/tombol utama | File pemilik |
+|---|---|---|
+| Login (401 / belum masuk) | Sign in, `renderLogin` | `apps/web/src/main.ts` |
+| `#/` Inbox, `#/sent`, `#/drafts`, `#/archive`, `#/trash` | Daftar/thread pesan, cari, reader, toolbar (star/move/label), composer New message/reply/forward, `renderMailbox` | `apps/web/src/main.ts` |
+| `#/starred`, `#/folder/:id`, `#/label/:name` | View starred/folder kustom/label, `renderMailbox` | `apps/web/src/main.ts` |
+| `#/organize` Organize | Aliases, Catch-all, Signature, Folders, Labels, Filters, Contacts, `renderOrganize` | `apps/web/src/main.ts` |
+| `#/dmarc` DMARC reports | Totals, By domain, Worst offenders, `renderDmarc` | `apps/web/src/main.ts` |
+| `#/temp` Temporary inbox | Get a disposable address, daftar/reader pesan temp, expired/deleted, `renderTempStart`/`renderTempInbox` | `apps/web/src/main.ts` |
+| `#/admin` Admin | Users, Quotas, Delivery, Temp inboxes, Audit trail, integration apps/keys, `renderAdmin` | `apps/web/src/main.ts` |
+| `#/docs/integrations` | Dokumen integrasi, `renderIntegrationDocs` | `apps/web/src/main.ts` |
+| `#/signed-out` | You're signed out, `renderSignedOut` | `apps/web/src/main.ts` |
+| Route tak dikenal | This message got lost, `renderNotFound` | `apps/web/src/main.ts` |
+| `/privacy/` | Halaman privasi statis | `apps/web/privacy/index.html` |
+| `/terms/` | Halaman syarat statis | `apps/web/terms/index.html` |
+
+Gaya: `apps/web/src/styles.css`. Entrypoint web: `apps/web/index.html`.
+
+## Backend/API (ringkas; daftar route lengkap di `apps/api/src/main.rs`)
+
+| Route API | File pemilik |
+|---|---|
+| `/health`, `/ready`, `/heartbeat`, `/auth/csrf`, `/auth/login`, `/auth/logout`, `/api/v1/session`, `/api/v1/mailboxes`, daftar/detail/thread pesan, events, raw, html-body-token, attachments | `apps/api/src/main.rs` |
+| `/api/v1/mailboxes/:id/send`, drafts, seen, move, delete pesan, folders (list), signature, pending-sends | `apps/api/src/compose.rs` |
+| Folders/labels/star/label pesan, `/api/v1/mailboxes/:id/folders*`, `labels*` | `apps/api/src/organize.rs` |
+| `/api/v1/mailboxes/:id/filters*` | `apps/api/src/filters.rs` |
+| `/api/v1/contacts*` | `apps/api/src/contacts.rs` |
+| `/api/v1/aliases*`, `/api/v1/domains*`, catch-all | `apps/api/src/aliases.rs` |
+| `/api/v1/mailboxes/link`, unlock, unlink | `apps/api/src/linked_mailboxes.rs` |
+| `/api/v1/mailboxes/:id/dmarc/*` | `apps/api/src/dmarc.rs` |
+| `/api/v1/temp-inboxes*` | `apps/api/src/temp.rs` |
+| `/api/v1/admin/*` | `apps/api/src/admin.rs` |
+| `/api/v1/integrations/email*` | `apps/api/src/transactional_email.rs` |
+
+Aturan: agent yang mengubah UI wajib memperbarui peta ini di perubahan yang sama.
