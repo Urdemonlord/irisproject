@@ -53,8 +53,14 @@ A template renders as plain text:
 ```
 
 The subject comes from the template. There is no HTML body and no
-custom subject: the template fixes the wording, the caller only
-supplies the link.
+custom subject: the template fixes the wording, the caller supplies
+the link and, for templates that opt in, a plain-text body. A
+template opts in by putting the marker `{{body}}` in its intro or
+closing (or both). At send time every marker in the intro and
+closing is replaced with the caller's `body_text` (see section 3).
+The subject is never substituted. If the caller omits `body_text`,
+the marker renders as empty text, so the marker itself never
+reaches a recipient.
 
 ## 2. Create an API key
 
@@ -144,6 +150,7 @@ Request body (unknown fields are rejected):
 | `template_id` | Must be a template the app owns. |
 | `recipient` | Must be a valid email address. |
 | `action_url` | Must be `https` on the app's registered host, port 443, with no userinfo. Any other host, scheme, port, or embedded credentials are rejected. |
+| `body_text` | Optional plain text, at most 6000 characters, with no control characters except newline and tab. It replaces every `{{body}}` marker in the template intro and closing. Sending `body_text` for a template whose intro and closing have no marker is rejected with 400 `invalid_request`, so caller text is never silently dropped. |
 
 ### Idempotency
 
@@ -165,7 +172,7 @@ The body is always `{"request_id": "<id>", "status": "<status>"}`.
 | 429 | `daily_limit_reached`. The key hit its daily send limit. |
 | 503 | `delivery_disabled`. Integration email is off, no relay is configured, or the sender address is invalid. |
 | 503 | `unknown`. The relay answered in a way that proves nothing about delivery. Check the status endpoint. |
-| 400 | `invalid_request` (bad recipient, action URL, or template) or `invalid_idempotency_key`. |
+| 400 | `invalid_request` (bad recipient, action URL, or template, or `body_text` the template does not accept or that breaks the `body_text` rules) or `invalid_idempotency_key`. |
 | 401 | `unauthorized`. Missing or wrong key, or an expired or revoked key. |
 | 403 | `forbidden`. The key does not hold the scope for this template. |
 
