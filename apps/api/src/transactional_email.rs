@@ -74,9 +74,12 @@ pub(crate) fn action_url_allowed(
 /// caller-supplied `body_text`. The subject is never substituted:
 /// it stays a fixed template header.
 pub(crate) const BODY_MARKER: &str = "{{body}}";
-/// Longest caller-supplied `body_text`, in chars. The whole request
-/// body is separately capped at 8 KiB by the route body limit.
+/// Longest caller-supplied `body_text`, in chars. The route body
+/// limit is sized so this cap is reachable for multibyte text.
 pub(crate) const MAX_BODY_TEXT_CHARS: usize = 6000;
+/// Longest rendered intro plus closing, in chars. A template with
+/// many markers must not multiply one body_text without bound.
+pub(crate) const MAX_RENDERED_CHARS: usize = 24_000;
 
 pub(crate) fn render_message(
     app: &crate::integration_apps::IntegrationApp,
@@ -113,6 +116,9 @@ pub(crate) fn render_message(
     let body_text = body_text.unwrap_or("");
     let intro = template.intro.replace(BODY_MARKER, body_text);
     let closing = template.closing.replace(BODY_MARKER, body_text);
+    if intro.chars().count() + closing.chars().count() > MAX_RENDERED_CHARS {
+        return Err("rendered message too large");
+    }
     Ok(iris_mail::Compose {
         to: vec![recipient.to_string()],
         subject: template.subject.to_string(),
@@ -364,6 +370,20 @@ mod tests {
             assert!(render(bad).is_err(), "must reject control char in {bad:?}");
         }
         assert!(render("a\nb\tc").is_ok());
+    }
+
+    #[test]
+    fn rendered_size_is_capped_across_markers() {
+        let app = marker_app("Notice", "{{body}}{{body}}{{body}}{{body}}{{body}}", "Bye.");
+        let body = "a".repeat(MAX_BODY_TEXT_CHARS);
+        assert!(render_message(
+            &app,
+            "notice.body",
+            "user@example.test",
+            "https://alpha.example.com/verify?token=<redacted>",
+            Some(&body),
+        )
+        .is_err());
     }
 
     #[test]
