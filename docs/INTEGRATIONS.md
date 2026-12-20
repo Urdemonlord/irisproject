@@ -150,7 +150,7 @@ Request body (unknown fields are rejected):
 | `template_id` | Must be a template the app owns. |
 | `recipient` | Must be a valid email address. |
 | `action_url` | Must be `https` on the app's registered host, port 443, with no userinfo. Any other host, scheme, port, or embedded credentials are rejected. |
-| `body_text` | Optional plain text, at most 6000 characters, with no control characters except newline and tab. It replaces every `{{body}}` marker in the template intro and closing. Sending `body_text` for a template whose intro and closing have no marker is rejected with 400 `invalid_request`, so caller text is never silently dropped. |
+| `body_text` | Optional plain text, at most 6000 characters (the rendered intro plus closing is capped at 24000 characters), with no control characters except newline and tab. It replaces every `{{body}}` marker in the template intro and closing. Sending `body_text` for a template whose intro and closing have no marker is rejected with 400 `invalid_request`, so caller text is never silently dropped. |
 
 ### Idempotency
 
