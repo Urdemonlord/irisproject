@@ -70,11 +70,20 @@ pub(crate) fn action_url_allowed(
         && url.password().is_none()
 }
 
+/// Marker a template intro or closing may carry to opt in to a
+/// caller-supplied `body_text`. The subject is never substituted:
+/// it stays a fixed template header.
+pub(crate) const BODY_MARKER: &str = "{{body}}";
+/// Longest caller-supplied `body_text`, in chars. The whole request
+/// body is separately capped at 8 KiB by the route body limit.
+pub(crate) const MAX_BODY_TEXT_CHARS: usize = 6000;
+
 pub(crate) fn render_message(
     app: &crate::integration_apps::IntegrationApp,
     template_id: &str,
     recipient: &str,
     action_url: &str,
+    body_text: Option<&str>,
 ) -> Result<iris_mail::Compose, &'static str> {
     if !crate::email_address::valid_email_address(recipient) || !action_url_allowed(app, action_url)
     {
@@ -83,10 +92,31 @@ pub(crate) fn render_message(
     let Some(template) = app.template(template_id) else {
         return Err("unknown template");
     };
+    if let Some(body_text) = body_text {
+        if body_text.chars().count() > MAX_BODY_TEXT_CHARS
+            || body_text
+                .chars()
+                .any(|c| c.is_control() && c != '\n' && c != '\t')
+        {
+            return Err("invalid body_text");
+        }
+    }
+    let has_marker = template.intro.contains(BODY_MARKER) || template.closing.contains(BODY_MARKER);
+    if body_text.is_some() && !has_marker {
+        // The template did not opt in to caller text. Reject instead
+        // of silently dropping it, so a caller never believes text
+        // was sent when it was not.
+        return Err("body_text not accepted by template");
+    }
+    // No body_text renders the marker empty, so the placeholder
+    // itself never reaches a recipient.
+    let body_text = body_text.unwrap_or("");
+    let intro = template.intro.replace(BODY_MARKER, body_text);
+    let closing = template.closing.replace(BODY_MARKER, body_text);
     Ok(iris_mail::Compose {
         to: vec![recipient.to_string()],
         subject: template.subject.to_string(),
-        text: format!("{}\n\n{action_url}\n\n{}", template.intro, template.closing),
+        text: format!("{intro}\n\n{action_url}\n\n{closing}"),
         ..Default::default()
     })
 }
@@ -97,6 +127,11 @@ pub(crate) struct SendEmailBody {
     pub(crate) template_id: String,
     pub(crate) recipient: String,
     pub(crate) action_url: String,
+    /// Optional plain text for templates whose intro or closing
+    /// carries the `{{body}}` marker. Skipped when absent, so the
+    /// idempotency request hash of a body without it is unchanged.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) body_text: Option<String>,
 }
 
 pub(crate) fn send_response(
@@ -208,6 +243,7 @@ mod tests {
             "auth.verify",
             "user@example.test",
             "https://alpha.example.com/verify?token=abc",
+            None,
         )
         .expect("registered template should render");
         assert_eq!(message.to, ["user@example.test"]);
@@ -221,8 +257,146 @@ mod tests {
             "auth.login_link",
             "user@example.test",
             "https://alpha.example.com/verify?token=abc",
+            None,
         )
         .is_err());
+    }
+
+    fn marker_app(
+        subject: &str,
+        intro: &str,
+        closing: &str,
+    ) -> crate::integration_apps::IntegrationApp {
+        crate::integration_apps::IntegrationApp {
+            id: "alpha".into(),
+            host: "alpha.example.com".into(),
+            templates: vec![crate::integration_apps::Template {
+                id: "notice.body".into(),
+                subject: subject.into(),
+                intro: intro.into(),
+                closing: closing.into(),
+            }],
+        }
+    }
+
+    #[test]
+    fn body_text_replaces_marker_in_intro_and_closing_only() {
+        let app = marker_app(
+            "Notice {{body}}",
+            "Hello.\n\n{{body}}",
+            "Again: {{body}}\n\nBye.",
+        );
+        let message = render_message(
+            &app,
+            "notice.body",
+            "user@example.test",
+            "https://alpha.example.com/verify?token=abc",
+            Some("Line one.\n\tLine two."),
+        )
+        .expect("marker template should render body_text");
+        // Subject is a fixed header: never substituted.
+        assert_eq!(message.subject, "Notice {{body}}");
+        assert_eq!(
+            message.text,
+            "Hello.\n\nLine one.\n\tLine two.\n\nhttps://alpha.example.com/verify?token=abc\n\nAgain: Line one.\n\tLine two.\n\nBye."
+        );
+    }
+
+    #[test]
+    fn body_text_is_rejected_when_template_has_no_marker() {
+        let apps = crate::integration_apps::default_registry();
+        let alpha = crate::integration_apps::app(&apps, "alpha").unwrap();
+        assert!(render_message(
+            &alpha,
+            "auth.verify",
+            "user@example.test",
+            "https://alpha.example.com/verify?token=abc",
+            Some("caller text"),
+        )
+        .is_err());
+        // A marker in the subject alone does not opt in.
+        let app = marker_app("Notice {{body}}", "Hello.", "Bye.");
+        assert!(render_message(
+            &app,
+            "notice.body",
+            "user@example.test",
+            "https://alpha.example.com/verify?token=abc",
+            Some("caller text"),
+        )
+        .is_err());
+    }
+
+    #[test]
+    fn marker_renders_empty_when_body_text_is_omitted() {
+        let app = marker_app("Notice", "Hello.\n\n{{body}}", "Bye.");
+        let message = render_message(
+            &app,
+            "notice.body",
+            "user@example.test",
+            "https://alpha.example.com/verify?token=abc",
+            None,
+        )
+        .expect("marker template should render without body_text");
+        assert!(!message.text.contains(BODY_MARKER));
+        assert_eq!(
+            message.text,
+            "Hello.\n\n\n\nhttps://alpha.example.com/verify?token=abc\n\nBye."
+        );
+    }
+
+    #[test]
+    fn body_text_length_and_control_chars_are_validated() {
+        let app = marker_app("Notice", "{{body}}", "Bye.");
+        let render = |body: &str| {
+            render_message(
+                &app,
+                "notice.body",
+                "user@example.test",
+                "https://alpha.example.com/verify?token=abc",
+                Some(body),
+            )
+        };
+        assert!(render(&"a".repeat(MAX_BODY_TEXT_CHARS)).is_ok());
+        assert!(render(&"a".repeat(MAX_BODY_TEXT_CHARS + 1)).is_err());
+        // Chars, not bytes: multibyte text counts once per char.
+        assert!(render(&"é".repeat(MAX_BODY_TEXT_CHARS)).is_ok());
+        for bad in ["a\0b", "a\rb", "a\u{1b}b", "a\u{7f}b"] {
+            assert!(render(bad).is_err(), "must reject control char in {bad:?}");
+        }
+        assert!(render("a\nb\tc").is_ok());
+    }
+
+    #[test]
+    fn send_body_body_text_is_optional_and_skipped_when_absent() {
+        let without: SendEmailBody = serde_json::from_value(json!({
+            "template_id": "auth.verify",
+            "recipient": "user@example.test",
+            "action_url": "https://alpha.example.com/verify?token=abc",
+        }))
+        .expect("body without body_text should parse");
+        assert_eq!(without.body_text, None);
+        // Skipped on serialize, so the idempotency hash of an
+        // existing request body does not change.
+        assert_eq!(
+            serde_json::to_value(&without).unwrap(),
+            json!({
+                "template_id": "auth.verify",
+                "recipient": "user@example.test",
+                "action_url": "https://alpha.example.com/verify?token=abc",
+            })
+        );
+        let with: SendEmailBody = serde_json::from_value(json!({
+            "template_id": "notice.body",
+            "recipient": "user@example.test",
+            "action_url": "https://alpha.example.com/verify?token=abc",
+            "body_text": "hello",
+        }))
+        .expect("body with body_text should parse");
+        assert_eq!(with.body_text.as_deref(), Some("hello"));
+        assert_eq!(
+            serde_json::to_value(&with).unwrap()["body_text"],
+            json!("hello")
+        );
     }
 
     #[test]
@@ -253,6 +427,7 @@ mod tests {
             "auth.verify",
             "user@example.test\r\nBcc: attacker@example.test",
             "https://alpha.example.com/verify?token=abc",
+            None,
         )
         .is_err());
     }
@@ -491,6 +666,7 @@ mod tests {
             template_id: "auth.verify".into(),
             recipient: "user@example.test".into(),
             action_url: "https://alpha.example.com/verify?token=abc".into(),
+            body_text: None,
         }
     }
 
@@ -644,6 +820,7 @@ mod tests {
             template_id: "auth.verify".into(),
             recipient: "user@example.test".into(),
             action_url: "https://dbapp.example.com/verify?token=abc".into(),
+            body_text: None,
         };
         let resp = send(State(state.clone()), headers, Json(body))
             .await
@@ -674,6 +851,7 @@ mod tests {
             template_id: "auth.verify".into(),
             recipient: "user@example.test".into(),
             action_url: "https://alpha.example.com/verify?token=abc".into(),
+            body_text: None,
         };
         let err = send(
             State(state.clone()),

@@ -2414,6 +2414,7 @@ mod password_reset_webhook_tests {
                 template_id: "auth.verify".into(),
                 recipient: "user@example.test".into(),
                 action_url: "https://alpha.example.com/verify?token=opaque".into(),
+                body_text: None,
             }),
         )
         .await
@@ -2697,6 +2698,7 @@ mod password_reset_webhook_tests {
             template_id: "auth.verify".into(),
             recipient: "user@example.test".into(),
             action_url: "https://alpha.example.com/verify?token=opaque".into(),
+            body_text: None,
         };
         let first = transactional_email::send(State(app.clone()), headers.clone(), Json(body()))
             .await
@@ -2737,6 +2739,7 @@ mod password_reset_webhook_tests {
                 template_id: "auth.verify".into(),
                 recipient: "different@example.test".into(),
                 action_url: "https://alpha.example.com/verify?token=opaque".into(),
+                body_text: None,
             }),
         )
         .await
@@ -2798,6 +2801,7 @@ mod password_reset_webhook_tests {
             template_id: "auth.verify".into(),
             recipient: "user@example.test".into(),
             action_url: "https://alpha.example.com/verify?token=opaque".into(),
+            body_text: None,
         };
 
         let first = transactional_email::send(State(app.clone()), headers.clone(), Json(body()))
@@ -2902,6 +2906,7 @@ mod password_reset_webhook_tests {
             template_id: "auth.verify".into(),
             recipient: "user@example.test".into(),
             action_url: "https://alpha.example.com/verify?token=abc".into(),
+            body_text: None,
         };
 
         headers.insert("idempotency-key", "quota-free-first".parse().unwrap());
@@ -2988,6 +2993,7 @@ mod password_reset_webhook_tests {
                 template_id: "auth.verify".into(),
                 recipient: "user@example.test".into(),
                 action_url: "https://alpha.example.com/verify?token=abc".into(),
+                body_text: None,
             }),
         )
         .await

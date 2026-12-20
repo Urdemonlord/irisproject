@@ -2144,6 +2144,7 @@ pub(crate) async fn send_transactional_email(
             &body.template_id,
             &body.recipient,
             &body.action_url,
+            body.body_text.as_deref(),
         )
     }
     .map_err(|_| ApiError(StatusCode::BAD_REQUEST, "invalid_request"))?;
