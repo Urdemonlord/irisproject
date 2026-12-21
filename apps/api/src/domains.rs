@@ -677,13 +677,14 @@ fn record_matches(kind: &str, expected: &str, found: &str) -> bool {
             // Any mechanism carrying a /0 prefix, ip4, ip6, a,
             // mx, with or without a host part, in any zero
             // spelling, authorizes every sender.
-            mech.rsplit_once('/').is_some_and(|(head, prefix)| {
-                !head.is_empty()
-                    && prefix.parse::<u32>() == Ok(0)
-                    && ["ip4", "ip6", "a", "mx"]
-                        .iter()
-                        .any(|name| head == *name || head.starts_with(&format!("{name}:")))
-            })
+            // Dual-cidr forms carry two prefixes, a/24/0. Any
+            // zero prefix segment opens that address family.
+            let mut segments = mech.split('/');
+            let head = segments.next().unwrap_or("");
+            ["ip4", "ip6", "a", "mx"]
+                .iter()
+                .any(|name| head == *name || head.starts_with(&format!("{name}:")))
+                && segments.any(|prefix| prefix.parse::<u32>() == Ok(0))
         };
         let clean_all = got[..got.len().saturating_sub(1)]
             .iter()
