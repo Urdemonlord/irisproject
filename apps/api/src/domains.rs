@@ -569,6 +569,7 @@ fn parse_doh_answer(body: &serde_json::Value, record_type: &str) -> Result<Vec<S
     // type count (a CNAME hop must not pose as the record).
     let wanted = match record_type {
         "A" => 1,
+        "AAAA" => 28,
         "MX" => 15,
         "TXT" => 16,
         "PTR" => 12,
@@ -665,8 +666,23 @@ fn record_matches(kind: &str, expected: &str, found: &str) -> bool {
         };
         let want = tokens(expected);
         let got = tokens(found);
+        // No all mechanism anywhere except the final -all:
+        // v=spf1 mx +all -all authorizes every sender, because
+        // evaluation stops at the first matching mechanism.
+        // Open nets in any spelling: strip the qualifier, then
+        // an ip4/ip6 mechanism with prefix length 0 matches
+        // every sender, same as +all.
+        let open_net = |t: &str| {
+            let mech = t.trim_start_matches(['+', '-', '~', '?']);
+            (mech.starts_with("ip4:") || mech.starts_with("ip6:"))
+                && mech.rsplit('/').next() == Some("0")
+        };
+        let clean_all = got[..got.len().saturating_sub(1)]
+            .iter()
+            .all(|t| !matches!(t.as_str(), "all" | "-all" | "~all" | "?all") && !open_net(t));
         return got.first().map(String::as_str) == Some("v=spf1")
             && got.last().map(String::as_str) == Some("-all")
+            && clean_all
             && want
                 .iter()
                 .filter(|t| *t != "v=spf1" && *t != "-all")
@@ -756,23 +772,61 @@ pub(crate) async fn check_records(
                     .iter()
                     .any(|f| record_matches(&record.kind, &record.value, f));
                 // MX through an alias host: another name for the
-                // same server (same A records) delivers mail to
-                // the same place. Exact-name equality would call
-                // a working setup wrong.
-                if !matches && record.kind == "mx" {
+                // same server delivers mail to the same place.
+                // Every published MX host must resolve only to
+                // the expected server addresses, A and AAAA, or
+                // mail can land on a server IRIS does not run.
+                // A resolver failure here is error, never wrong.
+                let mut alias_error = false;
+                if record.kind == "mx" {
                     if let Some(want_host) = record.value.split_whitespace().last() {
                         let want_host = want_host.trim_end_matches('.');
-                        if let Ok(want_ips) = resolver.query(want_host, "A").await {
+                        let mut want_ips: Vec<String> = Vec::new();
+                        for ty in ["A", "AAAA"] {
+                            match resolver.query(want_host, ty).await {
+                                Ok(ips) => want_ips.extend(ips),
+                                Err(_) => alias_error = true,
+                            }
+                        }
+                        if found.len() > 8 {
+                            // Bound resolver work per check.
+                            alias_error = true;
+                        }
+                        if want_ips.is_empty() && !alias_error {
+                            // Expected host publishes no address:
+                            // mail cannot land there, never ok.
+                            matches = false;
+                        }
+                        if !alias_error && !want_ips.is_empty() && !found.is_empty() {
+                            let mut all_alias = true;
                             for f in &found {
-                                if let Some(host) = f.split_whitespace().last() {
-                                    let host = host.trim_end_matches('.');
-                                    if let Ok(ips) = resolver.query(host, "A").await {
-                                        if ips.iter().any(|ip| want_ips.contains(ip)) {
-                                            matches = true;
-                                        }
+                                let Some(host) = f.split_whitespace().last() else {
+                                    all_alias = false;
+                                    continue;
+                                };
+                                let host = host.trim_end_matches('.');
+                                let mut ips: Vec<String> = Vec::new();
+                                for ty in ["A", "AAAA"] {
+                                    match resolver.query(host, ty).await {
+                                        Ok(found_ips) => ips.extend(found_ips),
+                                        Err(_) => alias_error = true,
                                     }
                                 }
+                                let parse = |v: &Vec<String>| {
+                                    v.iter()
+                                        .filter_map(|ip| ip.parse::<std::net::IpAddr>().ok())
+                                        .collect::<Vec<_>>()
+                                };
+                                let want_parsed = parse(&want_ips);
+                                let ips_parsed = parse(&ips);
+                                if ips_parsed.is_empty()
+                                    || ips_parsed.len() != ips.len()
+                                    || !ips_parsed.iter().all(|ip| want_parsed.contains(ip))
+                                {
+                                    all_alias = false;
+                                }
                             }
+                            matches = all_alias && !alias_error;
                         }
                     }
                 }
@@ -794,6 +848,8 @@ pub(crate) async fn check_records(
                     // Info only: presence is the check. IRIS
                     // does not judge the issuer list.
                     ("ok", found)
+                } else if alias_error {
+                    ("error", found)
                 } else if matches && !duplicates {
                     ("ok", found)
                 } else {
@@ -1307,6 +1363,31 @@ _dmarc IN TXT \"v=DMARC1; p=reject\"
             "v=spf1 include:x -all"
         ));
         assert!(!record_matches("spf", "v=spf1 mx -all", "v=spf1 mx ~all"));
+        assert!(!record_matches(
+            "spf",
+            "v=spf1 mx -all",
+            "v=spf1 mx +all -all"
+        ));
+        assert!(!record_matches(
+            "spf",
+            "v=spf1 mx -all",
+            "v=spf1 mx ip4:0.0.0.0/0 -all"
+        ));
+        assert!(!record_matches(
+            "spf",
+            "v=spf1 mx -all",
+            "v=spf1 mx ip6::/0 -all"
+        ));
+        assert!(!record_matches(
+            "spf",
+            "v=spf1 mx -all",
+            "v=spf1 mx ~ip4:0.0.0.0/0 -all"
+        ));
+        assert!(!record_matches(
+            "spf",
+            "v=spf1 mx -all",
+            "v=spf1 mx ip6:0:0:0:0:0:0:0:0/0 -all"
+        ));
         // DMARC monitoring policy is valid, missing policy is not.
         assert!(record_matches(
             "dmarc",
@@ -1474,6 +1555,92 @@ _dmarc IN TXT \"v=DMARC1; p=reject\"
         assert_eq!(status("ptr", "mail.company.id"), "ok");
         let dmarc = checks.iter().find(|c| c.record.kind == "dmarc").unwrap();
         assert_eq!(dmarc.found.len(), 1);
+    }
+
+    #[tokio::test]
+    async fn mx_alias_same_ips_ok_extra_mx_and_resolver_error_not() {
+        let mx_status = |answers: HashMap<(String, String), Result<Vec<String>, String>>| async move {
+            let expected = parse_zone_file(ZONE, "company.id");
+            let resolver = FakeResolver { answers };
+            check_records(&resolver, &expected)
+                .await
+                .iter()
+                .find(|c| c.record.kind == "mx")
+                .unwrap()
+                .status
+                .clone()
+        };
+        // Alias host, same A and AAAA as mail.company.id: ok.
+        let mut answers = fake_answers();
+        answers.insert(
+            ("company.id".into(), "MX".into()),
+            Ok(vec!["10 mx.company.id.".into()]),
+        );
+        answers.insert(
+            ("mx.company.id".into(), "A".into()),
+            Ok(vec!["203.0.113.10".into()]),
+        );
+        answers.insert(
+            ("mail.company.id".into(), "AAAA".into()),
+            Ok(vec!["2001:db8::10".into()]),
+        );
+        answers.insert(
+            ("mx.company.id".into(), "AAAA".into()),
+            Ok(vec!["2001:db8::10".into()]),
+        );
+        assert_eq!(mx_status(answers).await, "ok");
+        // Extra MX pointing elsewhere: wrong, mail can land there.
+        let mut answers = fake_answers();
+        answers.insert(
+            ("company.id".into(), "MX".into()),
+            Ok(vec!["10 mx.company.id.".into(), "20 other.example.".into()]),
+        );
+        answers.insert(
+            ("mx.company.id".into(), "A".into()),
+            Ok(vec!["203.0.113.10".into()]),
+        );
+        answers.insert(
+            ("other.example".into(), "A".into()),
+            Ok(vec!["198.51.100.9".into()]),
+        );
+        assert_eq!(mx_status(answers).await, "wrong");
+        // Exact MX plus an extra host elsewhere: wrong.
+        let mut answers = fake_answers();
+        answers.insert(
+            ("company.id".into(), "MX".into()),
+            Ok(vec![
+                "10 mail.company.id.".into(),
+                "20 other.example.".into(),
+            ]),
+        );
+        answers.insert(
+            ("other.example".into(), "A".into()),
+            Ok(vec!["198.51.100.9".into()]),
+        );
+        assert_eq!(mx_status(answers).await, "wrong");
+        // Exact MX plus extra host, resolver fails: error wins.
+        let mut answers = fake_answers();
+        answers.insert(
+            ("company.id".into(), "MX".into()),
+            Ok(vec![
+                "10 mail.company.id.".into(),
+                "20 other.example.".into(),
+            ]),
+        );
+        answers.insert(("other.example".into(), "A".into()), Err("timeout".into()));
+        assert_eq!(mx_status(answers).await, "error");
+        // Expected host with no address at all: wrong, never ok.
+        let mut answers = fake_answers();
+        answers.remove(&("mail.company.id".into(), "A".into()));
+        assert_eq!(mx_status(answers).await, "wrong");
+        // Resolver failure while checking the alias: error.
+        let mut answers = fake_answers();
+        answers.insert(
+            ("company.id".into(), "MX".into()),
+            Ok(vec!["10 mx.company.id.".into()]),
+        );
+        answers.insert(("mx.company.id".into(), "A".into()), Err("timeout".into()));
+        assert_eq!(mx_status(answers).await, "error");
     }
 
     #[test]
