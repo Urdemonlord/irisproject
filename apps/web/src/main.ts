@@ -836,14 +836,40 @@ async function messageBody(m: Detail, mintUrl?: HtmlBodyMinter) {
     // inline styles, and dropping it would break rendering of most HTML
     // messages. frame-ancestors/sandbox cannot be set via <meta>.
     const csp = `<meta http-equiv="Content-Security-Policy" content="default-src 'none'; script-src 'none'; object-src 'none'; media-src 'none'; font-src 'none'; connect-src 'none'; worker-src 'none'; manifest-src 'none'; frame-src 'none'; base-uri 'none'; form-action 'none'; style-src 'unsafe-inline'; img-src data: cid:${allowRemote ? ' https:' : ''}">`
+    // Email HTML is authored for a 600px desktop column. Without a
+    // viewport it renders at that width inside a phone frame: huge
+    // type, right edge cut off, sideways scroll. Inject a viewport
+    // and a fit stylesheet ahead of the message markup. Links open
+    // in a new tab; the frame itself never navigates.
+    const fit =
+      '<meta name="viewport" content="width=device-width, initial-scale=1">' +
+      '<base target="_blank">' +
+      '<style>html,body{margin:0;padding:0}body{overflow-wrap:break-word}' +
+      'img,table,div,p{max-width:100%!important}img{height:auto!important}' +
+      'table{width:auto!important}pre{white-space:pre-wrap;overflow-wrap:anywhere}</style>'
     const f = h('iframe', {
       className: 'mail-frame',
       title: 'Message body',
-      srcdoc: csp + m.html_body,
+      srcdoc: csp + fit + m.html_body,
       loading: 'lazy',
     })
-    f.setAttribute('sandbox', '')
+    // allow-same-origin without allow-scripts lets the parent measure
+    // content height, so the page scrolls once instead of a nested
+    // frame scroll. Scripts stay off, so the frame cannot act.
+    f.setAttribute(
+      'sandbox',
+      'allow-same-origin allow-popups allow-popups-to-escape-sandbox',
+    )
     f.setAttribute('referrerpolicy', 'no-referrer')
+    f.onload = () => {
+      const doc = f.contentDocument
+      if (!doc?.body) return
+      const fitHeight = () => {
+        f.style.height = `${doc.documentElement.scrollHeight}px`
+      }
+      fitHeight()
+      new ResizeObserver(fitHeight).observe(doc.body)
+    }
     return f
   }
   // Separate-origin mode: the HTML is served from MAIL_CONTENT_ORIGIN
@@ -863,7 +889,7 @@ async function messageBody(m: Detail, mintUrl?: HtmlBodyMinter) {
       src,
       loading: 'lazy',
     })
-    f.setAttribute('sandbox', '')
+    f.setAttribute('sandbox', 'allow-popups allow-popups-to-escape-sandbox')
     f.setAttribute('referrerpolicy', 'no-referrer')
     return f
   }

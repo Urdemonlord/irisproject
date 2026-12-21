@@ -1077,9 +1077,9 @@ button.account-chip:hover {
   max-width: var(--iris-reading-max);
 }
 .mail-frame {
-  flex: 1;
-  min-height: 60vh;
+  min-height: 240px;
   width: 100%;
+  display: block;
   border: var(--iris-rule-hair);
   background: #fff;
 }
@@ -2301,9 +2301,6 @@ div.form-error:not(:empty) {
   }
   .reader-subject {
     font-size: var(--iris-text-h4);
-  }
-  .mail-frame {
-    min-height: 70vh;
   }
   .pane-head {
     min-height: 56px;
