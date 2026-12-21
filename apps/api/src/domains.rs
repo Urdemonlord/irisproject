@@ -674,8 +674,16 @@ fn record_matches(kind: &str, expected: &str, found: &str) -> bool {
         // every sender, same as +all.
         let open_net = |t: &str| {
             let mech = t.trim_start_matches(['+', '-', '~', '?']);
-            (mech.starts_with("ip4:") || mech.starts_with("ip6:"))
-                && mech.rsplit('/').next() == Some("0")
+            // Any mechanism carrying a /0 prefix, ip4, ip6, a,
+            // mx, with or without a host part, in any zero
+            // spelling, authorizes every sender.
+            mech.rsplit_once('/').is_some_and(|(head, prefix)| {
+                !head.is_empty()
+                    && prefix.parse::<u32>() == Ok(0)
+                    && ["ip4", "ip6", "a", "mx"]
+                        .iter()
+                        .any(|name| head == *name || head.starts_with(&format!("{name}:")))
+            })
         };
         let clean_all = got[..got.len().saturating_sub(1)]
             .iter()
@@ -778,6 +786,7 @@ pub(crate) async fn check_records(
                 // mail can land on a server IRIS does not run.
                 // A resolver failure here is error, never wrong.
                 let mut alias_error = false;
+                let mut too_many_mx = false;
                 if record.kind == "mx" {
                     if let Some(want_host) = record.value.split_whitespace().last() {
                         let want_host = want_host.trim_end_matches('.');
@@ -789,15 +798,20 @@ pub(crate) async fn check_records(
                             }
                         }
                         if found.len() > 8 {
-                            // Bound resolver work per check.
-                            alias_error = true;
+                            // Bound resolver work per check. More
+                            // MX hosts than IRIS validates is a
+                            // wrong setup for this checker, not a
+                            // resolver failure: retry cannot help.
+                            matches = false;
+                            too_many_mx = true;
                         }
                         if want_ips.is_empty() && !alias_error {
                             // Expected host publishes no address:
                             // mail cannot land there, never ok.
                             matches = false;
                         }
-                        if !alias_error && !want_ips.is_empty() && !found.is_empty() {
+                        if !alias_error && !too_many_mx && !want_ips.is_empty() && !found.is_empty()
+                        {
                             let mut all_alias = true;
                             for f in &found {
                                 let Some(host) = f.split_whitespace().last() else {
@@ -1388,6 +1402,17 @@ _dmarc IN TXT \"v=DMARC1; p=reject\"
             "v=spf1 mx -all",
             "v=spf1 mx ip6:0:0:0:0:0:0:0:0/0 -all"
         ));
+        for open in [
+            "a/0",
+            "mx/0",
+            "a:mail.company.id/0",
+            "mx:mail.company.id/00",
+        ] {
+            assert!(
+                !record_matches("spf", "v=spf1 mx -all", &format!("v=spf1 mx {open} -all")),
+                "{open} must be rejected"
+            );
+        }
         // DMARC monitoring policy is valid, missing policy is not.
         assert!(record_matches(
             "dmarc",
@@ -1632,6 +1657,13 @@ _dmarc IN TXT \"v=DMARC1; p=reject\"
         // Expected host with no address at all: wrong, never ok.
         let mut answers = fake_answers();
         answers.remove(&("mail.company.id".into(), "A".into()));
+        assert_eq!(mx_status(answers).await, "wrong");
+        // More MX hosts than the validation cap: wrong.
+        let mut answers = fake_answers();
+        answers.insert(
+            ("company.id".into(), "MX".into()),
+            Ok((0..9).map(|i| format!("10 mx{i}.company.id.")).collect()),
+        );
         assert_eq!(mx_status(answers).await, "wrong");
         // Resolver failure while checking the alias: error.
         let mut answers = fake_answers();
