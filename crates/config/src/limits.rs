@@ -193,7 +193,11 @@ pub const MAX_SEARCH_QUERY_CHARS: usize = 200;
 /// Max request body for the password-reset webhook endpoint.
 pub const MAX_PASSWORD_RESET_BODY_BYTES: usize = 1_024;
 /// Max request body for the transactional-email send endpoint.
-pub const MAX_TRANSACTIONAL_EMAIL_BODY_BYTES: usize = 8_192;
+/// Sized for a full 6000-char body_text in worst-case JSON
+/// escaping (12 bytes per astral char as a surrogate pair)
+/// plus the fixed fields, so the documented char cap is
+/// reachable for multibyte and escaped text too.
+pub const MAX_TRANSACTIONAL_EMAIL_BODY_BYTES: usize = 80 * 1024;
 
 // --- Separate mail-content origin (one-time HTML render URLs) -----------
 // The iframe `src` path serves a stored HTML body under a random one-time
@@ -364,7 +368,7 @@ mod tests {
         assert_eq!(MAX_LIST_LIMIT, 100);
         assert_eq!(MAX_SEARCH_QUERY_CHARS, 200);
         assert_eq!(MAX_PASSWORD_RESET_BODY_BYTES, 1_024);
-        assert_eq!(MAX_TRANSACTIONAL_EMAIL_BODY_BYTES, 8_192);
+        assert_eq!(MAX_TRANSACTIONAL_EMAIL_BODY_BYTES, 80 * 1024);
         assert_eq!(MAX_HTML_BODY_BYTES, 5_000_000);
         assert_eq!(HTML_BODY_TOKEN_TTL_SECS, 120);
         assert_eq!(MAX_PENDING_HTML_BODIES, 512);
