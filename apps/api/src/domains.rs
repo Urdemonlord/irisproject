@@ -674,17 +674,44 @@ fn record_matches(kind: &str, expected: &str, found: &str) -> bool {
         // every sender, same as +all.
         let open_net = |t: &str| {
             let mech = t.trim_start_matches(['+', '-', '~', '?']);
-            // Any mechanism carrying a /0 prefix, ip4, ip6, a,
-            // mx, with or without a host part, in any zero
-            // spelling, authorizes every sender.
-            // Dual-cidr forms carry two prefixes, a/24/0. Any
-            // zero prefix segment opens that address family.
-            let mut segments = mech.split('/');
-            let head = segments.next().unwrap_or("");
-            ["ip4", "ip6", "a", "mx"]
+            // Full prefix grammar, not one spelling: ip4 and
+            // ip6 carry one prefix, a and mx carry a dual
+            // cidr, a/<v4>/<v6>, either side may be empty.
+            // A prefix that is missing where required, not a
+            // number, past the address length, or so short it
+            // covers a whole allocation instead of a sender
+            // range (v4 under /8, v6 under /32) is not a
+            // sender policy. That covers /0 in any spelling,
+            // a/24/0, a//0, and split halves, ip4:0.0.0.0/1
+            // plus ip4:128.0.0.0/1, which together are +all.
+            let mut parts = mech.split('/');
+            let head = parts.next().unwrap_or("");
+            let name = ["ip4", "ip6", "a", "mx"]
                 .iter()
-                .any(|name| head == *name || head.starts_with(&format!("{name}:")))
-                && segments.any(|prefix| prefix.parse::<u32>() == Ok(0))
+                .find(|name| head == **name || head.starts_with(&format!("{name}:")));
+            let Some(name) = name else {
+                return false;
+            };
+            // (shortest sane prefix, address length) per slot.
+            let slots: &[(u32, u32)] = match *name {
+                "ip4" => &[(8, 32)],
+                "ip6" => &[(32, 128)],
+                _ => &[(8, 32), (32, 128)],
+            };
+            let prefixes: Vec<&str> = parts.collect();
+            if prefixes.len() > slots.len() {
+                return true;
+            }
+            prefixes.iter().enumerate().any(|(i, prefix)| {
+                if prefix.is_empty() {
+                    // Only a dual cidr may leave a side empty.
+                    return *name == "ip4" || *name == "ip6";
+                }
+                let (shortest, longest) = slots[i];
+                prefix
+                    .parse::<u32>()
+                    .map_or(true, |n| n < shortest || n > longest)
+            })
         };
         let clean_all = got[..got.len().saturating_sub(1)]
             .iter()
@@ -1408,12 +1435,49 @@ _dmarc IN TXT \"v=DMARC1; p=reject\"
             "mx/0",
             "a:mail.company.id/0",
             "mx:mail.company.id/00",
+            "a/24/0",
+            "a//0",
+            "mx/24/0",
+            "a/0/64",
         ] {
             assert!(
                 !record_matches("spf", "v=spf1 mx -all", &format!("v=spf1 mx {open} -all")),
                 "{open} must be rejected"
             );
         }
+        // Split open nets: two halves are +all in two tokens.
+        assert!(!record_matches(
+            "spf",
+            "v=spf1 mx -all",
+            "v=spf1 mx ip4:0.0.0.0/1 ip4:128.0.0.0/1 -all"
+        ));
+        assert!(!record_matches(
+            "spf",
+            "v=spf1 mx -all",
+            "v=spf1 mx ip6::/1 ip6:8000::/1 -all"
+        ));
+        // One broad net is not a sender range either.
+        assert!(!record_matches(
+            "spf",
+            "v=spf1 mx -all",
+            "v=spf1 mx ip4:0.0.0.0/1 -all"
+        ));
+        assert!(!record_matches(
+            "spf",
+            "v=spf1 mx -all",
+            "v=spf1 mx a/1 -all"
+        ));
+        assert!(!record_matches(
+            "spf",
+            "v=spf1 mx -all",
+            "v=spf1 mx a//1 -all"
+        ));
+        // A normal sender range still passes.
+        assert!(record_matches(
+            "spf",
+            "v=spf1 mx -all",
+            "v=spf1 mx ip4:203.0.113.0/24 ip6:2001:db8::/48 -all"
+        ));
         // DMARC monitoring policy is valid, missing policy is not.
         assert!(record_matches(
             "dmarc",
