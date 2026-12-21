@@ -669,11 +669,17 @@ fn record_matches(kind: &str, expected: &str, found: &str) -> bool {
         // No all mechanism anywhere except the final -all:
         // v=spf1 mx +all -all authorizes every sender, because
         // evaluation stops at the first matching mechanism.
-        let clean_all = got[..got.len().saturating_sub(1)].iter().all(|t| {
-            !matches!(t.as_str(), "all" | "-all" | "~all" | "?all")
-                && t != "ip4:0.0.0.0/0"
-                && t != "ip6::/0"
-        });
+        // Open nets in any spelling: strip the qualifier, then
+        // an ip4/ip6 mechanism with prefix length 0 matches
+        // every sender, same as +all.
+        let open_net = |t: &str| {
+            let mech = t.trim_start_matches(['+', '-', '~', '?']);
+            (mech.starts_with("ip4:") || mech.starts_with("ip6:"))
+                && mech.rsplit('/').next() == Some("0")
+        };
+        let clean_all = got[..got.len().saturating_sub(1)]
+            .iter()
+            .all(|t| !matches!(t.as_str(), "all" | "-all" | "~all" | "?all") && !open_net(t));
         return got.first().map(String::as_str) == Some("v=spf1")
             && got.last().map(String::as_str) == Some("-all")
             && clean_all
@@ -786,6 +792,11 @@ pub(crate) async fn check_records(
                             // Bound resolver work per check.
                             alias_error = true;
                         }
+                        if want_ips.is_empty() && !alias_error {
+                            // Expected host publishes no address:
+                            // mail cannot land there, never ok.
+                            matches = false;
+                        }
                         if !alias_error && !want_ips.is_empty() && !found.is_empty() {
                             let mut all_alias = true;
                             for f in &found {
@@ -837,10 +848,10 @@ pub(crate) async fn check_records(
                     // Info only: presence is the check. IRIS
                     // does not judge the issuer list.
                     ("ok", found)
-                } else if matches && !duplicates {
-                    ("ok", found)
                 } else if alias_error {
                     ("error", found)
+                } else if matches && !duplicates {
+                    ("ok", found)
                 } else {
                     ("wrong", found)
                 }
@@ -1367,6 +1378,16 @@ _dmarc IN TXT \"v=DMARC1; p=reject\"
             "v=spf1 mx -all",
             "v=spf1 mx ip6::/0 -all"
         ));
+        assert!(!record_matches(
+            "spf",
+            "v=spf1 mx -all",
+            "v=spf1 mx ~ip4:0.0.0.0/0 -all"
+        ));
+        assert!(!record_matches(
+            "spf",
+            "v=spf1 mx -all",
+            "v=spf1 mx ip6:0:0:0:0:0:0:0:0/0 -all"
+        ));
         // DMARC monitoring policy is valid, missing policy is not.
         assert!(record_matches(
             "dmarc",
@@ -1596,6 +1617,21 @@ _dmarc IN TXT \"v=DMARC1; p=reject\"
             ("other.example".into(), "A".into()),
             Ok(vec!["198.51.100.9".into()]),
         );
+        assert_eq!(mx_status(answers).await, "wrong");
+        // Exact MX plus extra host, resolver fails: error wins.
+        let mut answers = fake_answers();
+        answers.insert(
+            ("company.id".into(), "MX".into()),
+            Ok(vec![
+                "10 mail.company.id.".into(),
+                "20 other.example.".into(),
+            ]),
+        );
+        answers.insert(("other.example".into(), "A".into()), Err("timeout".into()));
+        assert_eq!(mx_status(answers).await, "error");
+        // Expected host with no address at all: wrong, never ok.
+        let mut answers = fake_answers();
+        answers.remove(&("mail.company.id".into(), "A".into()));
         assert_eq!(mx_status(answers).await, "wrong");
         // Resolver failure while checking the alias: error.
         let mut answers = fake_answers();
