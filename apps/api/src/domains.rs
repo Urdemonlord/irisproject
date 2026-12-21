@@ -708,14 +708,83 @@ fn record_matches(kind: &str, expected: &str, found: &str) -> bool {
                     return *name == "ip4" || *name == "ip6";
                 }
                 let (shortest, longest) = slots[i];
+                // SPF cidr is digits only, at most 2 for v4 and
+                // 3 for v6. A sign or extra digit is permerror
+                // at receivers, not a range this checker blesses.
+                let max_digits = if longest == 32 { 2 } else { 3 };
+                if prefix.len() > max_digits || !prefix.bytes().all(|b| b.is_ascii_digit()) {
+                    return true;
+                }
                 prefix
                     .parse::<u32>()
                     .map_or(true, |n| n < shortest || n > longest)
             })
         };
+        // Union across tokens: 256 ip4 /8 nets are +all in many
+        // tokens even though each token passes alone. Merge the
+        // ip4 and ip6 ranges separately; full coverage of either
+        // family is open. Only pass-qualified tokens count, a
+        // -ip4 net authorizes nobody.
+        let covers_all = |v6: bool| {
+            let bits: u32 = if v6 { 128 } else { 32 };
+            let mut ranges: Vec<(u128, u128)> = Vec::new();
+            for t in &got {
+                let mech = t.trim_start_matches('+');
+                if mech.starts_with(['-', '~', '?']) {
+                    continue;
+                }
+                let Some(rest) = mech.strip_prefix(if v6 { "ip6:" } else { "ip4:" }) else {
+                    continue;
+                };
+                let (addr, prefix) = match rest.split_once('/') {
+                    Some((a, p)) => (a, p.parse::<u32>().unwrap_or(bits)),
+                    None => (rest, bits),
+                };
+                if prefix > bits {
+                    continue;
+                }
+                let base: u128 = if v6 {
+                    match addr.parse::<std::net::Ipv6Addr>() {
+                        Ok(a) => u128::from(a),
+                        Err(_) => continue,
+                    }
+                } else {
+                    match addr.parse::<std::net::Ipv4Addr>() {
+                        Ok(a) => u128::from(u32::from(a)),
+                        Err(_) => continue,
+                    }
+                };
+                let host_bits = bits - prefix;
+                let start = if host_bits >= 128 {
+                    0
+                } else {
+                    (base >> host_bits) << host_bits
+                };
+                let end = if host_bits >= 128 {
+                    u128::MAX
+                } else {
+                    start + (1u128 << host_bits) - 1
+                };
+                ranges.push((start, end));
+            }
+            ranges.sort_unstable();
+            let mut covered_to: Option<u128> = None;
+            for (start, end) in ranges {
+                match covered_to {
+                    None if start == 0 => covered_to = Some(end),
+                    Some(to) if start <= to.saturating_add(1) => {
+                        covered_to = Some(to.max(end));
+                    }
+                    _ => return false,
+                }
+            }
+            covered_to == Some(if v6 { u128::MAX } else { u128::from(u32::MAX) })
+        };
         let clean_all = got[..got.len().saturating_sub(1)]
             .iter()
-            .all(|t| !matches!(t.as_str(), "all" | "-all" | "~all" | "?all") && !open_net(t));
+            .all(|t| !matches!(t.as_str(), "all" | "-all" | "~all" | "?all") && !open_net(t))
+            && !covers_all(false)
+            && !covers_all(true);
         return got.first().map(String::as_str) == Some("v=spf1")
             && got.last().map(String::as_str) == Some("-all")
             && clean_all
@@ -1471,6 +1540,61 @@ _dmarc IN TXT \"v=DMARC1; p=reject\"
             "spf",
             "v=spf1 mx -all",
             "v=spf1 mx a//1 -all"
+        ));
+        // Union split at the threshold: every /8 together is +all.
+        let all_v4 = (0..256)
+            .map(|i| format!("ip4:{i}.0.0.0/8"))
+            .collect::<Vec<_>>()
+            .join(" ");
+        assert!(!record_matches(
+            "spf",
+            "v=spf1 mx -all",
+            &format!("v=spf1 mx {all_v4} -all")
+        ));
+        // One /8 short of full coverage is a (huge) sender policy.
+        let almost_v4 = (0..255)
+            .map(|i| format!("ip4:{i}.0.0.0/8"))
+            .collect::<Vec<_>>()
+            .join(" ");
+        assert!(record_matches(
+            "spf",
+            "v=spf1 mx -all",
+            &format!("v=spf1 mx {almost_v4} -all")
+        ));
+        // Cidr spelling outside SPF grammar is permerror, not ok.
+        for bad in [
+            "ip4:203.0.113.0/+24",
+            "ip4:203.0.113.0/024",
+            "a/24/64/9",
+            "ip4:203.0.113.0/",
+            "ip4:203.0.113.0/x",
+            "ip4:203.0.113.0/33",
+        ] {
+            assert!(
+                !record_matches("spf", "v=spf1 mx -all", &format!("v=spf1 mx {bad} -all")),
+                "{bad} must be rejected"
+            );
+        }
+        // Threshold boundaries: /8 and /32 pass, /7 and /31 do not.
+        assert!(record_matches(
+            "spf",
+            "v=spf1 mx -all",
+            "v=spf1 mx ip4:203.0.0.0/8 -all"
+        ));
+        assert!(!record_matches(
+            "spf",
+            "v=spf1 mx -all",
+            "v=spf1 mx ip4:202.0.0.0/7 -all"
+        ));
+        assert!(record_matches(
+            "spf",
+            "v=spf1 mx -all",
+            "v=spf1 mx ip6:2001:db8::/32 -all"
+        ));
+        assert!(!record_matches(
+            "spf",
+            "v=spf1 mx -all",
+            "v=spf1 mx ip6:2001:db8::/31 -all"
         ));
         // A normal sender range still passes.
         assert!(record_matches(

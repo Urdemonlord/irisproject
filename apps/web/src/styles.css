@@ -1083,6 +1083,12 @@ button.account-chip:hover {
   border: var(--iris-rule-hair);
   background: #fff;
 }
+/* Separate-origin frame cannot be measured cross-origin, so it
+   keeps a tall fixed height instead of the fitted srcdoc height. */
+.mail-frame-src {
+  flex: 1;
+  min-height: 70vh;
+}
 .mail-empty-note {
   border: var(--iris-rule-ink);
   background: var(--iris-cream);

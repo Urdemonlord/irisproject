@@ -827,8 +827,11 @@ async function messageBody(m: Detail, mintUrl?: HtmlBodyMinter) {
       ? [h('pre', { className: 'mail-text' }, m.text_body)]
       : []
   const frame = (allowRemote: boolean) => {
-    // The srcdoc frame is sandboxed (no scripts, no same-origin, no top
-    // navigation) and this meta CSP is its only policy. The directives
+    // The srcdoc frame is sandboxed with no scripts and no top
+    // navigation; allow-same-origin below exists only so the parent
+    // can measure height, and is safe only while allow-scripts stays
+    // absent. Adding allow-scripts would make this same-origin XSS.
+    // This meta CSP is its only policy. The directives
     // below only restate the 'none' that default-src already enforces
     // (each falls back to default-src), so the effective policy is
     // unchanged — they stay 'none' even if default-src is ever loosened.
@@ -845,7 +848,8 @@ async function messageBody(m: Detail, mintUrl?: HtmlBodyMinter) {
       '<meta name="viewport" content="width=device-width, initial-scale=1">' +
       '<base target="_blank">' +
       '<style>html,body{margin:0;padding:0}body{overflow-wrap:break-word}' +
-      'img,table,div,p{max-width:100%!important}img{height:auto!important}' +
+      'img,table,div,p,td,th,span,a{max-width:100%!important}img{height:auto!important}' +
+      'td,th{overflow-wrap:anywhere}' +
       'table{width:auto!important}pre{white-space:pre-wrap;overflow-wrap:anywhere}</style>'
     const f = h('iframe', {
       className: 'mail-frame',
@@ -864,11 +868,24 @@ async function messageBody(m: Detail, mintUrl?: HtmlBodyMinter) {
     f.onload = () => {
       const doc = f.contentDocument
       if (!doc?.body) return
+      // Cap growth: content sized in vh plus fixed blocks would
+      // otherwise grow the frame on every observer callback.
+      const cap = 20000
       const fitHeight = () => {
-        f.style.height = `${doc.documentElement.scrollHeight}px`
+        const next = Math.min(doc.documentElement.scrollHeight, cap)
+        if (f.style.height !== `${next}px`) f.style.height = `${next}px`
       }
       fitHeight()
-      new ResizeObserver(fitHeight).observe(doc.body)
+      const observer = new ResizeObserver(() => {
+        // Disconnect once the frame leaves the page, one observer
+        // per opened message otherwise.
+        if (!f.isConnected) {
+          observer.disconnect()
+          return
+        }
+        fitHeight()
+      })
+      observer.observe(doc.body)
     }
     return f
   }
@@ -884,7 +901,7 @@ async function messageBody(m: Detail, mintUrl?: HtmlBodyMinter) {
     // sandbox without allow-same-origin / allow-scripts: the frame stays
     // an opaque origin even if the content origin is ever misconfigured.
     const f = h('iframe', {
-      className: 'mail-frame',
+      className: 'mail-frame mail-frame-src',
       title: 'Message body',
       src,
       loading: 'lazy',
