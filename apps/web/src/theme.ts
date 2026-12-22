@@ -79,6 +79,48 @@ export const isStaleFrameBuild = (
   bodyConnected: boolean,
 ): boolean => generation !== currentGeneration || !bodyConnected
 
+/** Draw callbacks for theme controls (header toggle, Organize
+ * segmented control). Every topbar render registers a new closure
+ * and the old DOM is discarded, so entries prune themselves: once
+ * a control has been connected and later disconnects, the next
+ * add or notify drops it instead of redrawing detached DOM
+ * forever. A control not yet appended (registered before its
+ * render lands) is kept until it first connects. */
+export class ThemeListeners {
+  private entries = new Set<{
+    draw: () => void
+    isConnected: () => boolean
+    seenConnected: boolean
+  }>()
+
+  add(draw: () => void, isConnected: () => boolean): void {
+    this.prune()
+    this.entries.add({ draw, isConnected, seenConnected: isConnected() })
+  }
+
+  notify(): void {
+    for (const entry of this.entries) {
+      if (entry.isConnected()) {
+        entry.seenConnected = true
+        entry.draw()
+      } else if (entry.seenConnected) {
+        this.entries.delete(entry)
+      }
+    }
+  }
+
+  private prune(): void {
+    for (const entry of this.entries) {
+      if (entry.isConnected()) entry.seenConnected = true
+      else if (entry.seenConnected) this.entries.delete(entry)
+    }
+  }
+
+  get size(): number {
+    return this.entries.size
+  }
+}
+
 /** Tracks the one open mail body so a theme change can rebuild its
  * frame in place: the dark stylesheet (srcdoc) or dark flag (minted
  * separate-origin URL) is baked in at render time and CSS tokens

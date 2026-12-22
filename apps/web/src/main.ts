@@ -33,6 +33,7 @@ import {
 } from './reader-helpers'
 import {
   MailBodyThemeRefresh,
+  ThemeListeners,
   applyTheme,
   buildFrameForCurrentTheme,
   isStaleFrameBuild,
@@ -1307,16 +1308,19 @@ const isDarkTheme = () => document.documentElement.dataset.theme === 'dark'
 // rebuild just that frame on an effective theme change. No route
 // re-render, so composer state and reader scroll stay put.
 const mailBodyTheme = new MailBodyThemeRefresh()
+const themeListeners = new ThemeListeners()
+// Single notify path: manual setting changes and OS changes under
+// System both land here, so header icon and Organize control stay
+// in sync either way. Listeners prune their own detached DOM.
 const applyThemeLive = (setting: ThemeSetting) => {
   const resolved = applyTheme(document, setting, systemDark())
   mailBodyTheme.themeChanged(resolved === 'dark')
+  themeListeners.notify()
 }
-const themeListeners = new Set<() => void>()
 const setThemeSetting = (setting: ThemeSetting) => {
   themeSetting = setting
   saveThemeSetting(localStorage, setting)
   applyThemeLive(setting)
-  for (const fn of themeListeners) fn()
 }
 /** Header theme button: cycles System, Light, Dark. The Organize
  * segmented control stays; both stay in sync via themeListeners.
@@ -1335,7 +1339,7 @@ const themeToggle = () => {
   }
   b.onclick = () =>
     setThemeSetting(order[(order.indexOf(themeSetting) + 1) % order.length])
-  themeListeners.add(draw)
+  themeListeners.add(draw, () => b.isConnected)
   draw()
   return b
 }
@@ -6855,10 +6859,9 @@ async function renderOrganize() {
           {
             type: 'button',
             'aria-pressed': String(themeSetting === t),
-            onclick: () => {
-              setThemeSetting(t)
-              drawThemeSeg()
-            },
+            // applyThemeLive notifies listeners, this control
+            // included; no explicit redraw (would double-draw).
+            onclick: () => setThemeSetting(t),
           },
           t,
         ),
@@ -6866,7 +6869,7 @@ async function renderOrganize() {
     )
   }
   drawThemeSeg()
-  themeListeners.add(drawThemeSeg)
+  themeListeners.add(drawThemeSeg, () => themeSeg.isConnected)
   const appearanceSection = section(
     'Appearance',
     'System follows your device. Dark also darkens message bodies, like Gmail.',
