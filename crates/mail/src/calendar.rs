@@ -215,12 +215,24 @@ pub fn validate_recurrence_rule(rule: &Value) -> bool {
                         }
                         Value::String(s) => {
                             // iCalendar-style "1MO" / "-1FR" / "MO".
-                            let (digits, name) = s.split_at(s.len().saturating_sub(2));
+                            // Char-safe: a non-ASCII value must be
+                            // rejected, never split mid-char (the
+                            // old split_at(len - 2) panicked).
+                            let Some(split) = s.len().checked_sub(2) else {
+                                return false;
+                            };
+                            let (Some(digits), Some(name)) = (s.get(..split), s.get(split..))
+                            else {
+                                return false;
+                            };
+                            let ordinal = digits.strip_prefix('-').unwrap_or(digits);
                             day_name(&name.to_lowercase())
                                 && (digits.is_empty()
-                                    || digits
-                                        .parse::<i64>()
-                                        .is_ok_and(|n| (-53..=53).contains(&n) && n != 0))
+                                    || (!ordinal.is_empty()
+                                        && ordinal.bytes().all(|b| b.is_ascii_digit())
+                                        && digits
+                                            .parse::<i64>()
+                                            .is_ok_and(|n| (-53..=53).contains(&n) && n != 0)))
                         }
                         _ => false,
                     })
@@ -231,18 +243,25 @@ pub fn validate_recurrence_rule(rule: &Value) -> bool {
             "byHour" => value
                 .as_array()
                 .is_some_and(|a| a.len() <= 24 && a.iter().all(|n| int_in(n, 0, 23))),
-            "byMinute" | "bySecond" => value
+            // Minute is 0-59; second keeps the leap second 60.
+            "byMinute" => value
                 .as_array()
-                .is_some_and(|a| a.len() <= 60 && a.iter().all(|n| int_in(n, 0, 60))),
+                .is_some_and(|a| a.len() <= 60 && a.iter().all(|n| int_in(n, 0, 59))),
+            "bySecond" => value
+                .as_array()
+                .is_some_and(|a| a.len() <= 61 && a.iter().all(|n| int_in(n, 0, 60))),
             "bySetPosition" => int_list(value, -366, 366, 366),
             "byMonth" => value.as_array().is_some_and(|a| {
                 a.len() <= 12
                     && a.iter().all(|m| match m {
                         Value::Number(_) => int_in(m, 1, 12),
-                        Value::String(s) => s
-                            .trim_end_matches('L')
-                            .parse::<i64>()
-                            .is_ok_and(|n| (1..=12).contains(&n)),
+                        Value::String(s) => {
+                            // "1".."12", optional leap-month "L".
+                            let digits = s.strip_suffix('L').unwrap_or(s);
+                            !digits.is_empty()
+                                && digits.bytes().all(|b| b.is_ascii_digit())
+                                && digits.parse::<i64>().is_ok_and(|n| (1..=12).contains(&n))
+                        }
                         _ => false,
                     })
             }),
@@ -459,8 +478,17 @@ fn mailto_decode(value: &str) -> String {
     let mut out = Vec::with_capacity(bytes.len());
     let mut i = 0;
     while i < bytes.len() {
-        if bytes[i] == b'%' && i + 2 < bytes.len() {
-            if let Ok(n) = u8::from_str_radix(&value[i + 1..i + 3], 16) {
+        // Byte-level hex check: slicing value[i+1..i+3] can
+        // split a multi-byte char after '%' and panic.
+        if bytes[i] == b'%'
+            && i + 2 < bytes.len()
+            && bytes[i + 1].is_ascii_hexdigit()
+            && bytes[i + 2].is_ascii_hexdigit()
+        {
+            if let Ok(n) = u8::from_str_radix(
+                std::str::from_utf8(&bytes[i + 1..i + 3]).unwrap_or_default(),
+                16,
+            ) {
                 out.push(n);
                 i += 3;
                 continue;
@@ -503,8 +531,12 @@ fn participant_is_attendee(p: &Value) -> bool {
 /// the list keep their stored object verbatim (roles,
 /// participationStatus, name), and non-attendee entries (the
 /// owner above all) are kept even though they never appear in
-/// the contract attendee list. Only genuinely new attendees
-/// get a fresh attendee entry; removed attendees drop out.
+/// the contract attendee list. A matched non-attendee who is
+/// now listed as an attendee is promoted in place: the
+/// attendee role is added and every other stored role/field
+/// is preserved, so they are not silently matched away and
+/// left a non-attendee. Only genuinely new attendees get a
+/// fresh attendee entry; removed attendees drop out.
 fn build_participants(
     attendees: &[String],
     preserved: Option<&Map<String, Value>>,
@@ -519,10 +551,20 @@ fn build_participants(
                     .as_ref()
                     .is_some_and(|e| attendees.iter().any(|a| a.to_lowercase() == *e));
             if keep {
+                let listed = email
+                    .as_ref()
+                    .is_some_and(|e| attendees.iter().any(|a| a.to_lowercase() == *e));
                 if let Some(email) = email {
                     matched.push(email);
                 }
-                out.insert(key.clone(), participant.clone());
+                let mut participant = participant.clone();
+                if listed && !participant_is_attendee(&participant) {
+                    if let Some(roles) = participant.get_mut("roles").and_then(Value::as_object_mut)
+                    {
+                        roles.insert("attendee".into(), json!(true));
+                    }
+                }
+                out.insert(key.clone(), participant);
             }
         }
     }
@@ -1653,13 +1695,70 @@ mod tests {
     }
 
     #[test]
+    fn non_attendee_listed_as_attendee_is_promoted() {
+        // Owner/informational participants matched by email but
+        // now listed as attendees gain the attendee role in
+        // place; other roles and fields survive, no duplicate.
+        let stored = json!({ "id": "e", "calendarIds": { "cal-1": true },
+            "title": "T", "start": "2026-10-01T12:00:00", "duration": "PT1H",
+            "participants": {
+                "own": { "@type": "Participant", "name": "Alice",
+                    "sendTo": { "imip": "mailto:alice@example.com" },
+                    "roles": { "owner": true, "chair": true } },
+                "info": { "@type": "Participant",
+                    "sendTo": { "imip": "mailto:carol@example.com" },
+                    "roles": { "informational": true } },
+            } });
+        let mut edit = input();
+        edit.attendees = vec!["alice@example.com".into(), "carol@example.com".into()];
+        let preserved = stored["participants"].as_object().unwrap();
+        let patch = event_to_jscalendar_preserving("cal-1", &edit, true, Some(preserved)).unwrap();
+        let parts = patch["participants"].as_object().unwrap();
+        assert_eq!(parts.len(), 2);
+        assert_eq!(parts["own"]["roles"]["owner"], true);
+        assert_eq!(parts["own"]["roles"]["chair"], true);
+        assert_eq!(parts["own"]["roles"]["attendee"], true);
+        assert_eq!(parts["own"]["name"], "Alice");
+        assert_eq!(parts["info"]["roles"]["informational"], true);
+        assert_eq!(parts["info"]["roles"]["attendee"], true);
+        // Read back: both are attendees now.
+        let mut back = patch.clone();
+        back["id"] = json!("e");
+        back["calendarIds"] = json!({ "cal-1": true });
+        let event = event_from_jscalendar("cal-1", &back).unwrap();
+        assert_eq!(event.attendees.len(), 2);
+        // Not listed: owner stays a non-attendee, unpromoted.
+        let mut edit = input();
+        edit.attendees = vec![];
+        let patch = event_to_jscalendar_preserving("cal-1", &edit, true, Some(preserved)).unwrap();
+        let parts = patch["participants"].as_object().unwrap();
+        assert_eq!(parts["own"]["roles"].get("attendee"), None);
+    }
+
+    #[test]
+    fn mailto_decode_non_ascii_never_panics() {
+        // '%' followed by a multi-byte char used to slice
+        // mid-char. It now decodes literally.
+        assert_eq!(
+            mailto_decode("a%\u{e9}@example.com"),
+            "a%\u{e9}@example.com"
+        );
+        assert_eq!(mailto_decode("a%3Fb@example.com"), "a?b@example.com");
+        assert_eq!(mailto_decode("a%"), "a%");
+    }
+
+    #[test]
     fn recurrence_rule_grammar_and_binding() {
         for good in [
             json!({ "@type": "RecurrenceRule", "frequency": "yearly", "interval": 2,
                 "count": 5, "byDay": [{ "@type": "NDay", "day": "mo", "nthOfPeriod": 1 }] }),
             json!({ "frequency": "monthly", "until": "2027-01-01T00:00:00",
-                "byMonthDay": [1, -1], "byMonth": ["1", 12] }),
-            json!({ "frequency": "weekly", "byDay": ["1MO", "FR"] }),
+                "byMonthDay": [1, -1], "byMonth": ["1", "12L", 12] }),
+            json!({ "frequency": "weekly", "byDay": ["1MO", "-1FR", "FR"] }),
+            // Range edges: hour 23, minute 59, leap second 60.
+            json!({ "frequency": "daily", "byHour": [0, 23],
+                "byMinute": [0, 59], "bySecond": [0, 60],
+                "byMonthDay": [-31, 31], "bySetPosition": [-366, 366] }),
         ] {
             assert!(validate_recurrence_rule(&good), "{good}");
         }
@@ -1673,7 +1772,25 @@ mod tests {
             json!({ "frequency": "daily", "until": "junk" }),
             json!({ "frequency": "weekly", "byDay": [{ "day": "xx" }] }),
             json!({ "frequency": "weekly", "byDay": ["99MO"] }),
+            // Non-ASCII byDay: rejected, never a split_at panic.
+            json!({ "frequency": "weekly", "byDay": ["\u{e9}"] }),
+            json!({ "frequency": "weekly", "byDay": ["1\u{e9}"] }),
+            json!({ "frequency": "weekly", "byDay": ["\u{e9}MO"] }),
+            json!({ "frequency": "weekly", "byDay": ["M\u{f6}"] }),
+            json!({ "frequency": "weekly", "byDay": ["+1MO"] }),
+            json!({ "frequency": "weekly", "byDay": ["0MO"] }),
+            json!({ "frequency": "weekly", "byDay": [""] }),
             json!({ "frequency": "monthly", "byMonthDay": [32] }),
+            json!({ "frequency": "monthly", "byMonthDay": [0] }),
+            json!({ "frequency": "daily", "byMinute": [60] }),
+            json!({ "frequency": "daily", "byMinute": [-1] }),
+            json!({ "frequency": "daily", "bySecond": [61] }),
+            json!({ "frequency": "daily", "byHour": [24] }),
+            json!({ "frequency": "monthly", "byMonth": [13] }),
+            json!({ "frequency": "monthly", "byMonth": ["0"] }),
+            json!({ "frequency": "monthly", "byMonth": ["1LL"] }),
+            json!({ "frequency": "monthly", "bySetPosition": [0] }),
+            json!({ "frequency": "monthly", "bySetPosition": [367] }),
             json!({ "frequency": "daily", "surprise": true }),
             json!({ "interval": 2 }),
             json!("daily"),

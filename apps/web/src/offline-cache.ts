@@ -111,6 +111,14 @@ export function retryDelayMs(attempts: number): number {
   return Math.min(QUEUE_RETRY_MAX_MS, QUEUE_RETRY_BASE_MS * 2 ** (n - 1))
 }
 
+/** Delay before a scheduled replay timer fires. Never below the
+ * base backoff: a due item that could not run in the last pass
+ * (added mid-run, or behind a run that stopped) must not spin the
+ * timer at 0ms. */
+export function replayRetryDelayMs(at: number, now = Date.now()): number {
+  return Math.max(QUEUE_RETRY_BASE_MS, at - now)
+}
+
 /** Retry-After as milliseconds, clamped. Null when absent/invalid. */
 export function retryAfterMs(
   header: string | null | undefined,
@@ -187,6 +195,42 @@ export function queueOrderingKey(item: QueuedMutation): string {
   if (/^(folders|labels|filters)\/[^/]+$/.test(rest))
     return `resource:${mb}:${rest}`
   return `item:${item.id}`
+}
+
+/** Earliest time a replay timer can usefully fire for these items
+ * (already filtered to the signed-in account), or null when no
+ * item is actionable. Parked items need the banner, and an item
+ * held behind a parked or backoff-waiting item with the same
+ * ordering key cannot run until that blocker clears, so neither
+ * schedules a timer. A due item that is not held counts as
+ * actionable now; the caller clamps the delay with
+ * replayRetryDelayMs so it cannot spin. */
+export function earliestActionableRetryAt(
+  items: QueuedMutation[],
+  now = Date.now(),
+): number | null {
+  const blockedKeys = new Set<string>()
+  let earliest: number | null = null
+  const note = (at: number) => {
+    if (earliest == null || at < earliest) earliest = at
+  }
+  for (const item of [...items].sort((a, c) => a.id - c.id)) {
+    const key = queueOrderingKey(item)
+    if (blockedKeys.has(key)) continue
+    if (isParked(item)) {
+      blockedKeys.add(key)
+      continue
+    }
+    if (item.nextRetryAt != null && item.nextRetryAt > now) {
+      // Waiting out a backoff: actionable at that time, and it
+      // holds its ordering key until then.
+      note(item.nextRetryAt)
+      blockedKeys.add(key)
+      continue
+    }
+    note(item.nextRetryAt ?? now)
+  }
+  return earliest
 }
 
 export type ReplayAttemptResult = {
@@ -315,13 +359,22 @@ export function isPublicRoute(hash: string): boolean {
 export const isQueueExpired = (item: QueuedMutation, now: number) =>
   now - item.at > QUEUE_TTL_MS
 
+/** Same signed-in account, case and padding aside. Two missing
+ * emails match (both signed out); a missing email never matches a
+ * present one. Banner actions captured under one account recheck
+ * with this before they execute under a possibly new session. */
+export function sameAccountEmail(
+  a: string | null | undefined,
+  b: string | null | undefined,
+): boolean {
+  if (!a || !b) return !a && !b
+  return a.trim().toLowerCase() === b.trim().toLowerCase()
+}
+
 export const isOwnedBy = (
   item: QueuedMutation,
   email: string | null | undefined,
-) =>
-  !!email &&
-  !!item.owner &&
-  item.owner.trim().toLowerCase() === email.trim().toLowerCase()
+) => !!email && !!item.owner && sameAccountEmail(item.owner, email)
 
 /** An item replays only for the account that queued it, on a
  * signed-in route, inside its TTL. Untagged legacy items match no
@@ -566,15 +619,14 @@ export async function queueAll(
   }
 }
 
+/** Remove one queued item. Storage errors propagate: a swallowed
+ * failure would count the item as dropped or applied while it is
+ * still queued and set to replay again. */
 export async function queueRemove(
   id: number,
   b: OfflineBackend = backend(),
 ): Promise<void> {
-  try {
-    await b.queue.delete(String(id))
-  } catch {
-    /* ignore */
-  }
+  await b.queue.delete(String(id))
 }
 
 export async function queueCount(
@@ -583,22 +635,22 @@ export async function queueCount(
   return (await queueAll(b)).length
 }
 
-/** Persist a replay outcome (attempts / parked / next retry). */
+/** Persist a replay outcome (attempts / parked / next retry).
+ * Storage errors propagate to the caller, which surfaces them:
+ * swallowing one would report the outcome as saved while the old
+ * item state (due, unparked) is still what replays next. */
 export async function queueUpdate(
   item: QueuedMutation,
   b: OfflineBackend = backend(),
 ): Promise<void> {
-  try {
-    await b.queue.put(String(item.id), item)
-  } catch {
-    /* ignore: the item replays again next run */
-  }
+  await b.queue.put(String(item.id), item)
 }
 
 /** Banner Drop action: discard this account's parked items only.
  * Waiting items and other accounts' items are untouched. Returns
  * how many were dropped. Dropping also unblocks later items that
- * shared an ordering key with a parked item. */
+ * shared an ordering key with a parked item. A storage error
+ * propagates; items already dropped stay dropped. */
 export async function queueDropParked(
   email: string,
   b: OfflineBackend = backend(),
@@ -614,7 +666,8 @@ export async function queueDropParked(
 }
 
 /** Banner Retry action: clear the parked state of this account's
- * parked items so the next replay attempts them again. */
+ * parked items so the next replay attempts them again. A storage
+ * error propagates; items already unparked stay unparked. */
 export async function queueUnpark(
   email: string,
   b: OfflineBackend = backend(),

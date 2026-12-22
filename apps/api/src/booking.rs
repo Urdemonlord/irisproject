@@ -819,26 +819,34 @@ async fn record_credential_orphan(
 }
 
 /// Orphans due a destroy retry: `pending_create` rows wait an
-/// hour (a create still in flight owns its credential; the
-/// NOT EXISTS guard also spares any credential a live page
-/// now owns, e.g. when removing the orphan record after a
-/// successful create failed), other reasons retry after five
-/// minutes so a page list does not hammer a down mail server.
+/// hour from creation (a create still in flight owns its
+/// credential; the NOT EXISTS guard also spares any
+/// credential a live page now owns, e.g. when removing the
+/// orphan record after a successful create failed). Every
+/// reason then waits five minutes from the last attempt, not
+/// from creation, so a failing destroy is not retried on
+/// every page list. `last_attempt_at` rides along so the
+/// claim below can compare-and-swap on it.
 async fn due_credential_orphans(
     pool: &sqlx::SqlitePool,
     pending_before: &str,
     failed_before: &str,
     limit: i64,
-) -> Result<Vec<(String, String, String, String)>, sqlx::Error> {
+) -> Result<Vec<(String, String, String, String, Option<String>)>, sqlx::Error> {
     sqlx::query_as(
-        "SELECT o.id, o.auth_email, o.credential_id, o.credential_sealed \
+        "SELECT o.id, o.auth_email, o.credential_id, o.credential_sealed, \
+                o.last_attempt_at \
          FROM booking_credential_orphans o \
          WHERE NOT EXISTS (SELECT 1 FROM booking_pages bp \
                            WHERE bp.credential_id = o.credential_id) \
+           AND (o.last_attempt_at IS NULL OR o.last_attempt_at < ?) \
            AND ((o.reason = 'pending_create' AND o.created_at < ?) \
-                OR (o.reason <> 'pending_create' AND o.created_at < ?)) \
+                OR (o.reason <> 'pending_create' \
+                    AND (o.last_attempt_at IS NOT NULL \
+                         OR o.created_at < ?))) \
          ORDER BY o.created_at, o.id LIMIT ?",
     )
+    .bind(failed_before)
     .bind(pending_before)
     .bind(failed_before)
     .bind(limit)
@@ -846,11 +854,48 @@ async fn due_credential_orphans(
     .await
 }
 
+/// Atomically claim one due orphan for a destroy attempt:
+/// stamp `last_attempt_at` (and count the attempt) only if
+/// it still holds the value the due query read, and only
+/// while no live page owns the credential. Two concurrent
+/// sweeps read the same due row, but one claim wins; the
+/// loser skips it. The stamp also fences the post-destroy
+/// delete, so a slow sweep cannot delete a record a newer
+/// claim now owns. `false` means another sweep owns it.
+async fn claim_credential_orphan(
+    pool: &sqlx::SqlitePool,
+    id: &str,
+    credential_id: &str,
+    expected_last_attempt_at: Option<&str>,
+    claim_at: &str,
+) -> Result<bool, sqlx::Error> {
+    let claimed = sqlx::query(
+        "UPDATE booking_credential_orphans \
+         SET attempts = attempts + 1, last_attempt_at = ? \
+         WHERE id = ? \
+           AND ((last_attempt_at IS NULL AND ? IS NULL) \
+                OR last_attempt_at = ?) \
+           AND NOT EXISTS (SELECT 1 FROM booking_pages bp \
+                           WHERE bp.credential_id = ?)",
+    )
+    .bind(claim_at)
+    .bind(id)
+    .bind(expected_last_attempt_at)
+    .bind(expected_last_attempt_at)
+    .bind(credential_id)
+    .execute(pool)
+    .await?;
+    Ok(claimed.rows_affected() == 1)
+}
+
 /// Best-effort cleanup path for orphaned booking credentials:
-/// retry the destroy with the credential itself, delete the
-/// record on success (or already-gone), bump attempts on
-/// failure. Called opportunistically from the page handlers;
-/// never fails the request that triggered it.
+/// claim each due row, retry the destroy with the credential
+/// itself, delete the record on success (or already-gone).
+/// The claim already counted the attempt and stamped
+/// `last_attempt_at`, so a failure needs no further write:
+/// the five-minute gate runs from the claim. Called
+/// opportunistically from the page handlers; never fails
+/// the request that triggered it.
 async fn sweep_credential_orphans(s: &AppState) {
     let now = Utc::now();
     let due = due_credential_orphans(
@@ -867,7 +912,26 @@ async fn sweep_credential_orphans(s: &AppState) {
             return;
         }
     };
-    for (id, auth_email, credential_id, sealed) in due {
+    for (id, auth_email, credential_id, sealed, last_attempt_at) in due {
+        let claim_at = auth::now();
+        match claim_credential_orphan(
+            &s.pool,
+            &id,
+            &credential_id,
+            last_attempt_at.as_deref(),
+            &claim_at,
+        )
+        .await
+        {
+            Ok(true) => {}
+            // Another sweep claimed it first, or a live page
+            // owns the credential now: not ours to destroy.
+            Ok(false) => continue,
+            Err(e) => {
+                tracing::warn!("booking credential orphan {credential_id} claim failed: {e}");
+                continue;
+            }
+        }
         let destroyed = match auth::open_server(&s.config.session_secret, &sealed) {
             Some(secret) => {
                 match s
@@ -891,23 +955,23 @@ async fn sweep_credential_orphans(s: &AppState) {
                 false
             }
         };
-        let result = if destroyed {
-            sqlx::query("DELETE FROM booking_credential_orphans WHERE id = ?")
-                .bind(&id)
-                .execute(&s.pool)
-                .await
-        } else {
-            sqlx::query(
-                "UPDATE booking_credential_orphans \
-                 SET attempts = attempts + 1, last_attempt_at = ? WHERE id = ?",
+        if destroyed {
+            // Fenced on the claim stamp: if a newer claim took
+            // over during a slow destroy, that claim owns the
+            // record and its own destroy settles it.
+            let result = sqlx::query(
+                "DELETE FROM booking_credential_orphans \
+                 WHERE id = ? AND last_attempt_at = ?",
             )
-            .bind(auth::now())
             .bind(&id)
+            .bind(&claim_at)
             .execute(&s.pool)
-            .await
-        };
-        if let Err(e) = result {
-            tracing::warn!("booking credential orphan {credential_id} record update failed: {e}");
+            .await;
+            if let Err(e) = result {
+                tracing::warn!(
+                    "booking credential orphan {credential_id} record delete failed: {e}"
+                );
+            }
         }
     }
 }
@@ -1184,23 +1248,39 @@ pub(crate) async fn update_page(
     Ok(Json(json!({ "page": page.to_json() })).into_response())
 }
 
-/// DELETE /api/v1/booking/pages/:id: row (and its bookings)
-/// first, then the app password best-effort: a mail-server
-/// failure must not keep a page the owner deleted.
+/// DELETE /api/v1/booking/pages/:id: orphan record first,
+/// then the row (and its bookings), then the app password
+/// best-effort: a mail-server failure must not keep a page
+/// the owner deleted, and a crash at any point after the
+/// record must not drop the only handle on a live
+/// credential. While the page row still exists the sweep
+/// spares the credential (live-page guard), so recording
+/// first is safe even if the row delete then fails.
 pub(crate) async fn delete_page(
     State(s): S,
     Extension(u): Extension<CurrentUser>,
     Path(page_id): Path<String>,
 ) -> ApiResult {
     let page = accessible_page(&s, &u, &page_id).await?;
+    // Record before deleting the row: the old order (row,
+    // destroy, record on failure) lost the credential id for
+    // its full 365 days if the process died, or the record
+    // write failed, between row delete and record. If the
+    // record cannot be written, stop here: the page row
+    // still holds the credential and the delete is retryable.
+    record_credential_orphan(
+        &s.pool,
+        &page.auth_email,
+        &page.credential_id,
+        &page.credential_sealed,
+        "pending_delete",
+        &auth::now(),
+    )
+    .await?;
     sqlx::query("DELETE FROM booking_pages WHERE id = ?")
         .bind(&page.id)
         .execute(&s.pool)
         .await?;
-    // A failed destroy (or a seal that no longer opens) must
-    // not drop the only record of a live credential: keep it
-    // as an orphan for the sweep / manual cleanup instead of
-    // letting it live out its 365 days unrecorded (finding 2).
     let destroy = match page.creds(&s) {
         Some(creds) => {
             s.jmap
@@ -1212,7 +1292,19 @@ pub(crate) async fn delete_page(
         )),
     };
     match destroy {
-        Ok(()) | Err(iris_mail::MailError::NotFound) => {}
+        Ok(()) | Err(iris_mail::MailError::NotFound) => {
+            // Destroyed: the pre-delete orphan record has done
+            // its job. If removing it fails, the sweep retries
+            // the destroy, hears already-gone, and removes it.
+            if let Err(e) =
+                sqlx::query("DELETE FROM booking_credential_orphans WHERE credential_id = ?")
+                    .bind(&page.credential_id)
+                    .execute(&s.pool)
+                    .await
+            {
+                tracing::warn!("booking credential orphan record delete failed: {e}");
+            }
+        }
         Err(e) => {
             let reason = if page.creds(&s).is_none() {
                 "seal_unreadable"
@@ -1220,6 +1312,10 @@ pub(crate) async fn delete_page(
                 "destroy_failed"
             };
             tracing::warn!("booking app password destroy failed, orphan recorded: {e}");
+            // Re-record only refines the reason; the
+            // pending_delete record from before the row delete
+            // already keeps the credential findable if this
+            // write fails too.
             if let Err(e) = record_credential_orphan(
                 &s.pool,
                 &page.auth_email,
@@ -1230,8 +1326,8 @@ pub(crate) async fn delete_page(
             )
             .await
             {
-                tracing::error!(
-                    "booking credential {} orphan record failed; it expires in 365 days: {e}",
+                tracing::warn!(
+                    "booking credential {} orphan re-record failed: {e}",
                     page.credential_id
                 );
             }
@@ -1350,7 +1446,7 @@ fn when_text(page: &PageRow, start: DateTime<Utc>, end: DateTime<Utc>) -> String
     format!("{} to {} ({})", local(start), local(end), page.timezone)
 }
 
-/// POST /api/v1/booking/pages/:id/bookings/:booking_id/cancel —
+/// POST /api/v1/booking/pages/:id/bookings/:booking_id/cancel:
 /// delete the calendar event, mark cancelled (frees the slot),
 /// mail the guest. Cancelling a booking that is already
 /// cancelled but still carries an event id (overlap-dedupe
@@ -1691,29 +1787,53 @@ fn slot_rejection(page: &PageRow, start: DateTime<Utc>, now: DateTime<Utc>) -> A
     }
 }
 
+/// Outcome of storing the created event's id on the booking.
+#[derive(Debug, PartialEq, Eq)]
+enum PersistEventId {
+    /// Stored on a still-confirmed booking.
+    Persisted,
+    /// The booking left `confirmed` while the event was being
+    /// created (owner cancel, page delete): the id was not
+    /// stored, and the caller must delete the event and send
+    /// no confirmation. Storing it anyway resurrected a
+    /// cancelled booking's event handle and mailed the guest
+    /// a confirmation after the cancellation mail.
+    StatusChanged,
+    /// The write itself failed after retries.
+    Failed,
+}
+
 /// Store the created event's id on the booking, retrying a
-/// transient database failure. `false` when the id could not
-/// be persisted (including the row having vanished): the
-/// caller must not report a booking whose cancel has no event
-/// handle.
-async fn persist_event_id(pool: &sqlx::SqlitePool, booking_id: &str, event_id: &str) -> bool {
+/// transient database failure. The update is conditional on
+/// the booking still being `confirmed` with no event id yet,
+/// so a cancel that lands mid-create wins over the create.
+/// The caller must not report a booking whose cancel has no
+/// event handle, and must not confirm a cancelled one.
+async fn persist_event_id(
+    pool: &sqlx::SqlitePool,
+    booking_id: &str,
+    event_id: &str,
+) -> PersistEventId {
     for attempt in 0..3 {
-        match sqlx::query("UPDATE bookings SET event_id = ?, updated_at = ? WHERE id = ?")
-            .bind(event_id)
-            .bind(auth::now())
-            .bind(booking_id)
-            .execute(pool)
-            .await
+        match sqlx::query(
+            "UPDATE bookings SET event_id = ?, updated_at = ? \
+             WHERE id = ? AND status = 'confirmed' AND event_id IS NULL",
+        )
+        .bind(event_id)
+        .bind(auth::now())
+        .bind(booking_id)
+        .execute(pool)
+        .await
         {
-            Ok(done) if done.rows_affected() == 1 => return true,
-            Ok(_) => return false,
+            Ok(done) if done.rows_affected() == 1 => return PersistEventId::Persisted,
+            Ok(_) => return PersistEventId::StatusChanged,
             Err(e) => {
                 tracing::warn!("booking event id store attempt {} failed: {e}", attempt + 1);
                 tokio::time::sleep(std::time::Duration::from_millis(50)).await;
             }
         }
     }
-    false
+    PersistEventId::Failed
 }
 
 /// POST /api/v1/book/:slug: book one generated slot. Order:
@@ -1862,18 +1982,22 @@ pub(crate) async fn public_book(
         Err(e) => {
             // No event, no booking: free the slot again. Delete
             // the row; if that fails, mark it cancelled (also
-            // frees the slot and the unique index). If both
-            // fail the slot stays locked, so log at error with
-            // the booking id for manual cleanup.
+            // frees the slot and the unique index). Both writes
+            // are conditional on `confirmed`: a booking the
+            // owner cancelled mid-create keeps its cancelled
+            // record (and its cancellation mail stays the last
+            // word). If both fail the slot stays locked, so
+            // log at error with the booking id for cleanup.
             tracing::warn!("booking event create failed: {e}");
-            let deleted = sqlx::query("DELETE FROM bookings WHERE id = ?")
+            let deleted = sqlx::query("DELETE FROM bookings WHERE id = ? AND status = 'confirmed'")
                 .bind(&booking_id)
                 .execute(&s.pool)
                 .await;
             if let Err(del_err) = deleted {
                 tracing::warn!("booking row delete after event failure failed: {del_err}");
                 if let Err(mark_err) = sqlx::query(
-                    "UPDATE bookings SET status = 'cancelled', updated_at = ? WHERE id = ?",
+                    "UPDATE bookings SET status = 'cancelled', updated_at = ? \
+                     WHERE id = ? AND status = 'confirmed'",
                 )
                 .bind(auth::now())
                 .bind(&booking_id)
@@ -1888,20 +2012,32 @@ pub(crate) async fn public_book(
             return Err(ApiError(StatusCode::BAD_GATEWAY, "mail_server_error"));
         }
     };
-    if !persist_event_id(&s.pool, &booking_id, &event.id).await {
-        // The event exists but its id cannot be stored
-        // (finding 1): reporting success would leave a booking
-        // whose cancel cannot delete the event, and the orphan
-        // event would block the slot forever. Fail the booking
-        // instead: delete the event and cancel the row (slot
-        // freed). If the event delete also fails, persist it
-        // as pending cleanup on the cancelled row so the owner
-        // cancel path can retry; if even that write fails, log
-        // both ids at error for manual cleanup.
-        tracing::error!(
-            "booking {booking_id} event {} id store failed; failing the booking",
-            event.id
-        );
+    let persisted = persist_event_id(&s.pool, &booking_id, &event.id).await;
+    if persisted != PersistEventId::Persisted {
+        // The event exists but its id is not on the booking.
+        // Two ways here: the store failed (finding 1), or the
+        // booking left `confirmed` mid-create, e.g. the owner
+        // cancelled it and the guest already has the
+        // cancellation mail. Either way reporting success
+        // would leave a booking whose cancel cannot delete
+        // the event, block the slot, and (after a cancel)
+        // mail a confirmation on top of the cancellation.
+        // Delete the event, send no mail, and fail the
+        // request. If the event delete also fails, persist it
+        // as pending cleanup on the cancelled row so the
+        // owner cancel path can retry; if even that write
+        // fails, log both ids at error for manual cleanup.
+        match persisted {
+            PersistEventId::StatusChanged => tracing::warn!(
+                "booking {booking_id} left confirmed during event create; \
+                 deleting event {} and sending no confirmation",
+                event.id
+            ),
+            _ => tracing::error!(
+                "booking {booking_id} event {} id store failed; failing the booking",
+                event.id
+            ),
+        }
         let deleted = match page.creds(&s) {
             Some(creds) => {
                 s.jmap
@@ -1928,22 +2064,51 @@ pub(crate) async fn public_book(
                 Some(event.id.as_str())
             }
         };
-        if let Err(e) = sqlx::query(
+        // Settle the row without overwriting a cancel that
+        // already landed: a still-confirmed row (store-failed
+        // path) is cancelled with its reason; an
+        // already-cancelled row only gains the pending
+        // cleanup handle, never a rewritten reason.
+        let settled = sqlx::query(
             "UPDATE bookings SET status = 'cancelled', \
              cancel_reason = 'event_id_store_failed', \
-             cleanup_event_id = ?, updated_at = ? WHERE id = ?",
+             cleanup_event_id = ?, updated_at = ? \
+             WHERE id = ? AND status = 'confirmed'",
         )
         .bind(cleanup_event_id)
         .bind(auth::now())
         .bind(&booking_id)
         .execute(&s.pool)
-        .await
-        {
-            tracing::error!(
-                "booking {booking_id} cancel after event id store failure failed; \
-                 orphan event {} may block the slot: {e}",
-                event.id
-            );
+        .await;
+        let needs_cleanup_record = match settled {
+            Ok(done) => done.rows_affected() == 0 && cleanup_event_id.is_some(),
+            Err(e) => {
+                tracing::error!(
+                    "booking {booking_id} cancel after event id store failure failed; \
+                     orphan event {} may block the slot: {e}",
+                    event.id
+                );
+                cleanup_event_id.is_some()
+            }
+        };
+        if needs_cleanup_record {
+            if let Err(e) = sqlx::query(
+                "UPDATE bookings SET cleanup_event_id = ?, updated_at = ? \
+                 WHERE id = ? AND status = 'cancelled' \
+                   AND event_id IS NULL AND cleanup_event_id IS NULL",
+            )
+            .bind(cleanup_event_id)
+            .bind(auth::now())
+            .bind(&booking_id)
+            .execute(&s.pool)
+            .await
+            {
+                tracing::error!(
+                    "booking {booking_id} cleanup record for orphan event {} failed; \
+                     it may block the slot: {e}",
+                    event.id
+                );
+            }
         }
         return Err(ApiError(StatusCode::BAD_GATEWAY, "mail_server_error"));
     }
@@ -2688,7 +2853,10 @@ mod tests {
     }
 
     /// Finding 1: event id persistence reports failure instead
-    /// of warning past it (missing row = not persisted).
+    /// of warning past it (missing row = not persisted). A
+    /// booking cancelled mid-create refuses the id, so the
+    /// caller deletes the event and sends no confirmation
+    /// after the cancellation mail.
     #[tokio::test]
     async fn persist_event_id_reports_failure() {
         let pool = seeded_pool().await;
@@ -2706,14 +2874,51 @@ mod tests {
         )
         .await
         .unwrap();
-        assert!(persist_event_id(&pool, "b1", "ev-1").await);
+        assert_eq!(
+            persist_event_id(&pool, "b1", "ev-1").await,
+            PersistEventId::Persisted
+        );
         let stored: Option<String> =
             sqlx::query_scalar("SELECT event_id FROM bookings WHERE id='b1'")
                 .fetch_one(&pool)
                 .await
                 .unwrap();
         assert_eq!(stored.as_deref(), Some("ev-1"));
-        assert!(!persist_event_id(&pool, "missing", "ev-2").await);
+        assert_eq!(
+            persist_event_id(&pool, "missing", "ev-2").await,
+            PersistEventId::StatusChanged
+        );
+        // Owner cancels while the event is being created: the
+        // late persist must not stamp the event id onto the
+        // cancelled row.
+        insert_booking(
+            &pool,
+            "b2",
+            &page_row("p1", "cal-1"),
+            "G",
+            "g@x.id",
+            None,
+            utc("2026-10-03T09:00:00Z"),
+            utc("2026-10-03T09:30:00Z"),
+            "2026-10-01T00:00:00Z",
+            "2026-09-30T00:00:00Z",
+        )
+        .await
+        .unwrap();
+        sqlx::query("UPDATE bookings SET status='cancelled' WHERE id='b2'")
+            .execute(&pool)
+            .await
+            .unwrap();
+        assert_eq!(
+            persist_event_id(&pool, "b2", "ev-3").await,
+            PersistEventId::StatusChanged
+        );
+        let stored: Option<String> =
+            sqlx::query_scalar("SELECT event_id FROM bookings WHERE id='b2'")
+                .fetch_one(&pool)
+                .await
+                .unwrap();
+        assert_eq!(stored, None, "cancelled booking must not gain an event id");
     }
 
     /// Finding 2: orphan records are idempotent per credential,
@@ -2787,6 +2992,84 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(due.len(), 2);
+    }
+
+    /// Orphan sweep gate and claim: a failed attempt waits
+    /// five minutes from `last_attempt_at`, not from
+    /// creation, and two sweeps racing one due row produce
+    /// exactly one claim.
+    #[tokio::test]
+    async fn credential_orphan_claim_gates_on_last_attempt() {
+        let pool = seeded_pool().await;
+        record_credential_orphan(
+            &pool,
+            "a@x.id",
+            "cred-stuck",
+            "sealed",
+            "destroy_failed",
+            "2026-10-01T00:00:00Z",
+        )
+        .await
+        .unwrap();
+        // First sweep at 01:00 claims it; a racing sweep that
+        // read the same due row loses the compare-and-swap.
+        let due = due_credential_orphans(&pool, "2026-10-01T00:00:00Z", "2026-10-01T00:55:00Z", 10)
+            .await
+            .unwrap();
+        assert_eq!(due.len(), 1);
+        let (id, _, credential_id, _, last_attempt_at) = &due[0];
+        assert_eq!(*last_attempt_at, None);
+        assert!(claim_credential_orphan(
+            &pool,
+            id,
+            credential_id,
+            last_attempt_at.as_deref(),
+            "2026-10-01T01:00:00Z",
+        )
+        .await
+        .unwrap());
+        assert!(!claim_credential_orphan(
+            &pool,
+            id,
+            credential_id,
+            last_attempt_at.as_deref(),
+            "2026-10-01T01:00:01Z",
+        )
+        .await
+        .unwrap());
+        let attempts: i64 = sqlx::query_scalar(
+            "SELECT attempts FROM booking_credential_orphans WHERE credential_id='cred-stuck'",
+        )
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+        assert_eq!(attempts, 1, "only the winning claim counts an attempt");
+        // The destroy failed. One minute later the row is old
+        // by creation but must not be due again; the gate
+        // runs from the 01:00 attempt.
+        let due = due_credential_orphans(&pool, "2026-10-01T00:01:00Z", "2026-10-01T00:56:00Z", 10)
+            .await
+            .unwrap();
+        assert!(
+            due.is_empty(),
+            "retry must wait five minutes from the attempt"
+        );
+        // At 01:06 it is due again, carrying the last attempt
+        // for the next claim.
+        let due = due_credential_orphans(&pool, "2026-10-01T00:06:00Z", "2026-10-01T01:01:00Z", 10)
+            .await
+            .unwrap();
+        assert_eq!(due.len(), 1);
+        assert_eq!(due[0].4.as_deref(), Some("2026-10-01T01:00:00Z"));
+        assert!(claim_credential_orphan(
+            &pool,
+            &due[0].0,
+            &due[0].2,
+            due[0].4.as_deref(),
+            "2026-10-01T01:06:00Z",
+        )
+        .await
+        .unwrap());
     }
 
     /// Finding 14: migration 027's dedupe statement, extracted

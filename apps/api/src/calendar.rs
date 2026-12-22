@@ -37,21 +37,28 @@ const MAX_REMINDER_MINUTES: i64 = 40_320; // four weeks
 const MAX_LOCATION_CHARS: usize = 500;
 const MAX_DESCRIPTION_CHARS: usize = 10_000;
 
-/// IANA zones the contract accepts: the full set browsers
-/// offer (`Intl.supportedValuesOf('timeZone')`, which is where
+/// IANA zones the contract accepts: every zone and link name
+/// in tzdata 2026e (the `Z` and `L` lines of `tzdata.zi`),
+/// unioned with the legacy names browsers and older clients
+/// still offer (`Intl.supportedValuesOf('timeZone')`, where
 /// the web timezone picker gets its values, e.g.
-/// America/Detroit and Asia/Ulaanbaatar) plus UTC forms. No
-/// chrono-tz dependency in the workspace, so this allowlist is
-/// the validation: an arbitrary string must never reach the
-/// mail server as a timeZone (it would store or reject it
+/// Asia/Ho_Chi_Minh, Asia/Kathmandu, Asia/Yangon,
+/// America/Argentina/Buenos_Aires, Atlantic/Faroe, and the
+/// older Atlantic/Faeroe, Asia/Saigon, Asia/Rangoon spellings).
+/// Modern and legacy aliases are both accepted so a stored
+/// event never becomes uneditable over a rename. No chrono-tz
+/// dependency in the workspace, so this allowlist is the
+/// validation: an arbitrary string must never reach the mail
+/// server as a timeZone (it would store or reject it
 /// unpredictably, and a later edit would write it back).
-/// Sorted for binary search; regenerate from the Intl list
-/// when it grows.
+/// Sorted for binary search; regenerate from tzdata.zi plus
+/// the Intl list when either grows.
 const KNOWN_TIMEZONES: &[&str] = &[
     "Africa/Abidjan",
     "Africa/Accra",
     "Africa/Addis_Ababa",
     "Africa/Algiers",
+    "Africa/Asmara",
     "Africa/Asmera",
     "Africa/Bamako",
     "Africa/Bangui",
@@ -97,6 +104,7 @@ const KNOWN_TIMEZONES: &[&str] = &[
     "Africa/Ouagadougou",
     "Africa/Porto-Novo",
     "Africa/Sao_Tome",
+    "Africa/Timbuktu",
     "Africa/Tripoli",
     "Africa/Tunis",
     "Africa/Windhoek",
@@ -105,7 +113,13 @@ const KNOWN_TIMEZONES: &[&str] = &[
     "America/Anguilla",
     "America/Antigua",
     "America/Araguaina",
+    "America/Argentina/Buenos_Aires",
+    "America/Argentina/Catamarca",
+    "America/Argentina/ComodRivadavia",
+    "America/Argentina/Cordoba",
+    "America/Argentina/Jujuy",
     "America/Argentina/La_Rioja",
+    "America/Argentina/Mendoza",
     "America/Argentina/Rio_Gallegos",
     "America/Argentina/Salta",
     "America/Argentina/San_Juan",
@@ -114,6 +128,8 @@ const KNOWN_TIMEZONES: &[&str] = &[
     "America/Argentina/Ushuaia",
     "America/Aruba",
     "America/Asuncion",
+    "America/Atikokan",
+    "America/Atka",
     "America/Bahia",
     "America/Bahia_Banderas",
     "America/Barbados",
@@ -150,7 +166,9 @@ const KNOWN_TIMEZONES: &[&str] = &[
     "America/Edmonton",
     "America/Eirunepe",
     "America/El_Salvador",
+    "America/Ensenada",
     "America/Fort_Nelson",
+    "America/Fort_Wayne",
     "America/Fortaleza",
     "America/Glace_Bay",
     "America/Godthab",
@@ -164,6 +182,7 @@ const KNOWN_TIMEZONES: &[&str] = &[
     "America/Halifax",
     "America/Havana",
     "America/Hermosillo",
+    "America/Indiana/Indianapolis",
     "America/Indiana/Knox",
     "America/Indiana/Marengo",
     "America/Indiana/Petersburg",
@@ -177,7 +196,9 @@ const KNOWN_TIMEZONES: &[&str] = &[
     "America/Jamaica",
     "America/Jujuy",
     "America/Juneau",
+    "America/Kentucky/Louisville",
     "America/Kentucky/Monticello",
+    "America/Knox_IN",
     "America/Kralendijk",
     "America/La_Paz",
     "America/Lima",
@@ -200,33 +221,42 @@ const KNOWN_TIMEZONES: &[&str] = &[
     "America/Moncton",
     "America/Monterrey",
     "America/Montevideo",
+    "America/Montreal",
     "America/Montserrat",
     "America/Nassau",
     "America/New_York",
+    "America/Nipigon",
     "America/Nome",
     "America/Noronha",
     "America/North_Dakota/Beulah",
     "America/North_Dakota/Center",
     "America/North_Dakota/New_Salem",
+    "America/Nuuk",
     "America/Ojinaga",
     "America/Panama",
+    "America/Pangnirtung",
     "America/Paramaribo",
     "America/Phoenix",
     "America/Port-au-Prince",
     "America/Port_of_Spain",
+    "America/Porto_Acre",
     "America/Porto_Velho",
     "America/Puerto_Rico",
     "America/Punta_Arenas",
+    "America/Rainy_River",
     "America/Rankin_Inlet",
     "America/Recife",
     "America/Regina",
     "America/Resolute",
     "America/Rio_Branco",
+    "America/Rosario",
+    "America/Santa_Isabel",
     "America/Santarem",
     "America/Santiago",
     "America/Santo_Domingo",
     "America/Sao_Paulo",
     "America/Scoresbysund",
+    "America/Shiprock",
     "America/Sitka",
     "America/St_Barthelemy",
     "America/St_Johns",
@@ -237,13 +267,16 @@ const KNOWN_TIMEZONES: &[&str] = &[
     "America/Swift_Current",
     "America/Tegucigalpa",
     "America/Thule",
+    "America/Thunder_Bay",
     "America/Tijuana",
     "America/Toronto",
     "America/Tortola",
     "America/Vancouver",
+    "America/Virgin",
     "America/Whitehorse",
     "America/Winnipeg",
     "America/Yakutat",
+    "America/Yellowknife",
     "Antarctica/Casey",
     "Antarctica/Davis",
     "Antarctica/DumontDUrville",
@@ -252,6 +285,7 @@ const KNOWN_TIMEZONES: &[&str] = &[
     "Antarctica/McMurdo",
     "Antarctica/Palmer",
     "Antarctica/Rothera",
+    "Antarctica/South_Pole",
     "Antarctica/Syowa",
     "Antarctica/Troll",
     "Antarctica/Vostok",
@@ -263,6 +297,7 @@ const KNOWN_TIMEZONES: &[&str] = &[
     "Asia/Aqtau",
     "Asia/Aqtobe",
     "Asia/Ashgabat",
+    "Asia/Ashkhabad",
     "Asia/Atyrau",
     "Asia/Baghdad",
     "Asia/Bahrain",
@@ -274,7 +309,11 @@ const KNOWN_TIMEZONES: &[&str] = &[
     "Asia/Brunei",
     "Asia/Calcutta",
     "Asia/Chita",
+    "Asia/Choibalsan",
+    "Asia/Chongqing",
+    "Asia/Chungking",
     "Asia/Colombo",
+    "Asia/Dacca",
     "Asia/Damascus",
     "Asia/Dhaka",
     "Asia/Dili",
@@ -282,16 +321,21 @@ const KNOWN_TIMEZONES: &[&str] = &[
     "Asia/Dushanbe",
     "Asia/Famagusta",
     "Asia/Gaza",
+    "Asia/Harbin",
     "Asia/Hebron",
+    "Asia/Ho_Chi_Minh",
     "Asia/Hong_Kong",
     "Asia/Hovd",
     "Asia/Irkutsk",
+    "Asia/Istanbul",
     "Asia/Jakarta",
     "Asia/Jayapura",
     "Asia/Jerusalem",
     "Asia/Kabul",
     "Asia/Kamchatka",
     "Asia/Karachi",
+    "Asia/Kashgar",
+    "Asia/Kathmandu",
     "Asia/Katmandu",
     "Asia/Khandyga",
     "Asia/Kolkata",
@@ -299,6 +343,7 @@ const KNOWN_TIMEZONES: &[&str] = &[
     "Asia/Kuala_Lumpur",
     "Asia/Kuching",
     "Asia/Kuwait",
+    "Asia/Macao",
     "Asia/Macau",
     "Asia/Magadan",
     "Asia/Makassar",
@@ -328,15 +373,20 @@ const KNOWN_TIMEZONES: &[&str] = &[
     "Asia/Tashkent",
     "Asia/Tbilisi",
     "Asia/Tehran",
+    "Asia/Tel_Aviv",
+    "Asia/Thimbu",
     "Asia/Thimphu",
     "Asia/Tokyo",
     "Asia/Tomsk",
+    "Asia/Ujung_Pandang",
     "Asia/Ulaanbaatar",
+    "Asia/Ulan_Bator",
     "Asia/Urumqi",
     "Asia/Ust-Nera",
     "Asia/Vientiane",
     "Asia/Vladivostok",
     "Asia/Yakutsk",
+    "Asia/Yangon",
     "Asia/Yekaterinburg",
     "Asia/Yerevan",
     "Atlantic/Azores",
@@ -344,28 +394,98 @@ const KNOWN_TIMEZONES: &[&str] = &[
     "Atlantic/Canary",
     "Atlantic/Cape_Verde",
     "Atlantic/Faeroe",
+    "Atlantic/Faroe",
+    "Atlantic/Jan_Mayen",
     "Atlantic/Madeira",
     "Atlantic/Reykjavik",
     "Atlantic/South_Georgia",
     "Atlantic/St_Helena",
     "Atlantic/Stanley",
+    "Australia/ACT",
     "Australia/Adelaide",
     "Australia/Brisbane",
     "Australia/Broken_Hill",
+    "Australia/Canberra",
+    "Australia/Currie",
     "Australia/Darwin",
     "Australia/Eucla",
     "Australia/Hobart",
+    "Australia/LHI",
     "Australia/Lindeman",
     "Australia/Lord_Howe",
     "Australia/Melbourne",
+    "Australia/NSW",
+    "Australia/North",
     "Australia/Perth",
+    "Australia/Queensland",
+    "Australia/South",
     "Australia/Sydney",
+    "Australia/Tasmania",
+    "Australia/Victoria",
+    "Australia/West",
+    "Australia/Yancowinna",
+    "Brazil/Acre",
+    "Brazil/DeNoronha",
+    "Brazil/East",
+    "Brazil/West",
+    "CET",
+    "CST6CDT",
+    "Canada/Atlantic",
+    "Canada/Central",
+    "Canada/Eastern",
+    "Canada/Mountain",
+    "Canada/Newfoundland",
+    "Canada/Pacific",
+    "Canada/Saskatchewan",
+    "Canada/Yukon",
+    "Chile/Continental",
+    "Chile/EasterIsland",
+    "Cuba",
+    "EET",
+    "EST",
+    "EST5EDT",
+    "Egypt",
+    "Eire",
     "Etc/GMT",
+    "Etc/GMT+0",
+    "Etc/GMT+1",
+    "Etc/GMT+10",
+    "Etc/GMT+11",
+    "Etc/GMT+12",
+    "Etc/GMT+2",
+    "Etc/GMT+3",
+    "Etc/GMT+4",
+    "Etc/GMT+5",
+    "Etc/GMT+6",
+    "Etc/GMT+7",
+    "Etc/GMT+8",
+    "Etc/GMT+9",
+    "Etc/GMT-0",
+    "Etc/GMT-1",
+    "Etc/GMT-10",
+    "Etc/GMT-11",
+    "Etc/GMT-12",
+    "Etc/GMT-13",
+    "Etc/GMT-14",
+    "Etc/GMT-2",
+    "Etc/GMT-3",
+    "Etc/GMT-4",
+    "Etc/GMT-5",
+    "Etc/GMT-6",
+    "Etc/GMT-7",
+    "Etc/GMT-8",
+    "Etc/GMT-9",
+    "Etc/GMT0",
+    "Etc/Greenwich",
+    "Etc/UCT",
     "Etc/UTC",
+    "Etc/Universal",
+    "Etc/Zulu",
     "Europe/Amsterdam",
     "Europe/Andorra",
     "Europe/Astrakhan",
     "Europe/Athens",
+    "Europe/Belfast",
     "Europe/Belgrade",
     "Europe/Berlin",
     "Europe/Bratislava",
@@ -396,6 +516,7 @@ const KNOWN_TIMEZONES: &[&str] = &[
     "Europe/Minsk",
     "Europe/Monaco",
     "Europe/Moscow",
+    "Europe/Nicosia",
     "Europe/Oslo",
     "Europe/Paris",
     "Europe/Podgorica",
@@ -412,7 +533,9 @@ const KNOWN_TIMEZONES: &[&str] = &[
     "Europe/Stockholm",
     "Europe/Tallinn",
     "Europe/Tirane",
+    "Europe/Tiraspol",
     "Europe/Ulyanovsk",
+    "Europe/Uzhgorod",
     "Europe/Vaduz",
     "Europe/Vatican",
     "Europe/Vienna",
@@ -420,7 +543,18 @@ const KNOWN_TIMEZONES: &[&str] = &[
     "Europe/Volgograd",
     "Europe/Warsaw",
     "Europe/Zagreb",
+    "Europe/Zaporozhye",
     "Europe/Zurich",
+    "GB",
+    "GB-Eire",
+    "GMT",
+    "GMT+0",
+    "GMT-0",
+    "GMT0",
+    "Greenwich",
+    "HST",
+    "Hongkong",
+    "Iceland",
     "Indian/Antananarivo",
     "Indian/Chagos",
     "Indian/Christmas",
@@ -432,10 +566,28 @@ const KNOWN_TIMEZONES: &[&str] = &[
     "Indian/Mauritius",
     "Indian/Mayotte",
     "Indian/Reunion",
+    "Iran",
+    "Israel",
+    "Jamaica",
+    "Japan",
+    "Kwajalein",
+    "Libya",
+    "MET",
+    "MST",
+    "MST7MDT",
+    "Mexico/BajaNorte",
+    "Mexico/BajaSur",
+    "Mexico/General",
+    "NZ",
+    "NZ-CHAT",
+    "Navajo",
+    "PRC",
+    "PST8PDT",
     "Pacific/Apia",
     "Pacific/Auckland",
     "Pacific/Bougainville",
     "Pacific/Chatham",
+    "Pacific/Chuuk",
     "Pacific/Easter",
     "Pacific/Efate",
     "Pacific/Enderbury",
@@ -447,6 +599,8 @@ const KNOWN_TIMEZONES: &[&str] = &[
     "Pacific/Guadalcanal",
     "Pacific/Guam",
     "Pacific/Honolulu",
+    "Pacific/Johnston",
+    "Pacific/Kanton",
     "Pacific/Kiritimati",
     "Pacific/Kosrae",
     "Pacific/Kwajalein",
@@ -460,17 +614,43 @@ const KNOWN_TIMEZONES: &[&str] = &[
     "Pacific/Pago_Pago",
     "Pacific/Palau",
     "Pacific/Pitcairn",
+    "Pacific/Pohnpei",
     "Pacific/Ponape",
     "Pacific/Port_Moresby",
     "Pacific/Rarotonga",
     "Pacific/Saipan",
+    "Pacific/Samoa",
     "Pacific/Tahiti",
     "Pacific/Tarawa",
     "Pacific/Tongatapu",
     "Pacific/Truk",
     "Pacific/Wake",
     "Pacific/Wallis",
+    "Pacific/Yap",
+    "Poland",
+    "Portugal",
+    "ROC",
+    "ROK",
+    "Singapore",
+    "Turkey",
+    "UCT",
+    "US/Alaska",
+    "US/Aleutian",
+    "US/Arizona",
+    "US/Central",
+    "US/East-Indiana",
+    "US/Eastern",
+    "US/Hawaii",
+    "US/Indiana-Starke",
+    "US/Michigan",
+    "US/Mountain",
+    "US/Pacific",
+    "US/Samoa",
     "UTC",
+    "Universal",
+    "W-SU",
+    "WET",
+    "Zulu",
 ];
 
 fn valid_timezone(tz: &str) -> bool {
@@ -482,7 +662,13 @@ fn valid_timezone(tz: &str) -> bool {
 /// database and covers every zone). There is no tz database
 /// dependency here, so this covers the US/Canada, EU, UK,
 /// south-east Australia, and New Zealand rules; other DST
-/// zones rely on the web check. Returns the transition kind
+/// zones rely on the web check. EU transitions happen at
+/// 01:00 UTC, so the local gap/overlap hour depends on the
+/// zone's standard offset: Azores (-01) 00:00, Lisbon/Faroe/
+/// Canary/Madeira (00) 01:00, central Europe (+01) 02:00,
+/// Athens/Nicosia/eastern Europe (+02) 03:00. One uniform
+/// 02:00 window both accepted nonexistent times and rejected
+/// valid ones outside central Europe. Returns the transition kind
 /// when `dt` falls in a spring-forward gap or a fall-back
 /// repeated hour. Both are rejected by validation: the
 /// contract carries wall time plus zone and cannot encode
@@ -559,6 +745,27 @@ fn dst_transition(tz: &str, dt: chrono::NaiveDateTime) -> Option<&'static str> {
                 | "America/Yakutat"
                 | "America/Yellowknife"
                 | "Atlantic/Bermuda"
+                // Legacy/modern spellings of the same zones.
+                | "America/Indianapolis"
+                | "America/Louisville"
+                | "America/Fort_Wayne"
+                | "America/Knox_IN"
+                | "Canada/Atlantic"
+                | "Canada/Central"
+                | "Canada/Eastern"
+                | "Canada/Mountain"
+                | "Canada/Newfoundland"
+                | "Canada/Pacific"
+                | "Mexico/BajaNorte"
+                | "US/Alaska"
+                | "US/Aleutian"
+                | "US/Central"
+                | "US/East-Indiana"
+                | "US/Eastern"
+                | "US/Indiana-Starke"
+                | "US/Michigan"
+                | "US/Mountain"
+                | "US/Pacific"
         );
     let uk = matches!(
         tz,
@@ -567,11 +774,51 @@ fn dst_transition(tz: &str, dt: chrono::NaiveDateTime) -> Option<&'static str> {
             | "Europe/Jersey"
             | "Europe/Guernsey"
             | "Europe/Isle_of_Man"
+            | "Europe/Belfast"
+            | "GB"
+            | "GB-Eire"
+            | "Eire"
     );
-    let eu = !uk
+    // EU groups by standard offset (see above): the local
+    // transition hour is 01:00 UTC plus the standard offset.
+    let eu_west = matches!(
+        tz,
+        "Europe/Lisbon"
+            | "Atlantic/Madeira"
+            | "Atlantic/Canary"
+            | "Atlantic/Faroe"
+            | "Atlantic/Faeroe"
+            | "Portugal"
+            | "WET"
+    );
+    let eu_east = matches!(
+        tz,
+        "Europe/Athens"
+            | "Europe/Bucharest"
+            | "Europe/Chisinau"
+            | "Europe/Helsinki"
+            | "Europe/Kyiv"
+            | "Europe/Kiev"
+            | "Europe/Mariehamn"
+            | "Europe/Nicosia"
+            | "Europe/Riga"
+            | "Europe/Sofia"
+            | "Europe/Tallinn"
+            | "Europe/Tiraspol"
+            | "Europe/Uzhgorod"
+            | "Europe/Vilnius"
+            | "Europe/Zaporozhye"
+            | "Asia/Nicosia"
+            | "EET"
+    );
+    let eu_central = !uk
+        && !eu_west
+        && !eu_east
         && ((tz.starts_with("Europe/")
             && !matches!(
                 tz,
+                // No-DST Europe: Russia, Turkey, Belarus,
+                // Iceland, and Simferopol (Moscow time).
                 "Europe/Moscow"
                     | "Europe/Istanbul"
                     | "Europe/Minsk"
@@ -583,17 +830,13 @@ fn dst_transition(tz: &str, dt: chrono::NaiveDateTime) -> Option<&'static str> {
                     | "Europe/Ulyanovsk"
                     | "Europe/Astrakhan"
                     | "Europe/Kirov"
+                    | "Europe/Simferopol"
             ))
             || matches!(
                 tz,
-                "Africa/Ceuta"
-                    | "Atlantic/Azores"
-                    | "Atlantic/Madeira"
-                    | "Atlantic/Canary"
-                    | "Atlantic/Faroe"
-                    | "Asia/Nicosia"
-                    | "Asia/Famagusta"
+                "Africa/Ceuta" | "Atlantic/Jan_Mayen" | "CET" | "MET" | "Poland"
             ));
+    let eu = eu_west || eu_east || eu_central || tz == "Atlantic/Azores";
     let au = matches!(
         tz,
         "Australia/Sydney"
@@ -602,10 +845,16 @@ fn dst_transition(tz: &str, dt: chrono::NaiveDateTime) -> Option<&'static str> {
             | "Australia/Hobart"
             | "Australia/Adelaide"
             | "Australia/Currie"
+            | "Australia/ACT"
+            | "Australia/NSW"
+            | "Australia/Victoria"
+            | "Australia/Tasmania"
+            | "Australia/South"
+            | "Australia/Yancowinna"
     );
     let nz = matches!(
         tz,
-        "Pacific/Auckland" | "Antarctica/McMurdo" | "Antarctica/South_Pole"
+        "Pacific/Auckland" | "Antarctica/McMurdo" | "Antarctica/South_Pole" | "NZ"
     );
     // (month, day, start minute, end minute) per transition.
     type Transition = (u32, u32, u32, u32);
@@ -615,9 +864,21 @@ fn dst_transition(tz: &str, dt: chrono::NaiveDateTime) -> Option<&'static str> {
             (11, nth_sunday(year, 11, 1), 60, 120),
         )
     } else if eu {
+        // Same last-Sunday dates for every EU group; only the
+        // local hour moves with the standard offset. Spring
+        // gap and fall overlap share that hour.
+        let start = if tz == "Atlantic/Azores" {
+            0
+        } else if eu_west {
+            60
+        } else if eu_east {
+            180
+        } else {
+            120
+        };
         (
-            (3, last_sunday(year, 3), 120, 180),
-            (10, last_sunday(year, 10), 120, 180),
+            (3, last_sunday(year, 3), start, start + 60),
+            (10, last_sunday(year, 10), start, start + 60),
         )
     } else if uk {
         (
@@ -629,7 +890,7 @@ fn dst_transition(tz: &str, dt: chrono::NaiveDateTime) -> Option<&'static str> {
             (10, nth_sunday(year, 10, 1), 120, 180),
             (4, nth_sunday(year, 4, 1), 120, 180),
         )
-    } else if tz == "Australia/Lord_Howe" {
+    } else if matches!(tz, "Australia/Lord_Howe" | "Australia/LHI") {
         (
             (10, nth_sunday(year, 10, 1), 120, 150),
             (4, nth_sunday(year, 4, 1), 90, 120),
@@ -639,7 +900,7 @@ fn dst_transition(tz: &str, dt: chrono::NaiveDateTime) -> Option<&'static str> {
             (9, last_sunday(year, 9), 120, 180),
             (4, nth_sunday(year, 4, 1), 120, 180),
         )
-    } else if tz == "Pacific/Chatham" {
+    } else if matches!(tz, "Pacific/Chatham" | "NZ-CHAT") {
         (
             (9, last_sunday(year, 9), 165, 225),
             (4, nth_sunday(year, 4, 1), 165, 225),
@@ -974,18 +1235,15 @@ enum InviteKind {
     Cancelled,
 }
 
-async fn send_invite(
-    s: &AppState,
-    u: &CurrentUser,
-    mb: &OwnedMailbox,
-    creds: &Creds,
-    input: &CalendarEventInput,
-    kind: InviteKind,
-) -> bool {
+/// Subject and body for one notification kind. Split per
+/// recipient group on edit (see `update_recipients`): a
+/// newly added attendee gets the invitation wording, never
+/// "updated" for an event they were not on.
+fn invite_message(input: &CalendarEventInput, kind: InviteKind) -> (String, String) {
     let when = if input.all_day {
         format!(
             "{} (all day, {})",
-            &input.start[..10.min(input.start.len())],
+            input.start.get(..10).unwrap_or(&input.start),
             input.timezone
         )
     } else {
@@ -1018,18 +1276,58 @@ async fn send_invite(
     if let Some(description) = &input.description {
         text += &format!("\n{description}\n");
     }
+    let subject = clean_subject(&format!(
+        "{}: {}",
+        match kind {
+            InviteKind::Invitation => "Invitation",
+            InviteKind::Updated => "Updated invitation",
+            InviteKind::Cancelled => "Cancelled",
+        },
+        input.title
+    ));
+    (subject, text)
+}
+
+/// Recipient groups for an edit, in input order: newly added
+/// attendees (invitation), continuing attendees (update), and
+/// removed attendees (cancellation). Case-insensitive, like
+/// participant matching in the mail crate.
+fn update_recipients(
+    existing: &[String],
+    updated: &[String],
+) -> (Vec<String>, Vec<String>, Vec<String>) {
+    let has = |list: &[String], email: &str| list.iter().any(|a| a.eq_ignore_ascii_case(email));
+    let added = updated
+        .iter()
+        .filter(|a| !has(existing, a))
+        .cloned()
+        .collect();
+    let continuing = updated
+        .iter()
+        .filter(|a| has(existing, a))
+        .cloned()
+        .collect();
+    let removed = existing
+        .iter()
+        .filter(|a| !has(updated, a))
+        .cloned()
+        .collect();
+    (added, continuing, removed)
+}
+
+async fn send_invite(
+    s: &AppState,
+    u: &CurrentUser,
+    mb: &OwnedMailbox,
+    creds: &Creds,
+    input: &CalendarEventInput,
+    kind: InviteKind,
+) -> bool {
+    let (subject, text) = invite_message(input, kind);
     let compose = Compose {
         from: mb.email.clone(),
         to: input.attendees.clone(),
-        subject: clean_subject(&format!(
-            "{}: {}",
-            match kind {
-                InviteKind::Invitation => "Invitation",
-                InviteKind::Updated => "Updated invitation",
-                InviteKind::Cancelled => "Cancelled",
-            },
-            input.title
-        )),
+        subject,
         text,
         ..Default::default()
     };
@@ -1170,8 +1468,9 @@ pub(crate) async fn create_event(
 }
 
 /// PATCH .../events/:event_id — full-field replace. Attendees
-/// are notified: current attendees get the update, removed
-/// attendees get a cancellation. The response marks partial
+/// are notified per group: newly added attendees get an
+/// invitation, continuing attendees the update, removed
+/// attendees a cancellation. The response marks partial
 /// success (re-read or notification failure) instead of a
 /// plain 200 that looks complete.
 pub(crate) async fn update_event(
@@ -1232,23 +1531,23 @@ pub(crate) async fn update_event(
         input.attendees.len(),
     )
     .await;
-    let removed: Vec<String> = existing
-        .attendees
-        .iter()
-        .filter(|a| !input.attendees.contains(a))
-        .cloned()
-        .collect();
+    // Per-recipient kind: added attendees get an invitation,
+    // continuing attendees the update, removed the cancel.
+    let (added, continuing, removed) = update_recipients(&existing.attendees, &input.attendees);
     let mut invite_sent = true;
     let mut notified = false;
-    if !input.attendees.is_empty() {
+    for (recipients, kind) in [
+        (added, InviteKind::Invitation),
+        (continuing, InviteKind::Updated),
+        (removed, InviteKind::Cancelled),
+    ] {
+        if recipients.is_empty() {
+            continue;
+        }
         notified = true;
-        invite_sent &= send_invite(&s, &u, &mb, &creds, &input, InviteKind::Updated).await;
-    }
-    if !removed.is_empty() {
-        notified = true;
-        let mut cancel = input.clone();
-        cancel.attendees = removed;
-        invite_sent &= send_invite(&s, &u, &mb, &creds, &cancel, InviteKind::Cancelled).await;
+        let mut mail = input.clone();
+        mail.attendees = recipients;
+        invite_sent &= send_invite(&s, &u, &mb, &creds, &mail, kind).await;
     }
     let partial = !reread_ok || (notified && !invite_sent);
     Ok(Json(json!({
@@ -1463,12 +1762,133 @@ mod tests {
             "Europe/Kyiv",
             "Pacific/Chatham",
             "UTC",
+            // Modern names browsers offer.
+            "Asia/Ho_Chi_Minh",
+            "Asia/Kathmandu",
+            "Asia/Yangon",
+            "America/Argentina/Buenos_Aires",
+            "Atlantic/Faroe",
+            "Africa/Asmara",
+            "America/Nuuk",
+            "Asia/Choibalsan",
+            "Europe/Nicosia",
+            "Pacific/Kanton",
+            // Legacy aliases of the same zones.
+            "Atlantic/Faeroe",
+            "Asia/Saigon",
+            "Asia/Katmandu",
+            "Asia/Rangoon",
+            "America/Buenos_Aires",
+            "America/Indianapolis",
+            "America/Louisville",
+            "Europe/Kiev",
+            "US/Eastern",
+            "Canada/Pacific",
+            "Etc/GMT+7",
         ] {
             let mut b = body();
             b.timezone = tz.into();
             assert!(validate(b).is_ok(), "{tz}");
         }
         assert!(KNOWN_TIMEZONES.windows(2).all(|w| w[0] < w[1]));
+        assert!(KNOWN_TIMEZONES.len() >= 590);
+    }
+
+    #[test]
+    fn dst_transition_hour_per_eu_zone() {
+        // 2026 EU transitions: spring Sun 2026-03-29, fall Sun
+        // 2026-10-25, both 01:00 UTC. (tz, spring valid start,
+        // spring gap start, fall valid start, fall overlap
+        // start); each event lasts one hour.
+        let cases = [
+            // Azores (std -01): gap/overlap 00:00-01:00.
+            ("Atlantic/Azores", "01:30", "00:30", "01:30", "00:30"),
+            // Lisbon/Faroe (std 00): 01:00-02:00.
+            ("Europe/Lisbon", "02:30", "01:30", "02:30", "01:30"),
+            ("Atlantic/Faroe", "02:30", "01:30", "00:30", "01:30"),
+            ("Atlantic/Faeroe", "02:30", "01:30", "00:30", "01:30"),
+            ("Atlantic/Canary", "02:30", "01:30", "02:30", "01:30"),
+            // Central (std +01): 02:00-03:00.
+            ("Europe/Rome", "03:30", "02:30", "03:30", "02:30"),
+            // Athens/Nicosia (std +02): 03:00-04:00. 02:30 is a
+            // valid spring/fall wall time there.
+            ("Europe/Athens", "02:30", "03:30", "02:30", "03:30"),
+            ("Asia/Nicosia", "02:30", "03:30", "02:30", "03:30"),
+            ("Europe/Nicosia", "02:30", "03:30", "02:30", "03:30"),
+        ];
+        for (tz, spring_ok, spring_gap, fall_ok, fall_amb) in cases {
+            for (date, ok, bad) in [
+                ("2026-03-29", spring_ok, spring_gap),
+                ("2026-10-25", fall_ok, fall_amb),
+            ] {
+                let mut b = body();
+                b.timezone = tz.into();
+                // 29-minute event inside the same hour, so the
+                // end cannot stray into the transition hour.
+                b.start = format!("{date}T{ok}:00");
+                b.end = format!("{date}T{}:59:00", &ok[..2]);
+                assert!(validate(b).is_ok(), "{tz} {date} {ok} must be valid");
+                let mut b = body();
+                b.timezone = tz.into();
+                b.start = format!("{date}T{bad}:00");
+                b.end = format!("{date}T{}:59:00", &bad[..2]);
+                assert_invalid(b);
+            }
+        }
+        // Simferopol has no DST: EU transition hours are fine.
+        for date in ["2026-03-29", "2026-10-25"] {
+            let mut b = body();
+            b.timezone = "Europe/Simferopol".into();
+            b.start = format!("{date}T02:30:00");
+            b.end = format!("{date}T03:30:00");
+            assert!(validate(b).is_ok(), "Simferopol {date}");
+        }
+        // Famagusta is permanent UTC+3 since 2016, no DST:
+        // 03:xx on EU transition Sundays is a valid wall time.
+        for date in ["2026-03-29", "2026-10-25"] {
+            let mut b = body();
+            b.timezone = "Asia/Famagusta".into();
+            b.start = format!("{date}T03:30:00");
+            b.end = format!("{date}T04:30:00");
+            assert!(validate(b).is_ok(), "Famagusta {date}");
+        }
+        // Indianapolis/Louisville follow US rules.
+        for tz in [
+            "America/Indianapolis",
+            "America/Louisville",
+            "America/Indiana/Indianapolis",
+            "America/Kentucky/Louisville",
+        ] {
+            for (start, end) in [
+                ("2026-03-08T02:30:00", "2026-03-08T03:30:00"),
+                ("2026-11-01T01:30:00", "2026-11-01T02:30:00"),
+            ] {
+                let mut b = body();
+                b.timezone = tz.into();
+                b.start = start.into();
+                b.end = end.into();
+                assert_invalid(b);
+            }
+        }
+    }
+
+    #[test]
+    fn update_recipients_split_invitation_from_update() {
+        let existing = vec!["bob@example.com".to_string(), "gone@example.com".into()];
+        let updated = vec!["BOB@example.com".to_string(), "new@example.com".into()];
+        let (added, continuing, removed) = update_recipients(&existing, &updated);
+        assert_eq!(added, vec!["new@example.com"]);
+        assert_eq!(continuing, vec!["BOB@example.com"]);
+        assert_eq!(removed, vec!["gone@example.com"]);
+        // Subject/body follow the group: the new attendee is
+        // invited, not told the event "was updated".
+        let input = validate(body()).unwrap();
+        let (subject, text) = invite_message(&input, InviteKind::Invitation);
+        assert_eq!(subject, "Invitation: Standup");
+        assert!(text.starts_with("You are invited"), "{text}");
+        let (subject, text) = invite_message(&input, InviteKind::Updated);
+        assert_eq!(subject, "Updated invitation: Standup");
+        assert!(text.contains("was updated"), "{text}");
     }
 
     #[test]

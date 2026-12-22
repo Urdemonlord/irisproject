@@ -22,23 +22,48 @@
 //! followed manually, at most three, and each hop goes through the
 //! same validation and pinning. The body is capped at 5 MiB while
 //! streaming and must arrive as `image/*`.
+//!
+//! Resource bounds: one total deadline covers queueing for a
+//! fetch slot, DNS resolution, every redirect hop, and the
+//! body stream, and a semaphore caps concurrent fetches, so
+//! a slow or hostile image host cannot hold unbounded
+//! connections and buffered bodies. The client never uses an
+//! environment proxy: a proxy would resolve and connect on
+//! our behalf and silently bypass the address pinning.
 
 use crate::{ApiError, ApiResult, CurrentUser};
 use axum::{
     extract::Query,
     http::{header, StatusCode},
     response::IntoResponse,
-    Extension,
+    Extension, Json,
 };
 use iris_mail::imap::{is_public_ip, resolve_public, validate_host};
 use serde::Deserialize;
+use serde_json::json;
 use std::net::{IpAddr, SocketAddr};
 use std::time::Duration;
+use tokio::sync::Semaphore;
 
 const MAX_IMAGE_BYTES: usize = 5 * 1024 * 1024;
 const MAX_REDIRECTS: usize = 3;
+/// Per-hop client timeout; the total deadline below is the
+/// real bound across hops.
 const FETCH_TIMEOUT: Duration = Duration::from_secs(10);
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(5);
+/// Whole-request budget: semaphore queue, DNS, redirects,
+/// and body. Without it three 10s hops plus resolution
+/// could hold a request for about 40 seconds.
+const TOTAL_DEADLINE: Duration = Duration::from_secs(15);
+/// Concurrent upstream fetches. Each buffers up to 5 MiB,
+/// so this also bounds proxy body memory at about 40 MiB.
+const MAX_CONCURRENT_FETCHES: usize = 8;
+static FETCH_SEMAPHORE: Semaphore = Semaphore::const_new(MAX_CONCURRENT_FETCHES);
+/// Inert even if navigated to directly (an SVG must not run
+/// script on the app origin). Success and error responses
+/// both carry it; csp_headers in main.rs leaves this route's
+/// policy alone.
+const CSP_SANDBOX: &str = "default-src 'none'; sandbox";
 
 #[derive(Deserialize)]
 pub(crate) struct ImgProxyQuery {
@@ -172,7 +197,37 @@ fn push_capped(buf: &mut Vec<u8>, chunk: &[u8]) -> Result<(), ProxyError> {
     Ok(())
 }
 
+/// Fetch under the total deadline and the concurrency cap.
+/// The deadline covers waiting for a fetch slot too: a queue
+/// that never drains answers 502 in bounded time instead of
+/// piling up requests, each holding a buffered body.
 async fn fetch_image(raw: &str) -> Result<(String, Vec<u8>), ProxyError> {
+    fetch_with_deadline(TOTAL_DEADLINE, async {
+        let _permit = FETCH_SEMAPHORE
+            .acquire()
+            .await
+            .map_err(|_| ProxyError::Upstream)?;
+        fetch_image_inner(raw).await
+    })
+    .await
+}
+
+/// Run one fetch future under a hard deadline. Dropping the
+/// future on expiry closes the upstream connection and
+/// releases the semaphore permit.
+async fn fetch_with_deadline<F>(
+    deadline: Duration,
+    fetch: F,
+) -> Result<(String, Vec<u8>), ProxyError>
+where
+    F: std::future::Future<Output = Result<(String, Vec<u8>), ProxyError>>,
+{
+    tokio::time::timeout(deadline, fetch)
+        .await
+        .map_err(|_| ProxyError::Upstream)?
+}
+
+async fn fetch_image_inner(raw: &str) -> Result<(String, Vec<u8>), ProxyError> {
     let mut url = validate_url(raw)?;
     let mut hops = 0usize;
     loop {
@@ -186,6 +241,11 @@ async fn fetch_image(raw: &str) -> Result<(String, Vec<u8>), ProxyError> {
         let mut builder = reqwest::Client::builder()
             .redirect(reqwest::redirect::Policy::none())
             .https_only(true)
+            // Never an environment proxy (HTTP_PROXY and
+            // friends): the proxy would do its own DNS and
+            // connect, bypassing the validated-address pinning
+            // below and reopening the rebinding hole.
+            .no_proxy()
             .connect_timeout(CONNECT_TIMEOUT)
             .timeout(FETCH_TIMEOUT);
         // Pin the validated answers. An IP-literal host needs no
@@ -240,25 +300,51 @@ pub(crate) async fn img_proxy(
     Extension(_u): Extension<CurrentUser>,
     Query(q): Query<ImgProxyQuery>,
 ) -> ApiResult {
-    let (content_type, bytes) = fetch_image(&q.u).await.map_err(ApiError::from)?;
-    Ok((
+    match fetch_image(&q.u).await {
+        Ok((content_type, bytes)) => Ok((
+            [
+                (header::CONTENT_TYPE, content_type),
+                // Private: a shared cache must not serve one
+                // reader's proxied image (and its tracking
+                // token) to another. Short max-age: the
+                // session is only checked when the browser
+                // actually asks us, so a cached copy keeps
+                // displaying after sign-out or after remote
+                // images are switched off, for up to max-age.
+                // Five minutes bounds that window while still
+                // deduping repeat opens inside one reading
+                // session; no-store would refetch (and
+                // re-notify the sender's host) on every open.
+                (header::CACHE_CONTROL, "private, max-age=300".to_string()),
+                (header::X_CONTENT_TYPE_OPTIONS, "nosniff".to_string()),
+                (header::CONTENT_SECURITY_POLICY, CSP_SANDBOX.to_string()),
+            ],
+            bytes,
+        )
+            .into_response()),
+        Err(e) => Ok(proxy_error_response(e)),
+    }
+}
+
+/// Error answer with the same inert headers as a success:
+/// this route is exempt from the shell CSP in main.rs, so an
+/// error that skipped these headers would be the one
+/// response on the app origin with no sandbox policy at
+/// all. Errors are never cached: a transient upstream
+/// failure or a blocked host must be re-decided next open,
+/// not replayed from the browser cache.
+fn proxy_error_response(e: ProxyError) -> axum::response::Response {
+    let ApiError(status, code) = ApiError::from(e);
+    (
+        status,
         [
-            (header::CONTENT_TYPE, content_type),
-            // Private: a shared cache must not serve one reader's
-            // proxied image (and its tracking token) to another.
-            (header::CACHE_CONTROL, "private, max-age=86400".to_string()),
+            (header::CACHE_CONTROL, "no-store".to_string()),
             (header::X_CONTENT_TYPE_OPTIONS, "nosniff".to_string()),
-            // Inert even if navigated to directly (an SVG must not
-            // run script on the app origin). csp_headers in main.rs
-            // leaves this route's policy alone.
-            (
-                header::CONTENT_SECURITY_POLICY,
-                "default-src 'none'; sandbox".to_string(),
-            ),
+            (header::CONTENT_SECURITY_POLICY, CSP_SANDBOX.to_string()),
         ],
-        bytes,
+        Json(json!({ "error": code })),
     )
-        .into_response())
+        .into_response()
 }
 
 #[cfg(test)]
@@ -355,6 +441,46 @@ mod tests {
                 "{raw:?}"
             );
         }
+    }
+
+    #[tokio::test]
+    async fn total_deadline_bounds_a_stuck_fetch() {
+        // A fetch that never answers (stuck DNS, slow hop,
+        // trickling body) is cut by the total deadline, not
+        // by the per-hop client timeout.
+        let stuck = fetch_with_deadline(Duration::from_millis(20), async {
+            tokio::time::sleep(Duration::from_secs(60)).await;
+            Ok(("image/png".to_string(), Vec::new()))
+        })
+        .await;
+        assert_eq!(stuck, Err(ProxyError::Upstream));
+        assert_eq!(TOTAL_DEADLINE, Duration::from_secs(15));
+    }
+
+    #[test]
+    fn concurrent_fetches_are_capped() {
+        // The semaphore is the concurrency bound; each fetch
+        // buffers up to MAX_IMAGE_BYTES, so the cap also
+        // bounds buffered body memory.
+        assert_eq!(MAX_CONCURRENT_FETCHES, 8);
+        let sem = Semaphore::const_new(MAX_CONCURRENT_FETCHES);
+        let permits = sem.try_acquire_many(MAX_CONCURRENT_FETCHES as u32).unwrap();
+        assert!(sem.try_acquire().is_err(), "cap must refuse a ninth fetch");
+        drop(permits);
+        assert!(sem.try_acquire().is_ok());
+    }
+
+    #[test]
+    fn error_responses_carry_sandbox_headers_and_no_store() {
+        let resp = proxy_error_response(ProxyError::Blocked);
+        assert_eq!(resp.status(), StatusCode::FORBIDDEN);
+        let headers = resp.headers();
+        assert_eq!(
+            headers[header::CONTENT_SECURITY_POLICY],
+            "default-src 'none'; sandbox"
+        );
+        assert_eq!(headers[header::X_CONTENT_TYPE_OPTIONS], "nosniff");
+        assert_eq!(headers[header::CACHE_CONTROL], "no-store");
     }
 
     #[test]
