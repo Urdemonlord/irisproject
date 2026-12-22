@@ -22,10 +22,10 @@ use axum::{
     Extension, Json,
 };
 use iris_config::limits::SENDS_PER_HOUR;
-use iris_mail::calendar::parse_local;
+use iris_mail::calendar::{format_local, parse_local, recurrence_rule_supported};
 use iris_mail::{CalendarEventInput, Compose, Recurrence};
 use serde::Deserialize;
-use serde_json::json;
+use serde_json::{json, Value};
 
 const MAX_TITLE_CHARS: usize = 200;
 const MAX_TIMEZONE_CHARS: usize = 64;
@@ -33,6 +33,103 @@ const MAX_ATTENDEES: usize = 50;
 const MAX_REMINDER_MINUTES: i64 = 40_320; // four weeks
 const MAX_LOCATION_CHARS: usize = 500;
 const MAX_DESCRIPTION_CHARS: usize = 10_000;
+
+/// Known IANA zones the contract accepts. No chrono-tz
+/// dependency in the workspace, so this allowlist is the
+/// validation: an arbitrary string must never reach the mail
+/// server as a timeZone (it would store or reject it
+/// unpredictably, and a later edit would write it back).
+const KNOWN_TIMEZONES: &[&str] = &[
+    "UTC",
+    "Etc/UTC",
+    "Etc/GMT",
+    "Asia/Jakarta",
+    "Asia/Pontianak",
+    "Asia/Makassar",
+    "Asia/Jayapura",
+    "Asia/Singapore",
+    "Asia/Kuala_Lumpur",
+    "Asia/Bangkok",
+    "Asia/Ho_Chi_Minh",
+    "Asia/Manila",
+    "Asia/Hong_Kong",
+    "Asia/Shanghai",
+    "Asia/Taipei",
+    "Asia/Tokyo",
+    "Asia/Seoul",
+    "Asia/Kolkata",
+    "Asia/Karachi",
+    "Asia/Dhaka",
+    "Asia/Kathmandu",
+    "Asia/Colombo",
+    "Asia/Yangon",
+    "Asia/Dubai",
+    "Asia/Riyadh",
+    "Asia/Tehran",
+    "Asia/Jerusalem",
+    "Asia/Istanbul",
+    "Europe/London",
+    "Europe/Dublin",
+    "Europe/Lisbon",
+    "Europe/Paris",
+    "Europe/Berlin",
+    "Europe/Madrid",
+    "Europe/Rome",
+    "Europe/Amsterdam",
+    "Europe/Brussels",
+    "Europe/Vienna",
+    "Europe/Zurich",
+    "Europe/Stockholm",
+    "Europe/Oslo",
+    "Europe/Copenhagen",
+    "Europe/Helsinki",
+    "Europe/Athens",
+    "Europe/Warsaw",
+    "Europe/Prague",
+    "Europe/Budapest",
+    "Europe/Bucharest",
+    "Europe/Kyiv",
+    "Europe/Kiev",
+    "Europe/Moscow",
+    "Africa/Cairo",
+    "Africa/Lagos",
+    "Africa/Johannesburg",
+    "Africa/Nairobi",
+    "Africa/Casablanca",
+    "America/New_York",
+    "America/Chicago",
+    "America/Denver",
+    "America/Los_Angeles",
+    "America/Phoenix",
+    "America/Anchorage",
+    "America/Toronto",
+    "America/Vancouver",
+    "America/Mexico_City",
+    "America/Bogota",
+    "America/Lima",
+    "America/Santiago",
+    "America/Sao_Paulo",
+    "America/Argentina/Buenos_Aires",
+    "Australia/Sydney",
+    "Australia/Melbourne",
+    "Australia/Brisbane",
+    "Australia/Adelaide",
+    "Australia/Perth",
+    "Pacific/Auckland",
+    "Pacific/Honolulu",
+];
+
+fn valid_timezone(tz: &str) -> bool {
+    KNOWN_TIMEZONES.contains(&tz)
+}
+
+/// Strip CR/LF (and other controls) from a mail subject line:
+/// an event title must never inject headers.
+fn clean_subject(text: &str) -> String {
+    text.chars()
+        .map(|c| if c.is_control() { ' ' } else { c })
+        .collect()
+}
 
 fn invalid() -> ApiError {
     ApiError(StatusCode::BAD_REQUEST, "invalid_event")
@@ -73,6 +170,8 @@ pub(crate) async fn list_calendars(State(s): S, Extension(u): Extension<CurrentU
     .fetch_all(&s.pool)
     .await?;
     let mut calendars = Vec::new();
+    let mut attempted = 0usize;
+    let mut failed = 0usize;
     for (mailbox_id, email, kind, account_id) in rows {
         let creds = if kind == "shared" {
             Some(u.creds.clone())
@@ -84,6 +183,7 @@ pub(crate) async fn list_calendars(State(s): S, Extension(u): Extension<CurrentU
             // to show until the user unlocks the mailbox.
             continue;
         };
+        attempted += 1;
         match s
             .jmap
             .list_calendars(&creds.user, &creds.pass, &account_id)
@@ -102,9 +202,16 @@ pub(crate) async fn list_calendars(State(s): S, Extension(u): Extension<CurrentU
                 }
             }
             Err(e) => {
+                failed += 1;
                 tracing::warn!("calendars for mailbox {mailbox_id} skipped: {e}");
             }
         }
+    }
+    // Partial failure still lists what loaded; total failure is
+    // a mail-server error, not an empty calendar list the user
+    // would read as "my calendars are gone".
+    if attempted > 0 && failed == attempted {
+        return Err(ApiError(StatusCode::BAD_GATEWAY, "mail_server_error"));
     }
     Ok(Json(json!({ "calendars": calendars })).into_response())
 }
@@ -115,7 +222,19 @@ pub(crate) struct EventsQuery {
     pub(crate) before: Option<String>,
 }
 
+/// Widest event window one request may expand recurrences
+/// over. A year plus slack covers a month view with margin;
+/// unbounded expansion is refused outright.
+const MAX_WINDOW_DAYS: i64 = 370;
+
 /// GET .../events?after=&before= — local ISO window bounds.
+/// Both bounds are required (recurrence expansion over an
+/// unbounded window is a server-side DoS), the window is
+/// capped, and bounds are normalized to canonical local form
+/// before they reach the mail server. The contract carries no
+/// client timezone, so bounds keep the server's default
+/// interpretation; booking passes its page timezone through
+/// the mail layer directly.
 pub(crate) async fn list_events(
     State(s): S,
     Extension(u): Extension<CurrentUser>,
@@ -123,10 +242,13 @@ pub(crate) async fn list_events(
     Query(q): Query<EventsQuery>,
 ) -> ApiResult {
     let (mb, creds) = resolve(&s, &u, &mailbox_id).await?;
-    for bound in [&q.after, &q.before].into_iter().flatten() {
-        if parse_local(bound).is_none() {
-            return Err(invalid());
-        }
+    let (Some(after_raw), Some(before_raw)) = (&q.after, &q.before) else {
+        return Err(invalid());
+    };
+    let after = parse_local(after_raw).ok_or_else(invalid)?;
+    let before = parse_local(before_raw).ok_or_else(invalid)?;
+    if before <= after || before - after > chrono::Duration::days(MAX_WINDOW_DAYS) {
+        return Err(invalid());
     }
     check_read_limit(&s, &u).await?;
     let events = s
@@ -136,8 +258,9 @@ pub(crate) async fn list_events(
             &creds.pass,
             &mb.account_id,
             &calendar_id,
-            q.after.as_deref(),
-            q.before.as_deref(),
+            Some(&format_local(after)),
+            Some(&format_local(before)),
+            None,
         )
         .await?;
     Ok(Json(json!({ "events": events })).into_response())
@@ -166,6 +289,12 @@ pub(crate) struct EventBody {
     attendees: Vec<String>,
     #[serde(default = "default_recurrence")]
     recurrence: String,
+    /// Opaque stored rule carried back on edit (see mail
+    /// crate). Absent means the enum above is authoritative,
+    /// and an edit of an event whose stored rule the enum
+    /// cannot express is refused instead of destroying it.
+    #[serde(default)]
+    recurrence_rule: Option<Value>,
     #[serde(default)]
     reminder_minutes: Option<i64>,
 }
@@ -178,18 +307,29 @@ fn default_recurrence() -> String {
 /// encodes; any failure is the one `invalid_event` error.
 fn validate(b: EventBody) -> Result<CalendarEventInput, ApiError> {
     let title = b.title.trim().to_string();
-    if title.is_empty() || title.chars().count() > MAX_TITLE_CHARS {
+    if title.is_empty()
+        || title.chars().count() > MAX_TITLE_CHARS
+        || title.chars().any(char::is_control)
+    {
         return Err(invalid());
     }
     let start = parse_local(&b.start).ok_or_else(invalid)?;
     let end = parse_local(&b.end).ok_or_else(invalid)?;
+    // All-day events are dates: force midnight so a time-of-day
+    // cannot shift the day the event blocks.
+    let (start, end) = if b.all_day {
+        let midnight = |t: chrono::NaiveDateTime| t.date().and_hms_opt(0, 0, 0).ok_or_else(invalid);
+        (midnight(start)?, midnight(end)?)
+    } else {
+        (start, end)
+    };
     // Timed events need a positive length; an all-day event may
     // end on its start date (single day, end == start).
     if end < start || (!b.all_day && end == start) {
         return Err(invalid());
     }
     let timezone = b.timezone.trim().to_string();
-    if timezone.is_empty() || timezone.chars().count() > MAX_TIMEZONE_CHARS {
+    if timezone.chars().count() > MAX_TIMEZONE_CHARS || !valid_timezone(&timezone) {
         return Err(invalid());
     }
     if b.attendees.len() > MAX_ATTENDEES {
@@ -206,6 +346,21 @@ fn validate(b: EventBody) -> Result<CalendarEventInput, ApiError> {
         }
     }
     let recurrence = Recurrence::parse(&b.recurrence).ok_or_else(invalid)?;
+    // A carried opaque rule must at least be a bounded object
+    // naming a known frequency; it is stored verbatim.
+    if let Some(rule) = &b.recurrence_rule {
+        let frequency = rule
+            .as_object()
+            .and_then(|o| o.get("frequency"))
+            .and_then(Value::as_str);
+        let known = matches!(
+            frequency,
+            Some("secondly" | "minutely" | "hourly" | "daily" | "weekly" | "monthly" | "yearly")
+        );
+        if !known || rule.to_string().len() > 2000 {
+            return Err(invalid());
+        }
+    }
     if let Some(minutes) = b.reminder_minutes {
         if !(0..=MAX_REMINDER_MINUTES).contains(&minutes) {
             return Err(invalid());
@@ -220,14 +375,15 @@ fn validate(b: EventBody) -> Result<CalendarEventInput, ApiError> {
     };
     Ok(CalendarEventInput {
         title,
-        start: b.start.trim().to_string(),
-        end: b.end.trim().to_string(),
+        start: format_local(start),
+        end: format_local(end),
         all_day: b.all_day,
         timezone,
         location: clean(b.location, MAX_LOCATION_CHARS)?,
         description: clean(b.description, MAX_DESCRIPTION_CHARS)?,
         attendees,
         recurrence,
+        recurrence_rule: b.recurrence_rule,
         reminder_minutes: b.reminder_minutes,
     })
 }
@@ -264,6 +420,14 @@ async fn send_invite(
         "You are invited to \"{}\".\n\nWhen: {}\n",
         input.title, when
     );
+    if input.recurrence_rule.is_some() || input.recurrence != Recurrence::None {
+        let frequency = input
+            .recurrence_rule
+            .as_ref()
+            .and_then(|r| r["frequency"].as_str())
+            .unwrap_or_else(|| input.recurrence.as_str());
+        text += &format!("Repeats: {frequency}.\n");
+    }
     if let Some(location) = &input.location {
         text += &format!("Where: {location}\n");
     }
@@ -273,7 +437,7 @@ async fn send_invite(
     let compose = Compose {
         from: mb.email.clone(),
         to: input.attendees.clone(),
-        subject: format!("Invitation: {}", input.title),
+        subject: clean_subject(&format!("Invitation: {}", input.title)),
         text,
         ..Default::default()
     };
@@ -325,7 +489,9 @@ async fn send_invite(
     };
     if let Err(e) = sent {
         tracing::warn!("calendar invite send failed: {e}");
-        let _ = iris_database::sending::refund_send_slot(&s.pool, &slot_id).await;
+        if let Err(e) = iris_database::sending::refund_send_slot(&s.pool, &slot_id).await {
+            tracing::warn!("calendar invite send-slot refund failed: {e}");
+        }
         return false;
     }
     true
@@ -410,6 +576,29 @@ pub(crate) async fn update_event(
 ) -> ApiResult {
     let (mb, creds) = resolve(&s, &u, &mailbox_id).await?;
     let input = validate(b)?;
+    // Verify the event lives in the named calendar, and refuse
+    // to destroy a foreign recurrence rule the client did not
+    // carry back opaque: a clear 400, not a silent rewrite to
+    // none/daily/weekly/monthly.
+    let existing = s
+        .jmap
+        .get_event(
+            &creds.user,
+            &creds.pass,
+            &mb.account_id,
+            &calendar_id,
+            &event_id,
+        )
+        .await?
+        .ok_or(ApiError(StatusCode::NOT_FOUND, "not_found"))?;
+    if existing.calendar_id != calendar_id {
+        return Err(ApiError(StatusCode::NOT_FOUND, "not_found"));
+    }
+    if let Some(rule) = &existing.recurrence_rule {
+        if !recurrence_rule_supported(rule) && input.recurrence_rule.is_none() {
+            return Err(ApiError(StatusCode::BAD_REQUEST, "unsupported_recurrence"));
+        }
+    }
     let event = s
         .jmap
         .update_event(
@@ -442,7 +631,13 @@ pub(crate) async fn delete_event(
 ) -> ApiResult {
     let (mb, creds) = resolve(&s, &u, &mailbox_id).await?;
     s.jmap
-        .delete_event(&creds.user, &creds.pass, &mb.account_id, &event_id)
+        .delete_event(
+            &creds.user,
+            &creds.pass,
+            &mb.account_id,
+            &calendar_id,
+            &event_id,
+        )
         .await?;
     audit_event(
         &s,
@@ -472,6 +667,7 @@ mod tests {
             description: None,
             attendees: vec![],
             recurrence: "none".into(),
+            recurrence_rule: None,
             reminder_minutes: None,
         }
     }
@@ -530,6 +726,23 @@ mod tests {
         let mut b = body();
         b.recurrence = "yearly".into();
         assert_invalid(b);
+        // Unknown timezone and CRLF title are refused.
+        let mut b = body();
+        b.timezone = "Mars/Olympus".into();
+        assert_invalid(b);
+        let mut b = body();
+        b.timezone = String::new();
+        assert_invalid(b);
+        let mut b = body();
+        b.title = "Hi\r\nBcc: x@example.com".into();
+        assert_invalid(b);
+        // A carried foreign rule validates; junk does not.
+        let mut b = body();
+        b.recurrence_rule = Some(json!({ "frequency": "yearly", "interval": 2 }));
+        assert!(validate(b).is_ok());
+        let mut b = body();
+        b.recurrence_rule = Some(json!({ "frequency": "sometimes" }));
+        assert_invalid(b);
         let mut b = body();
         b.reminder_minutes = Some(-1);
         assert_invalid(b);
@@ -545,6 +758,15 @@ mod tests {
         b.start = "2026-12-25".into();
         b.end = "2026-12-25".into();
         assert!(validate(b).is_ok());
+        // A time-of-day on an all-day event is forced to
+        // midnight, not stored.
+        let mut b = body();
+        b.all_day = true;
+        b.start = "2026-12-25T15:30:00".into();
+        b.end = "2026-12-26T09:00:00".into();
+        let input = validate(b).unwrap();
+        assert_eq!(input.start, "2026-12-25T00:00:00");
+        assert_eq!(input.end, "2026-12-26T00:00:00");
         // Reminder bounds are inclusive.
         let mut b = body();
         b.reminder_minutes = Some(0);

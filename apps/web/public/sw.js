@@ -51,18 +51,27 @@ self.addEventListener('activate', function (event) {
 })
 
 function staleWhileRevalidate(event) {
+  // waitUntil keeps the worker alive until the cache put lands;
+  // without it the browser may kill the worker after responding
+  // and the revalidation write is lost.
+  var network = caches.open(VERSION).then(function (cache) {
+    return fetch(event.request).then(function (res) {
+      if (!res.ok) return res
+      return cache.put(event.request, res.clone()).then(function () {
+        return res
+      })
+    })
+  })
+  event.waitUntil(network.catch(function () {}))
   event.respondWith(
     caches.open(VERSION).then(function (cache) {
       return cache.match(event.request).then(function (hit) {
-        var network = fetch(event.request)
-          .then(function (res) {
-            if (res.ok) cache.put(event.request, res.clone())
-            return res
-          })
-          .catch(function () {
+        return (
+          hit ||
+          network.catch(function () {
             return hit
           })
-        return hit || network
+        )
       })
     }),
   )

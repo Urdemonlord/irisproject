@@ -5,6 +5,7 @@ import {
   formatSlotTime,
   groupSlotsByDay,
   guestTimeZoneOptions,
+  isSupportedBookingTimeZone,
   isValidSlug,
   normalizeWorkingHours,
   slugify,
@@ -113,6 +114,10 @@ describe('slug', () => {
     expect(isValidSlug('-lead')).toBe(false)
     expect(isValidSlug('double--dash')).toBe(false)
     expect(isValidSlug('')).toBe(false)
+    expect(isValidSlug('admin')).toBe(false)
+    expect(isValidSlug('book')).toBe(false)
+    expect(isValidSlug('ab')).toBe(false)
+    expect(isValidSlug('a'.repeat(41))).toBe(false)
     expect(slugify('Konsultasi 30 Menit!')).toBe('konsultasi-30-menit')
     expect(slugify('  Café — pagi  ')).toBe('cafe-pagi')
   })
@@ -159,6 +164,35 @@ describe('validateBookingPageDraft', () => {
     expect(validateBookingPageDraft(draft({ working_hours: closed }))).toMatch(
       /weekday/,
     )
+  })
+
+  it('matches backend bounds for title, buffer, notice, window, zone', () => {
+    expect(validateBookingPageDraft(draft({ title: 'x'.repeat(121) }))).toMatch(
+      /120/,
+    )
+    expect(validateBookingPageDraft(draft({ slug: 'organize' }))).toMatch(
+      /Slug/,
+    )
+    expect(validateBookingPageDraft(draft({ buffer_minutes: 121 }))).toMatch(
+      /Buffer/,
+    )
+    expect(validateBookingPageDraft(draft({ min_notice_hours: 721 }))).toMatch(
+      /notice/,
+    )
+    expect(validateBookingPageDraft(draft({ max_days_ahead: 91 }))).toMatch(
+      /window/,
+    )
+    // A real IANA zone the backend slot math does not support.
+    expect(
+      validateBookingPageDraft(draft({ timezone: 'Europe/Berlin' })),
+    ).toMatch(/timezone/)
+    expect(
+      validateBookingPageDraft(draft({ timezone: 'UTC+07:00' })),
+    ).toBeNull()
+    expect(isSupportedBookingTimeZone('UTC+14:00')).toBe(true)
+    expect(isSupportedBookingTimeZone('UTC+14:30')).toBe(false)
+    expect(isSupportedBookingTimeZone('UTC+15:00')).toBe(false)
+    expect(isSupportedBookingTimeZone('Asia/Jakarta')).toBe(true)
   })
 })
 

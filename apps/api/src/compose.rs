@@ -6,7 +6,7 @@ use crate::{
 };
 use axum::{
     extract::{Path, State},
-    http::StatusCode,
+    http::{HeaderMap, StatusCode},
     response::IntoResponse,
     Extension, Json,
 };
@@ -350,6 +350,7 @@ pub(crate) async fn send(
     State(s): S,
     Extension(u): Extension<CurrentUser>,
     Path(mailbox_id): Path<String>,
+    headers: HeaderMap,
     Json(b): Json<ComposeBody>,
 ) -> ApiResult {
     let mb = owned_mailbox(&s, &u, &mailbox_id).await?;
@@ -364,9 +365,24 @@ pub(crate) async fn send(
             "external_sending_disabled",
         ));
     }
-    let queued =
-        crate::apply::queue_pending_send(&s, &u, &mailbox_id, &mb.account_id, &mb.email, creds, b)
-            .await?;
+    // Offline queue replay resends the same key; a malformed key
+    // is ignored rather than failing a send that could succeed.
+    let idempotency_key = headers
+        .get("idempotency-key")
+        .and_then(|v| v.to_str().ok())
+        .map(str::trim)
+        .filter(|k| !k.is_empty() && k.len() <= 128 && k.bytes().all(|c| c.is_ascii_graphic()));
+    let queued = crate::apply::queue_pending_send(
+        &s,
+        &u,
+        &mailbox_id,
+        &mb.account_id,
+        &mb.email,
+        creds,
+        b,
+        idempotency_key,
+    )
+    .await?;
     // The send happened (it sits in the undo queue now): record the
     // mailbox and how many recipients it has, never the addresses.
     // A deduped double-submit queued nothing new, so it audits

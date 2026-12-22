@@ -3784,6 +3784,7 @@ mod handler_integration_tests {
             State(s.clone()),
             Extension(user()),
             Path("mbx-1".into()),
+            axum::http::HeaderMap::new(),
             compose_body(to),
         )
         .await

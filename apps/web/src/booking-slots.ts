@@ -230,8 +230,38 @@ export function upcomingBookings(
 }
 
 export const SLUG_RE = /^[a-z0-9]+(?:-[a-z0-9]+)*$/
+/** Mirrors the backend validator's reserved words: these shadow app
+ * routes and can never be a booking slug. */
+export const RESERVED_SLUGS = [
+  'admin',
+  'api',
+  'book',
+  'calendar',
+  'login',
+  'mail',
+  'organize',
+  'temp',
+  'invite',
+]
 export const isValidSlug = (slug: string) =>
-  slug.length >= 3 && slug.length <= 40 && SLUG_RE.test(slug)
+  slug.length >= 3 &&
+  slug.length <= 40 &&
+  SLUG_RE.test(slug) &&
+  !RESERVED_SLUGS.includes(slug)
+
+/** Timezones the backend slot math supports: the named zones in
+ * BOOKING_TIMEZONES plus fixed UTC offsets ("UTC+07:00", max
+ * 14:00). A general IANA zone the picker cannot offer would pass
+ * isValidTimeZone but fail server-side, so drafts check this. */
+export function isSupportedBookingTimeZone(tz: string): boolean {
+  const t = tz.trim()
+  if (BOOKING_TIMEZONES.includes(t)) return true
+  const m = /^UTC([+-])(\d{2}):(\d{2})$/.exec(t)
+  if (!m) return false
+  const hh = Number(m[2])
+  const mm = Number(m[3])
+  return hh <= 14 && mm <= 59 && (hh !== 14 || mm === 0)
+}
 
 /** "Konsultasi 30 Menit!" -> "konsultasi-30-menit". */
 export function slugify(text: string): string {
@@ -260,11 +290,20 @@ export type BookingPageDraft = {
 /** First problem with a booking-page draft, or null when it can save. */
 export function validateBookingPageDraft(d: BookingPageDraft): string | null {
   if (!d.title.trim()) return 'Give the page a title.'
+  const titleChars = [...d.title.trim()]
+  if (
+    titleChars.length > 120 ||
+    titleChars.some((c) => {
+      const code = c.codePointAt(0) ?? 0
+      return code < 32 || code === 127
+    })
+  )
+    return 'Title must be 120 characters or fewer.'
   if (!isValidSlug(d.slug))
-    return 'Slug may use lowercase letters, numbers, and single dashes.'
+    return 'Slug must be 3 to 40 lowercase letters, numbers, and single dashes, and not a reserved word.'
   if (!BOOKING_DURATIONS.includes(d.duration_minutes))
     return 'Pick a duration of 15, 30, 45, or 60 minutes.'
-  if (!isValidTimeZone(d.timezone)) return 'Pick a valid timezone.'
+  if (!isSupportedBookingTimeZone(d.timezone)) return 'Pick a valid timezone.'
   if (
     !Number.isInteger(d.buffer_minutes) ||
     d.buffer_minutes < 0 ||

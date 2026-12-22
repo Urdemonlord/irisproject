@@ -92,6 +92,11 @@ pub struct CalendarEventInput {
     pub description: Option<String>,
     pub attendees: Vec<String>,
     pub recurrence: Recurrence,
+    /// Opaque JSCalendar `recurrenceRule` carried verbatim when
+    /// set, so a rule this contract cannot express (yearly,
+    /// hourly, interval, count, until, byDay, ...) round-trips
+    /// instead of being silently replaced by `recurrence`.
+    pub recurrence_rule: Option<Value>,
     pub reminder_minutes: Option<i64>,
 }
 
@@ -110,7 +115,30 @@ pub struct CalendarEvent {
     pub description: Option<String>,
     pub attendees: Vec<String>,
     pub recurrence: Recurrence,
+    /// Raw stored `recurrenceRule`, when the server has one.
+    /// `recurrence` above is only its frequency when that is
+    /// expressible; a client editing the event must send this
+    /// back as `recurrence_rule` or the update is refused
+    /// (see `recurrence_rule_supported`).
+    pub recurrence_rule: Option<Value>,
     pub reminder_minutes: Option<i64>,
+}
+
+/// True when a stored recurrence rule is exactly what the
+/// contract enum expresses: a bare daily/weekly/monthly
+/// frequency with no interval, count, until, byDay, or other
+/// refinement. Anything else is foreign and must be carried
+/// opaque or left untouched.
+pub fn recurrence_rule_supported(rule: &Value) -> bool {
+    let Some(obj) = rule.as_object() else {
+        return false;
+    };
+    obj.keys().all(|k| k == "@type" || k == "frequency")
+        && obj
+            .get("frequency")
+            .and_then(Value::as_str)
+            .and_then(Recurrence::parse)
+            .is_some_and(|r| r != Recurrence::None)
 }
 
 impl CalendarEvent {
@@ -127,6 +155,7 @@ impl CalendarEvent {
             description: input.description.clone(),
             attendees: input.attendees.clone(),
             recurrence: input.recurrence,
+            recurrence_rule: input.recurrence_rule.clone(),
             reminder_minutes: input.reminder_minutes,
         }
     }
@@ -172,8 +201,16 @@ pub fn parse_duration(s: &str) -> Option<Duration> {
         Some((d, t)) => (d, Some(t)),
         None => (rest, None),
     };
+    // Checked arithmetic with a hard magnitude cap: a hostile or
+    // corrupt server duration (`P999999999999D`) must read as
+    // unparseable, never panic on chrono overflow.
+    const MAX_DURATION_DAYS: i64 = 36_600; // ~100 years
     let mut total = Duration::zero();
     let mut seen = false;
+    let add = |total: &mut Duration, part: Option<Duration>| -> Option<()> {
+        *total = total.checked_add(&part?)?;
+        (total.num_days().abs() <= MAX_DURATION_DAYS).then_some(())
+    };
     // Date part: weeks and days only.
     let mut num = String::new();
     for ch in date_part.chars() {
@@ -183,11 +220,14 @@ pub fn parse_duration(s: &str) -> Option<Duration> {
         }
         let n: i64 = num.parse().ok()?;
         num.clear();
-        total += match ch {
-            'W' => Duration::weeks(n),
-            'D' => Duration::days(n),
-            _ => return None,
-        };
+        add(
+            &mut total,
+            match ch {
+                'W' => Duration::try_weeks(n),
+                'D' => Duration::try_days(n),
+                _ => return None,
+            },
+        )?;
         seen = true;
     }
     if !num.is_empty() {
@@ -205,19 +245,29 @@ pub fn parse_duration(s: &str) -> Option<Duration> {
             }
             let n: i64 = num.parse().ok()?;
             num.clear();
-            total += match ch {
-                'H' => Duration::hours(n),
-                'M' => Duration::minutes(n),
-                'S' => Duration::seconds(n),
-                _ => return None,
-            };
+            add(
+                &mut total,
+                match ch {
+                    'H' => Duration::try_hours(n),
+                    'M' => Duration::try_minutes(n),
+                    'S' => Duration::try_seconds(n),
+                    _ => return None,
+                },
+            )?;
             seen = true;
         }
         if !num.is_empty() {
             return None;
         }
     }
-    seen.then_some(total * sign as i32)
+    if !seen {
+        return None;
+    }
+    if sign < 0 {
+        Duration::zero().checked_sub(&total)
+    } else {
+        Some(total)
+    }
 }
 
 /// Format a duration the way JSCalendar writes it: whole days as
@@ -229,7 +279,11 @@ pub fn format_duration(d: Duration, all_day: bool) -> String {
     if secs == 0 {
         return if all_day { "P0D" } else { "PT0S" }.to_string();
     }
-    let (sign, secs) = if secs < 0 { ("-", -secs) } else { ("", secs) };
+    let (sign, secs) = if secs < 0 {
+        ("-", secs.unsigned_abs())
+    } else {
+        ("", secs as u64)
+    };
     if secs % 86_400 == 0 {
         return format!("{sign}P{}D", secs / 86_400);
     }
@@ -265,6 +319,40 @@ fn reminder_minutes_from_offset(offset: &str) -> Option<i64> {
     (minutes >= 0 && d.num_seconds() % 60 == 0).then_some(minutes)
 }
 
+/// Percent-encode an attendee address for a `mailto:` URI.
+/// Addresses are validated upstream, but a `?`, `&`, or `%` in
+/// the local part must not become URI structure.
+fn mailto_encode(email: &str) -> String {
+    let mut out = String::with_capacity(email.len());
+    for b in email.bytes() {
+        match b {
+            b'A'..=b'Z' | b'a'..=b'z' | b'0'..=b'9' | b'@' | b'.' | b'-' | b'_' | b'~' => {
+                out.push(b as char)
+            }
+            _ => out += &format!("%{b:02X}"),
+        }
+    }
+    out
+}
+
+fn mailto_decode(value: &str) -> String {
+    let bytes = value.as_bytes();
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] == b'%' && i + 2 < bytes.len() {
+            if let Ok(n) = u8::from_str_radix(&value[i + 1..i + 3], 16) {
+                out.push(n);
+                i += 3;
+                continue;
+            }
+        }
+        out.push(bytes[i]);
+        i += 1;
+    }
+    String::from_utf8_lossy(&out).into_owned()
+}
+
 /// Contract input -> JSCalendar event object. With `patch` set the
 /// object is a JMAP update patch: every clearable field is present,
 /// `null` where the input clears it, and the identity fields
@@ -280,6 +368,36 @@ fn event_to_jscalendar(
         .ok_or_else(|| MailError::Protocol(format!("bad event start: {}", input.start)))?;
     let end = parse_local(&input.end)
         .ok_or_else(|| MailError::Protocol(format!("bad event end: {}", input.end)))?;
+    // All-day events are date-only on the wire: force midnight so
+    // a stray time-of-day cannot shift the blocked day.
+    let (start, end) = if input.all_day {
+        let midnight = |t: NaiveDateTime| {
+            t.date()
+                .and_hms_opt(0, 0, 0)
+                .ok_or_else(|| MailError::Protocol("bad all-day date".into()))
+        };
+        (midnight(start)?, midnight(end)?)
+    } else {
+        (start, end)
+    };
+    if end < start {
+        return Err(MailError::Protocol("event end before start".into()));
+    }
+    if let Some(minutes) = input.reminder_minutes {
+        if !(0..=60 * 24 * 366).contains(&minutes) {
+            return Err(MailError::Protocol("reminder out of range".into()));
+        }
+    }
+    if let Some(rule) = &input.recurrence_rule {
+        let valid = rule
+            .as_object()
+            .and_then(|o| o.get("frequency"))
+            .and_then(Value::as_str)
+            .is_some_and(|f| !f.is_empty() && f.len() <= 32);
+        if !valid {
+            return Err(MailError::Protocol("bad recurrence rule".into()));
+        }
+    }
     let mut obj = Map::new();
     if !patch {
         obj.insert("@type".into(), json!("Event"));
@@ -288,6 +406,12 @@ fn event_to_jscalendar(
     obj.insert("title".into(), json!(input.title));
     obj.insert("start".into(), json!(format_local(start)));
     obj.insert("timeZone".into(), json!(input.timezone));
+    // JSCalendar duration is nominal: the server adds it to the
+    // local start in the event timezone, so the wall-clock end
+    // is preserved across a DST transition and the absolute
+    // elapsed time is whatever the zone makes of it. The
+    // contract start/end are wall times, so the naive
+    // difference is the correct duration to store.
     obj.insert(
         "duration".into(),
         json!(format_duration(end - start, input.all_day)),
@@ -313,7 +437,7 @@ fn event_to_jscalendar(
                 format!("p{}", i + 1),
                 json!({
                     "@type": "Participant",
-                    "sendTo": { "imip": format!("mailto:{email}") },
+                    "sendTo": { "imip": format!("mailto:{}", mailto_encode(email)) },
                     "roles": { "attendee": true },
                 }),
             )
@@ -333,9 +457,13 @@ fn event_to_jscalendar(
         ),
         (
             "recurrenceRule",
-            (input.recurrence != Recurrence::None).then(
-                || json!({ "@type": "RecurrenceRule", "frequency": input.recurrence.as_str() }),
-            ),
+            // An opaque carried rule wins verbatim; only without
+            // one does the enum synthesize the simple rule.
+            input.recurrence_rule.clone().or_else(|| {
+                (input.recurrence != Recurrence::None).then(
+                    || json!({ "@type": "RecurrenceRule", "frequency": input.recurrence.as_str() }),
+                )
+            }),
         ),
         (
             "alerts",
@@ -367,24 +495,31 @@ fn event_to_jscalendar(
 
 /// JSCalendar event object -> contract event. `calendar_id` is the
 /// calendar the caller asked about; it wins when the event lists
-/// several, otherwise the first listed calendar is used. Fields
-/// the server omits get contract defaults (no duration means one
-/// hour, or one day all-day; no time zone means UTC).
+/// several, otherwise the first listed calendar is used. No
+/// guessed values are invented: an absent duration is the
+/// JSCalendar default `PT0S`, an absent/null time zone reads as
+/// empty (unknown, so an edit must supply one instead of
+/// writing back a guessed UTC), and a present but unparseable,
+/// negative, or absurd duration skips the event entirely rather
+/// than replacing it with a made-up length.
 fn event_from_jscalendar(calendar_id: &str, v: &Value) -> Option<CalendarEvent> {
     let id = v["id"].as_str()?.to_string();
     let start_raw = v["start"].as_str()?;
     let start = parse_local(start_raw)?;
     let all_day = v["showWithoutTime"].as_bool().unwrap_or(false);
-    let duration = v["duration"]
-        .as_str()
-        .and_then(parse_duration)
-        .unwrap_or_else(|| {
-            if all_day {
-                Duration::days(1)
-            } else {
-                Duration::hours(1)
+    let duration = match v.get("duration") {
+        None | Some(Value::Null) => Duration::zero(),
+        Some(raw) => {
+            let parsed = raw.as_str().and_then(parse_duration)?;
+            // Five years is beyond any real event; past that the
+            // server value is corrupt and the event is skipped.
+            if parsed < Duration::zero() || parsed > Duration::days(366 * 5) {
+                return None;
             }
-        });
+            parsed
+        }
+    };
+    let end = start.checked_add_signed(duration)?;
     let calendar = v["calendarIds"]
         .as_object()
         .and_then(|ids| {
@@ -406,12 +541,7 @@ fn event_from_jscalendar(calendar_id: &str, v: &Value) -> Option<CalendarEvent> 
             parts
                 .values()
                 .filter_map(|p| p["sendTo"]["imip"].as_str())
-                .map(|imip| {
-                    imip.strip_prefix("mailto:")
-                        .unwrap_or(imip)
-                        .trim()
-                        .to_string()
-                })
+                .map(|imip| mailto_decode(imip.strip_prefix("mailto:").unwrap_or(imip).trim()))
                 .filter(|email| !email.is_empty())
                 .collect()
         })
@@ -420,12 +550,22 @@ fn event_from_jscalendar(calendar_id: &str, v: &Value) -> Option<CalendarEvent> 
     attendees.dedup();
     // Stalwart writes the singular recurrenceRule; accept the
     // plural list form too so a foreign server still reads back.
-    let frequency = v["recurrenceRule"]["frequency"].as_str().or_else(|| {
-        v["recurrenceRules"]
-            .as_array()
-            .and_then(|rules| rules.first())
-            .and_then(|rule| rule["frequency"].as_str())
-    });
+    // The raw rule is carried opaque either way. Several plural
+    // rules cannot be carried as one, so they read as a rule
+    // that is present but unsupported (edits are refused).
+    let recurrence_rule = match v.get("recurrenceRule") {
+        Some(rule) if !rule.is_null() => Some(rule.clone()),
+        _ => match v["recurrenceRules"].as_array() {
+            Some(rules) if rules.len() == 1 => Some(rules[0].clone()),
+            Some(rules) if !rules.is_empty() => {
+                Some(json!({ "@type": "RecurrenceRule", "frequency": "multiple" }))
+            }
+            _ => None,
+        },
+    };
+    let frequency = recurrence_rule
+        .as_ref()
+        .and_then(|rule| rule["frequency"].as_str());
     let reminder_minutes = v["alerts"]
         .as_object()
         .and_then(|alerts| alerts.values().next())
@@ -436,15 +576,16 @@ fn event_from_jscalendar(calendar_id: &str, v: &Value) -> Option<CalendarEvent> 
         calendar_id: calendar,
         title: v["title"].as_str().unwrap_or_default().to_string(),
         start: format_local(start),
-        end: format_local(start + duration),
+        end: format_local(end),
         all_day,
-        timezone: v["timeZone"].as_str().unwrap_or("UTC").to_string(),
+        timezone: v["timeZone"].as_str().unwrap_or_default().to_string(),
         location,
         description: v["description"].as_str().map(str::to_string),
         attendees,
         recurrence: frequency
             .and_then(Recurrence::parse)
             .unwrap_or(Recurrence::None),
+        recurrence_rule,
         reminder_minutes,
     })
 }
@@ -501,12 +642,22 @@ impl JmapClient {
         Ok(calendars)
     }
 
-    /// Events in one calendar overlapping the optional local
+    /// Events in one calendar overlapping the local
     /// `after`/`before` window, recurrences expanded by the
-    /// server. Expanded instances carry the master event id (the
-    /// contract has no occurrence id), so editing one edits the
-    /// series. Events the mapping cannot read are skipped, never
-    /// fatal to the whole list.
+    /// server. Both bounds are required: expanding recurrences
+    /// over an unbounded window can materialize forever, so an
+    /// unbounded or over-wide (>370 days) request is refused
+    /// here even if a caller forgets to check. Bounds are
+    /// normalized to canonical local form; `timezone`, when
+    /// given, is sent as the filter timeZone the bounds are
+    /// read in. Query results are paged (limit/position) and
+    /// fetched in chunks of 100 ids, respecting a server
+    /// maxObjectsInGet; the total is capped so a pathological
+    /// calendar cannot exhaust memory. Expanded instances carry
+    /// the master event id (the contract has no occurrence id),
+    /// so editing one edits the series. Events the mapping
+    /// cannot read are skipped, never fatal to the whole list.
+    #[allow(clippy::too_many_arguments)]
     pub async fn list_events(
         &self,
         user: &str,
@@ -515,47 +666,76 @@ impl JmapClient {
         calendar_id: &str,
         after: Option<&str>,
         before: Option<&str>,
+        timezone: Option<&str>,
     ) -> Result<Vec<CalendarEvent>, MailError> {
+        const MAX_WINDOW_DAYS: i64 = 370;
+        const QUERY_PAGE: usize = 1000;
+        const GET_CHUNK: usize = 100;
+        const MAX_EVENTS: usize = 10_000;
+        let (after_raw, before_raw) = match (after, before) {
+            (Some(a), Some(b)) => (a, b),
+            _ => {
+                return Err(MailError::Protocol(
+                    "calendar window bounds required".into(),
+                ))
+            }
+        };
+        let after_dt = parse_local(after_raw)
+            .ok_or_else(|| MailError::Protocol("bad calendar window bound".into()))?;
+        let before_dt = parse_local(before_raw)
+            .ok_or_else(|| MailError::Protocol("bad calendar window bound".into()))?;
+        if before_dt <= after_dt || before_dt - after_dt > Duration::days(MAX_WINDOW_DAYS) {
+            return Err(MailError::Protocol("calendar window too wide".into()));
+        }
         let mut filter = Map::new();
         filter.insert("inCalendar".into(), json!(calendar_id));
-        if let Some(after) = after {
-            filter.insert("after".into(), json!(after));
+        filter.insert("after".into(), json!(format_local(after_dt)));
+        filter.insert("before".into(), json!(format_local(before_dt)));
+        if let Some(tz) = timezone.filter(|tz| !tz.is_empty()) {
+            filter.insert("timeZone".into(), json!(tz));
         }
-        if let Some(before) = before {
-            filter.insert("before".into(), json!(before));
+        let mut ids: Vec<Value> = Vec::new();
+        loop {
+            let r = self
+                .call_using(
+                    user,
+                    pass,
+                    &USING_CALENDARS,
+                    json!([["CalendarEvent/query", {
+                        "accountId": account,
+                        "filter": Value::Object(filter.clone()),
+                        "expandRecurrences": true,
+                        "limit": QUERY_PAGE,
+                        "position": ids.len(),
+                        "calculateTotal": false,
+                    }, "q"]]),
+                )
+                .await?;
+            let page: Vec<Value> = r[0]["ids"].as_array().cloned().unwrap_or_default();
+            let page_len = page.len();
+            ids.extend(page);
+            if page_len < QUERY_PAGE || ids.len() >= MAX_EVENTS {
+                break;
+            }
         }
-        let r = self
-            .call_using(
-                user,
-                pass,
-                &USING_CALENDARS,
-                json!([["CalendarEvent/query", {
-                    "accountId": account,
-                    "filter": Value::Object(filter),
-                    "expandRecurrences": true,
-                }, "q"]]),
-            )
-            .await?;
-        let ids: Vec<Value> = r[0]["ids"].as_array().cloned().unwrap_or_default();
-        if ids.is_empty() {
-            return Ok(Vec::new());
+        ids.truncate(MAX_EVENTS);
+        let mut events: Vec<CalendarEvent> = Vec::new();
+        for chunk in ids.chunks(GET_CHUNK) {
+            let r = self
+                .call_using(
+                    user,
+                    pass,
+                    &USING_CALENDARS,
+                    json!([["CalendarEvent/get", { "accountId": account, "ids": chunk }, "g"]]),
+                )
+                .await?;
+            if let Some(list) = r[0]["list"].as_array() {
+                events.extend(
+                    list.iter()
+                        .filter_map(|v| event_from_jscalendar(calendar_id, v)),
+                );
+            }
         }
-        let r = self
-            .call_using(
-                user,
-                pass,
-                &USING_CALENDARS,
-                json!([["CalendarEvent/get", { "accountId": account, "ids": ids }, "g"]]),
-            )
-            .await?;
-        let mut events: Vec<CalendarEvent> = r[0]["list"]
-            .as_array()
-            .map(|list| {
-                list.iter()
-                    .filter_map(|v| event_from_jscalendar(calendar_id, v))
-                    .collect()
-            })
-            .unwrap_or_default();
         events.sort_by(|a, b| a.start.cmp(&b.start).then_with(|| a.id.cmp(&b.id)));
         Ok(events)
     }
@@ -606,6 +786,25 @@ impl JmapClient {
         event_id: &str,
         input: &CalendarEventInput,
     ) -> Result<CalendarEvent, MailError> {
+        // The event must exist in the named calendar, and a
+        // foreign recurrence rule the contract cannot express
+        // must not be destroyed by a full-field replace that
+        // does not carry it back opaque.
+        let existing = self
+            .get_event(user, pass, account, calendar_id, event_id)
+            .await?
+            .ok_or(MailError::NotFound)?;
+        if existing.calendar_id != calendar_id {
+            return Err(MailError::NotFound);
+        }
+        if let Some(rule) = &existing.recurrence_rule {
+            if !recurrence_rule_supported(rule) && input.recurrence_rule.is_none() {
+                return Err(MailError::Protocol(
+                    "unsupported_recurrence: stored rule cannot be expressed;                      carry recurrence_rule back or leave the event untouched"
+                        .into(),
+                ));
+            }
+        }
         let patch = event_to_jscalendar(calendar_id, input, true)?;
         let r = self
             .call_using(
@@ -632,14 +831,25 @@ impl JmapClient {
             .unwrap_or_else(|| CalendarEvent::from_input(event_id.to_string(), calendar_id, input)))
     }
 
-    /// Destroy one event. A missing event is NotFound.
+    /// Destroy one event in the named calendar. A missing
+    /// event, or one that lives in another calendar, is
+    /// NotFound: the calendar in the route is verified, never
+    /// decorative.
     pub async fn delete_event(
         &self,
         user: &str,
         pass: &str,
         account: &str,
+        calendar_id: &str,
         event_id: &str,
     ) -> Result<(), MailError> {
+        let existing = self
+            .get_event(user, pass, account, calendar_id, event_id)
+            .await?
+            .ok_or(MailError::NotFound)?;
+        if existing.calendar_id != calendar_id {
+            return Err(MailError::NotFound);
+        }
         let r = self
             .call_using(
                 user,
@@ -663,7 +873,10 @@ impl JmapClient {
         ))
     }
 
-    async fn get_event(
+    /// One event by id, mapped to the contract shape. `None`
+    /// when the server has no such event (or it cannot be read
+    /// without guessing; see `event_from_jscalendar`).
+    pub async fn get_event(
         &self,
         user: &str,
         pass: &str,
@@ -710,6 +923,7 @@ mod tests {
             description: Some("Daily sync".into()),
             attendees: vec!["b@example.com".into(), "a@example.com".into()],
             recurrence: Recurrence::Weekly,
+            recurrence_rule: None,
             reminder_minutes: Some(15),
         }
     }
@@ -858,17 +1072,86 @@ mod tests {
         assert_eq!(event.calendar_id, "cal-9");
         assert!(event.all_day);
         assert_eq!(event.end, "2026-12-26T00:00:00");
-        assert_eq!(event.timezone, "UTC");
+        // No timeZone on the wire reads as unknown, not a
+        // guessed UTC that an edit would write back.
+        assert_eq!(event.timezone, "");
         assert_eq!(event.recurrence, Recurrence::None);
         assert_eq!(event.reminder_minutes, None);
-        // No duration at all: one hour timed, one day all-day.
+        // No duration at all: the JSCalendar default PT0S, not
+        // an invented hour.
         let timed = json!({ "id": "e", "title": "T", "start": "2026-10-01T12:00:00" });
         assert_eq!(
             event_from_jscalendar("c", &timed).unwrap().end,
-            "2026-10-01T13:00:00"
+            "2026-10-01T12:00:00"
         );
+        // Present but unparseable / negative / absurd durations
+        // skip the event instead of guessing a length.
+        for bad in ["junk", "-PT1H", "P99999D", "P999999999999D"] {
+            let v = json!({ "id": "e", "title": "T",
+                "start": "2026-10-01T12:00:00", "duration": bad });
+            assert!(event_from_jscalendar("c", &v).is_none(), "{bad}");
+        }
         // Unreadable events are skipped by the list mapping.
         assert!(event_from_jscalendar("c", &json!({ "title": "no id" })).is_none());
+    }
+
+    #[test]
+    fn huge_duration_never_panics() {
+        for bad in [
+            "P999999999999D",
+            "P999999999999W",
+            "PT999999999999H",
+            "-P999999999999D",
+        ] {
+            assert_eq!(parse_duration(bad), None, "{bad}");
+        }
+    }
+
+    #[test]
+    fn foreign_recurrence_carried_opaque() {
+        // Yearly with interval/count/byDay: frequency alone does
+        // not express it, the raw rule must round-trip.
+        let rule = json!({ "@type": "RecurrenceRule", "frequency": "yearly",
+            "interval": 2, "count": 5, "byDay": [{ "@type": "NDay", "day": "mo" }] });
+        assert!(!recurrence_rule_supported(&rule));
+        assert!(recurrence_rule_supported(
+            &json!({ "@type": "RecurrenceRule", "frequency": "weekly" })
+        ));
+        assert!(!recurrence_rule_supported(
+            &json!({ "@type": "RecurrenceRule", "frequency": "weekly", "interval": 2 })
+        ));
+        let v = json!({ "id": "e", "calendarIds": { "cal-1": true }, "title": "T",
+            "start": "2026-10-01T12:00:00", "duration": "PT1H",
+            "timeZone": "UTC", "recurrenceRule": rule });
+        let event = event_from_jscalendar("cal-1", &v).unwrap();
+        assert_eq!(event.recurrence, Recurrence::None);
+        assert_eq!(event.recurrence_rule, Some(rule.clone()));
+        // Carried back through an update patch verbatim.
+        let mut carried = input();
+        carried.recurrence = Recurrence::None;
+        carried.recurrence_rule = Some(rule.clone());
+        let patch = event_to_jscalendar("cal-1", &carried, true).unwrap();
+        assert_eq!(patch["recurrenceRule"], rule);
+    }
+
+    #[test]
+    fn all_day_forced_midnight_and_mailto_encoded() {
+        let mut ev = input();
+        ev.all_day = true;
+        ev.start = "2026-12-25T15:30:00".into();
+        ev.end = "2026-12-26T09:00:00".into();
+        ev.attendees = vec!["a?b&c@example.com".into()];
+        let v = event_to_jscalendar("cal-1", &ev, false).unwrap();
+        assert_eq!(v["start"], "2026-12-25T00:00:00");
+        assert_eq!(v["duration"], "P1D");
+        assert_eq!(
+            v["participants"]["p1"]["sendTo"]["imip"],
+            "mailto:a%3Fb%26c@example.com"
+        );
+        let mut stored = v.clone();
+        stored["id"] = json!("ev-9");
+        let back = event_from_jscalendar("cal-1", &stored).unwrap();
+        assert_eq!(back.attendees, vec!["a?b&c@example.com"]);
     }
 
     /// Fake JMAP server for the calendar methods: records request
@@ -1071,6 +1354,7 @@ mod tests {
                 "cal-1",
                 Some("2026-10-01T00:00:00"),
                 Some("2026-10-31T23:59:59"),
+                Some("Europe/Rome"),
             )
             .await
             .unwrap();
@@ -1113,11 +1397,17 @@ mod tests {
         assert!(matches!(missing, Err(MailError::NotFound)));
 
         client
-            .delete_event("alice@example.com", "secret", "acct-1", "ev-1")
+            .delete_event("alice@example.com", "secret", "acct-1", "cal-1", "ev-1")
             .await
             .unwrap();
         let missing = client
-            .delete_event("alice@example.com", "secret", "acct-1", "ev-missing")
+            .delete_event(
+                "alice@example.com",
+                "secret",
+                "acct-1",
+                "cal-1",
+                "ev-missing",
+            )
             .await;
         assert!(matches!(missing, Err(MailError::NotFound)));
 

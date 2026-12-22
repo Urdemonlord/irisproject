@@ -356,4 +356,13 @@ describe('draft validation and payload', () => {
     expect(d.endKey).toBe('2026-12-23')
     expect(eventPayload(d).end).toBe('2026-12-24T00:00:00')
   })
+
+  it('carries a foreign recurrence_rule back verbatim on edit', () => {
+    const rule = { frequency: 'yearly', interval: 2, byDay: ['1MO'] }
+    const d = draftFromEvent(ev({ recurrence_rule: rule }))
+    expect(eventPayload(d)).toMatchObject({ recurrence_rule: rule })
+    // Changing the repeat option drops the opaque rule.
+    const changed = { ...d, recurrence: 'weekly' as const }
+    expect(eventPayload(changed)).not.toHaveProperty('recurrence_rule')
+  })
 })

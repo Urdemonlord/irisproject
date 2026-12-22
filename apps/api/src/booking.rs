@@ -27,9 +27,13 @@
 //!
 //! The public slot list never carries event data: busy events
 //! only remove slots. The booking row is inserted before the
-//! calendar event is created, so the partial unique index on
-//! `(page_id, start_utc)` arbitrates double-booking races; a
-//! failed event create deletes the row again.
+//! calendar event is created, inside a `BEGIN IMMEDIATE`
+//! transaction that checks overlap against every confirmed
+//! booking on the same calendar (mailbox + calendar, so two
+//! pages over one calendar cannot double-book) and the
+//! per-page daily cap; partial unique indexes on page and on
+//! calendar are the backstop. A failed event create deletes
+//! the row again (or marks it cancelled, freeing the slot).
 use crate::email_address::valid_compose_address;
 use crate::{
     check_read_limit, client_ip, mailbox_creds, owned_mailbox, ApiError, ApiResult, AppState,
@@ -58,7 +62,16 @@ const DURATIONS: [i64; 4] = [15, 30, 45, 60];
 const MAX_TITLE_CHARS: usize = 120;
 const MAX_GUEST_NAME_CHARS: usize = 100;
 const MAX_NOTE_CHARS: usize = 1000;
-const MAX_SLOTS: usize = 500;
+/// Safety cap only: a valid page (duration >= 15m, at most 91
+/// bookable dates, working hours inside one day) can generate
+/// at most 91 * 96 = 8736 slots, so this never truncates a
+/// real horizon and a far valid slot is never misreported as
+/// taken because of the cap.
+const MAX_SLOTS: usize = 10_000;
+/// Confirmed-or-cancelled bookings one page may accept per
+/// rolling 24h. Bounds confirmation/notification mail (which
+/// draws on the owner's send quota) from an unverified guest.
+const MAX_BOOKINGS_PER_PAGE_PER_DAY: i64 = 20;
 const MAX_BOOKINGS_LISTED: i64 = 500;
 /// Public booking attempts per IP per hour.
 const BOOKING_ATTEMPTS_PER_HOUR: i64 = 10;
@@ -232,7 +245,13 @@ fn tz_offset_minutes(tz: &str) -> Option<i64> {
                 None => (-1i64, tz.strip_prefix("UTC-")?),
             };
             let (hh, mm) = rest.split_once(':')?;
-            if hh.len() != 2 || mm.len() != 2 {
+            // Digits only: a signed component (`UTC+-1:00`) must
+            // not parse into a negative offset part.
+            if hh.len() != 2
+                || mm.len() != 2
+                || !hh.bytes().all(|b| b.is_ascii_digit())
+                || !mm.bytes().all(|b| b.is_ascii_digit())
+            {
                 return None;
             }
             let hh: i64 = hh.parse().ok()?;
@@ -250,7 +269,14 @@ fn tz_offset_minutes(tz: &str) -> Option<i64> {
 /// accept it either).
 fn parse_hhmm(s: &str) -> Option<i64> {
     let (hh, mm) = s.split_once(':')?;
-    if hh.len() != 2 || mm.len() != 2 {
+    // Digits only: `-1:00` and `+9:00` are not times. A signed
+    // hour once flowed into slot computation and panicked the
+    // public endpoint.
+    if hh.len() != 2
+        || mm.len() != 2
+        || !hh.bytes().all(|b| b.is_ascii_digit())
+        || !mm.bytes().all(|b| b.is_ascii_digit())
+    {
         return None;
     }
     let hh: i64 = hh.parse().ok()?;
@@ -466,6 +492,16 @@ fn compute_slots(
     let Some(offset) = tz_offset_minutes(timezone) else {
         return Vec::new();
     };
+    // Stored rows passed validation, but a corrupt row must
+    // yield no slots, never a panic or an endless loop on the
+    // public path (zero/negative step, absurd horizon).
+    if !DURATIONS.contains(&duration_minutes)
+        || !(0..=120).contains(&buffer_minutes)
+        || !(0..=720).contains(&min_notice_hours)
+        || !(0..=90).contains(&max_days_ahead)
+    {
+        return Vec::new();
+    }
     let earliest = now + Duration::hours(min_notice_hours);
     let today_local = (now + Duration::minutes(offset)).date_naive();
     let duration = Duration::minutes(duration_minutes);
@@ -478,11 +514,17 @@ fn compute_slots(
         let Some(Some((open, close))) = hours.get(day_key(date)).copied() else {
             continue;
         };
+        // Corrupt stored hours (negative, past midnight) close
+        // the day instead of panicking.
+        if !(0..=24 * 60).contains(&open) || !(0..=24 * 60).contains(&close) || open >= close {
+            continue;
+        }
         let mut cursor = open;
         while cursor + duration_minutes <= close {
-            let local = date
-                .and_hms_opt((cursor / 60) as u32, (cursor % 60) as u32, 0)
-                .expect("validated working hours");
+            let Some(local) = date.and_hms_opt((cursor / 60) as u32, (cursor % 60) as u32, 0)
+            else {
+                break;
+            };
             let start = DateTime::from_naive_utc_and_offset(local - Duration::minutes(offset), Utc);
             let end = start + duration;
             let blocked = busy
@@ -508,8 +550,13 @@ fn compute_slots(
 fn busy_window(page: &PageRow, now: DateTime<Utc>) -> (String, String) {
     let offset = tz_offset_minutes(&page.timezone).unwrap_or(0);
     let today_local = (now + Duration::minutes(offset)).date_naive();
-    let after = today_local - Duration::days(1);
-    let before = today_local + Duration::days(page.max_days_ahead + 2);
+    let after = today_local
+        .checked_sub_signed(Duration::days(1))
+        .unwrap_or(today_local);
+    let horizon = page.max_days_ahead.clamp(1, 90);
+    let before = today_local
+        .checked_add_signed(Duration::days(horizon + 2))
+        .unwrap_or(today_local);
     (
         format!("{}T00:00:00", after.format("%Y-%m-%d")),
         format!("{}T00:00:00", before.format("%Y-%m-%d")),
@@ -535,6 +582,12 @@ async fn free_slots(s: &AppState, page: &PageRow) -> Result<Vec<DateTime<Utc>>, 
             &page.calendar_id,
             Some(&after),
             Some(&before),
+            // Bounds are page-local; name the zone when it is an
+            // IANA name the server understands. Fixed-offset
+            // pages keep the server default and rely on the
+            // padded window plus exact UTC busy math.
+            (!page.timezone.starts_with("UTC+") && !page.timezone.starts_with("UTC-"))
+                .then_some(page.timezone.as_str()),
         )
         .await
         .map_err(|e| {
@@ -549,11 +602,16 @@ async fn free_slots(s: &AppState, page: &PageRow) -> Result<Vec<DateTime<Utc>>, 
         .iter()
         .filter_map(|ev| event_busy(ev, offset))
         .collect();
+    // Confirmed bookings on the whole calendar, not just this
+    // page: a second page over the same calendar blocks the
+    // same instants.
     let booked: Vec<(String, String)> = sqlx::query_as(
         "SELECT start_utc, end_utc FROM bookings \
-         WHERE page_id = ? AND status = 'confirmed' AND end_utc > ?",
+         WHERE mailbox_id = ? AND calendar_id = ? \
+           AND status = 'confirmed' AND end_utc > ?",
     )
-    .bind(&page.id)
+    .bind(&page.mailbox_id)
+    .bind(&page.calendar_id)
     .bind(fmt_utc(now - Duration::days(1)))
     .fetch_all(&s.pool)
     .await?;
@@ -817,10 +875,13 @@ pub(crate) async fn create_page(
     if let Err(e) = inserted {
         // Do not leak a live app password for a page that never
         // landed (slug race, mailbox deleted mid-create, ...).
-        let _ = s
+        if let Err(e) = s
             .jmap
             .destroy_app_password(&creds.user, &secret, &credential_id)
-            .await;
+            .await
+        {
+            tracing::warn!("booking app password destroy after failed insert failed: {e}");
+        }
         if is_unique_violation(&e) {
             return Err(ApiError(StatusCode::CONFLICT, "slug_taken"));
         }
@@ -1011,10 +1072,20 @@ async fn send_booking_mail(s: &AppState, page: &PageRow, compose: Compose) -> bo
     };
     if let Err(e) = sent {
         tracing::warn!("booking mail send failed: {e}");
-        let _ = iris_database::sending::refund_send_slot(&s.pool, &slot_id).await;
+        if let Err(e) = iris_database::sending::refund_send_slot(&s.pool, &slot_id).await {
+            tracing::warn!("booking mail send-slot refund failed: {e}");
+        }
         return false;
     }
     true
+}
+
+/// Strip controls from a mail subject: page titles are
+/// validated control-free, this is the second line.
+fn clean_subject(text: &str) -> String {
+    text.chars()
+        .map(|c| if c.is_control() { ' ' } else { c })
+        .collect()
 }
 
 fn when_text(page: &PageRow, start: DateTime<Utc>, end: DateTime<Utc>) -> String {
@@ -1045,8 +1116,35 @@ pub(crate) async fn cancel_booking(
     if booking.status == "cancelled" {
         return Ok(Json(json!({ "booking": booking.to_json() })).into_response());
     }
-    // Conditional update: only the request that flips the status
-    // deletes the event and mails the guest.
+    // Delete the calendar event first. If that fails the
+    // booking stays confirmed and the cancel is retryable,
+    // instead of flipping to cancelled (freeing the row slot
+    // forever) while the event keeps blocking the calendar and
+    // a second cancel no-ops. Already-gone is success.
+    if let Some(event_id) = &booking.event_id {
+        let creds = page
+            .creds(&s)
+            .ok_or(ApiError(StatusCode::BAD_GATEWAY, "mail_server_error"))?;
+        match s
+            .jmap
+            .delete_event(
+                &creds.user,
+                &creds.pass,
+                &page.account_id,
+                &page.calendar_id,
+                event_id,
+            )
+            .await
+        {
+            Ok(()) | Err(iris_mail::MailError::NotFound) => {}
+            Err(e) => {
+                tracing::warn!("booking event delete failed, cancel not applied: {e}");
+                return Err(ApiError(StatusCode::BAD_GATEWAY, "mail_server_error"));
+            }
+        }
+    }
+    // Conditional update: only the request that flips the
+    // status mails the guest.
     let flipped = sqlx::query(
         "UPDATE bookings SET status = 'cancelled', updated_at = ? \
          WHERE id = ? AND status = 'confirmed'",
@@ -1056,22 +1154,13 @@ pub(crate) async fn cancel_booking(
     .execute(&s.pool)
     .await?;
     if flipped.rows_affected() == 1 {
-        if let (Some(event_id), Some(creds)) = (&booking.event_id, page.creds(&s)) {
-            if let Err(e) = s
-                .jmap
-                .delete_event(&creds.user, &creds.pass, &page.account_id, event_id)
-                .await
-            {
-                tracing::warn!("booking event delete failed: {e}");
-            }
-        }
         if let (Some(start), Some(end)) =
             (parse_utc(&booking.start_utc), parse_utc(&booking.end_utc))
         {
             let compose = Compose {
                 from: page.mailbox_email.clone(),
                 to: vec![booking.guest_email.clone()],
-                subject: format!("Cancelled: {}", page.title),
+                subject: clean_subject(&format!("Cancelled: {}", page.title)),
                 text: format!(
                     "Hello {},\n\nYour booking \"{}\" on {} has been cancelled.\n",
                     booking.guest_name,
@@ -1151,10 +1240,12 @@ pub(crate) struct BookBody {
     turnstile_token: Option<String>,
 }
 
-/// Per-IP booking attempt cap: 10 per hour, counted on the same
-/// `rate_limit_events` mechanism as login and reads. The attempt
-/// row is written before the work so concurrent attempts see
-/// each other; a refused attempt logs one `blocked` row.
+/// Per-IP booking attempt cap, counted on the same
+/// `rate_limit_events` mechanism as login and reads. One
+/// atomic INSERT ... WHERE count < cap statement (the
+/// reserve-send-slot pattern): concurrent attempts cannot
+/// both pass, and a refused attempt writes no row, so a
+/// blocked flood cannot grow the table without bound.
 async fn check_booking_rate(
     s: &AppState,
     ip: &str,
@@ -1163,40 +1254,147 @@ async fn check_booking_rate(
 ) -> Result<(), ApiError> {
     let subject = auth::hash_token(&format!("{action}-ip:{ip}"));
     let since = (Utc::now() - Duration::hours(1)).to_rfc3339();
-    let attempts: i64 = sqlx::query_scalar(
-        "SELECT COUNT(*) FROM rate_limit_events \
-         WHERE subject_hash = ? AND action = ? AND outcome = 'allowed' \
-           AND occurred_at > ?",
-    )
-    .bind(&subject)
-    .bind(action)
-    .bind(&since)
-    .fetch_one(&s.pool)
-    .await?;
-    if attempts >= cap {
-        let _ = sqlx::query(
-            "INSERT INTO rate_limit_events (id, subject_hash, action, occurred_at, outcome) \
-             VALUES (?, ?, ?, ?, 'blocked')",
-        )
-        .bind(uuid::Uuid::new_v4().to_string())
-        .bind(&subject)
-        .bind(action)
-        .bind(auth::now())
-        .execute(&s.pool)
-        .await;
-        return Err(ApiError(StatusCode::TOO_MANY_REQUESTS, "too_many_attempts"));
+    let allowed = try_record_attempt(&s.pool, &subject, action, cap, &auth::now(), &since).await?;
+    if allowed {
+        Ok(())
+    } else {
+        Err(ApiError(StatusCode::TOO_MANY_REQUESTS, "too_many_attempts"))
     }
-    sqlx::query(
+}
+
+async fn try_record_attempt(
+    pool: &sqlx::SqlitePool,
+    subject: &str,
+    action: &str,
+    cap: i64,
+    now: &str,
+    since: &str,
+) -> Result<bool, sqlx::Error> {
+    let inserted = sqlx::query(
         "INSERT INTO rate_limit_events (id, subject_hash, action, occurred_at, outcome) \
-         VALUES (?, ?, ?, ?, 'allowed')",
+         SELECT ?, ?, ?, ?, 'allowed' \
+         WHERE (SELECT COUNT(*) FROM rate_limit_events \
+                WHERE subject_hash = ? AND action = ? AND outcome = 'allowed' \
+                  AND occurred_at > ?) < ?",
     )
     .bind(uuid::Uuid::new_v4().to_string())
-    .bind(&subject)
+    .bind(subject)
     .bind(action)
-    .bind(auth::now())
-    .execute(&s.pool)
+    .bind(now)
+    .bind(subject)
+    .bind(action)
+    .bind(since)
+    .bind(cap)
+    .execute(pool)
     .await?;
-    Ok(())
+    Ok(inserted.rows_affected() == 1)
+}
+
+/// Outcome of the transactional booking insert.
+#[derive(Debug, PartialEq, Eq)]
+enum InsertOutcome {
+    Inserted,
+    SlotTaken,
+    DailyCap,
+}
+
+/// Insert a confirmed booking inside `BEGIN IMMEDIATE` so the
+/// checks and the insert serialize against every other
+/// booking: overlap with any confirmed booking on the same
+/// calendar (mailbox + calendar, across pages, any duration)
+/// refuses as slot-taken, and the per-page rolling-24h cap
+/// bounds mail drawn on the owner's quota. The partial unique
+/// indexes remain the backstop if a writer bypasses this.
+#[allow(clippy::too_many_arguments)]
+async fn insert_booking(
+    pool: &sqlx::SqlitePool,
+    booking_id: &str,
+    page: &PageRow,
+    name: &str,
+    email: &str,
+    note: Option<&str>,
+    start: DateTime<Utc>,
+    end: DateTime<Utc>,
+    now: &str,
+    cap_since: &str,
+) -> Result<InsertOutcome, sqlx::Error> {
+    let mut tx = pool.begin_with("BEGIN IMMEDIATE").await?;
+    let recent: i64 =
+        sqlx::query_scalar("SELECT COUNT(*) FROM bookings WHERE page_id = ? AND created_at > ?")
+            .bind(&page.id)
+            .bind(cap_since)
+            .fetch_one(&mut *tx)
+            .await?;
+    if recent >= MAX_BOOKINGS_PER_PAGE_PER_DAY {
+        tx.rollback().await?;
+        return Ok(InsertOutcome::DailyCap);
+    }
+    let overlap: i64 = sqlx::query_scalar(
+        "SELECT COUNT(*) FROM bookings \
+         WHERE mailbox_id = ? AND calendar_id = ? AND status = 'confirmed' \
+           AND start_utc < ? AND end_utc > ?",
+    )
+    .bind(&page.mailbox_id)
+    .bind(&page.calendar_id)
+    .bind(fmt_utc(end))
+    .bind(fmt_utc(start))
+    .fetch_one(&mut *tx)
+    .await?;
+    if overlap > 0 {
+        tx.rollback().await?;
+        return Ok(InsertOutcome::SlotTaken);
+    }
+    let inserted = sqlx::query(
+        "INSERT INTO bookings \
+         (id, page_id, mailbox_id, calendar_id, guest_name, guest_email, note, \
+          start_utc, end_utc, status, event_id, created_at, updated_at) \
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, 'confirmed', NULL, ?, ?)",
+    )
+    .bind(booking_id)
+    .bind(&page.id)
+    .bind(&page.mailbox_id)
+    .bind(&page.calendar_id)
+    .bind(name)
+    .bind(email)
+    .bind(note)
+    .bind(fmt_utc(start))
+    .bind(fmt_utc(end))
+    .bind(now)
+    .bind(now)
+    .execute(&mut *tx)
+    .await;
+    match inserted {
+        Ok(_) => {
+            tx.commit().await?;
+            Ok(InsertOutcome::Inserted)
+        }
+        Err(e) if is_unique_violation(&e) => {
+            tx.rollback().await?;
+            Ok(InsertOutcome::SlotTaken)
+        }
+        Err(e) => Err(e),
+    }
+}
+
+/// Why a requested start is not a generated slot: outside the
+/// bookable horizon (before the notice window or past the
+/// last bookable date) is a client error distinct from a
+/// taken/blocked slot inside the horizon.
+fn slot_rejection(page: &PageRow, start: DateTime<Utc>, now: DateTime<Utc>) -> ApiError {
+    let offset = tz_offset_minutes(&page.timezone).unwrap_or(0);
+    let today_local = (now + Duration::minutes(offset)).date_naive();
+    let start_local_date = (start + Duration::minutes(offset)).date_naive();
+    let last_date = today_local
+        .checked_add_signed(Duration::days(page.max_days_ahead.clamp(1, 90)))
+        .unwrap_or(today_local);
+    if start < now + Duration::hours(page.min_notice_hours.clamp(0, 720))
+        || start_local_date > last_date
+        || start_local_date < today_local
+    {
+        ApiError(StatusCode::BAD_REQUEST, "out_of_horizon")
+    } else {
+        slot_taken()
+    }
 }
 
 /// POST /api/v1/book/:slug: book one generated slot. Order:
@@ -1261,36 +1459,38 @@ pub(crate) async fn public_book(
     let start = parse_utc(&b.start_utc).ok_or_else(invalid_booking)?;
     // The start must be exactly a currently generated slot: not
     // merely free, but aligned, inside working hours, past the
-    // notice window, and not blocked. Anything else is taken.
+    // notice window, and not blocked. Outside the horizon is
+    // its own error, not slot_taken.
     let slots = free_slots(&s, &page).await?;
     if !slots.contains(&start) {
-        return Err(slot_taken());
+        return Err(slot_rejection(&page, start, Utc::now()));
     }
     let end = start + Duration::minutes(page.duration_minutes);
     let booking_id = uuid::Uuid::new_v4().to_string();
     let now = auth::now();
-    let inserted = sqlx::query(
-        "INSERT INTO bookings \
-         (id, page_id, guest_name, guest_email, note, start_utc, end_utc, status, \
-          event_id, created_at, updated_at) \
-         VALUES (?, ?, ?, ?, ?, ?, ?, 'confirmed', NULL, ?, ?)",
+    let cap_since = (Utc::now() - Duration::hours(24)).to_rfc3339();
+    match insert_booking(
+        &s.pool,
+        &booking_id,
+        &page,
+        &name,
+        &email,
+        note.as_deref(),
+        start,
+        end,
+        &now,
+        &cap_since,
     )
-    .bind(&booking_id)
-    .bind(&page.id)
-    .bind(&name)
-    .bind(&email)
-    .bind(&note)
-    .bind(fmt_utc(start))
-    .bind(fmt_utc(end))
-    .bind(&now)
-    .bind(&now)
-    .execute(&s.pool)
-    .await;
-    if let Err(e) = inserted {
-        if is_unique_violation(&e) {
-            return Err(slot_taken());
+    .await?
+    {
+        InsertOutcome::Inserted => {}
+        InsertOutcome::SlotTaken => return Err(slot_taken()),
+        InsertOutcome::DailyCap => {
+            return Err(ApiError(
+                StatusCode::TOO_MANY_REQUESTS,
+                "booking_page_daily_limit",
+            ))
         }
-        return Err(e.into());
     }
 
     // Calendar event in the page timezone. A fixed-offset page
@@ -1319,6 +1519,7 @@ pub(crate) async fn public_book(
         description: note.clone(),
         attendees: vec![email.clone()],
         recurrence: Recurrence::None,
+        recurrence_rule: None,
         reminder_minutes: Some(60),
     };
     let event = match page.creds(&s) {
@@ -1340,12 +1541,31 @@ pub(crate) async fn public_book(
     let event = match event {
         Ok(event) => event,
         Err(e) => {
-            // No event, no booking: free the slot again.
+            // No event, no booking: free the slot again. Delete
+            // the row; if that fails, mark it cancelled (also
+            // frees the slot and the unique index). If both
+            // fail the slot stays locked, so log at error with
+            // the booking id for manual cleanup.
             tracing::warn!("booking event create failed: {e}");
-            let _ = sqlx::query("DELETE FROM bookings WHERE id = ?")
+            let deleted = sqlx::query("DELETE FROM bookings WHERE id = ?")
                 .bind(&booking_id)
                 .execute(&s.pool)
                 .await;
+            if let Err(del_err) = deleted {
+                tracing::warn!("booking row delete after event failure failed: {del_err}");
+                if let Err(mark_err) = sqlx::query(
+                    "UPDATE bookings SET status = 'cancelled', updated_at = ? WHERE id = ?",
+                )
+                .bind(auth::now())
+                .bind(&booking_id)
+                .execute(&s.pool)
+                .await
+                {
+                    tracing::error!(
+                        "booking {booking_id} slot locked: event create, row delete,                          and cancel-mark all failed: {mark_err}"
+                    );
+                }
+            }
             return Err(ApiError(StatusCode::BAD_GATEWAY, "mail_server_error"));
         }
     };
@@ -1364,7 +1584,7 @@ pub(crate) async fn public_book(
     let confirmation = Compose {
         from: page.mailbox_email.clone(),
         to: vec![email.clone()],
-        subject: format!("Booked: {}", page.title),
+        subject: clean_subject(&format!("Booked: {}", page.title)),
         text: format!(
             "Hello {name},\n\nYour booking \"{}\" is confirmed.\n\nWhen: {when}\nWith: {}\n",
             page.title, page.owner_name
@@ -1382,7 +1602,7 @@ pub(crate) async fn public_book(
     let notification = Compose {
         from: page.mailbox_email.clone(),
         to: vec![page.mailbox_email.clone()],
-        subject: format!("New booking: {}", page.title),
+        subject: clean_subject(&format!("New booking: {}", page.title)),
         text: owner_text,
         ..Default::default()
     };
@@ -1492,6 +1712,8 @@ mod tests {
         assert_eq!(tz_offset_minutes("UTC+14:00"), Some(840));
         for bad in [
             "Europe/Rome",
+            "UTC+-1:00",
+            "UTC-+1:00",
             "UTC+7",
             "UTC+07:60",
             "UTC+15:00",
@@ -1667,6 +1889,7 @@ mod tests {
             description: None,
             attendees: vec![],
             recurrence: Recurrence::None,
+            recurrence_rule: None,
             reminder_minutes: None,
         }
     }
@@ -1740,5 +1963,226 @@ mod tests {
             .await
             .unwrap();
         insert("b3").await.unwrap();
+    }
+
+    #[test]
+    fn negative_times_rejected_and_corrupt_hours_do_not_panic() {
+        // Finding 1: signed components once reached slot math.
+        for bad in ["-1:00", "+9:00", "09:-5", "-9:00"] {
+            assert_eq!(parse_hhmm(bad), None, "{bad}");
+        }
+        assert!(validate_working_hours(&json!({ "mon": ["-1:00", "17:00"] })).is_err());
+        // Corrupt stored hours / fields yield no slots, no panic.
+        let mut corrupt = WorkingHours::new();
+        corrupt.insert("thu", Some((-60, 600)));
+        assert!(slots("UTC", 60, 0, 0, 0, &corrupt, &[], "2026-10-01T00:00:00Z").is_empty());
+        assert!(slots(
+            "UTC",
+            0,
+            0,
+            0,
+            0,
+            &weekday_hours(),
+            &[],
+            "2026-10-01T00:00:00Z"
+        )
+        .is_empty());
+        assert!(slots(
+            "UTC",
+            60,
+            0,
+            0,
+            9999,
+            &weekday_hours(),
+            &[],
+            "2026-10-01T00:00:00Z"
+        )
+        .is_empty());
+    }
+
+    fn page_row(id: &str, calendar_id: &str) -> PageRow {
+        PageRow {
+            id: id.into(),
+            mailbox_id: "mb1".into(),
+            calendar_id: calendar_id.into(),
+            owner_user_id: "u1".into(),
+            slug: id.into(),
+            title: "Intro".into(),
+            duration_minutes: 30,
+            timezone: "UTC".into(),
+            buffer_minutes: 0,
+            min_notice_hours: 0,
+            max_days_ahead: 30,
+            enabled: 1,
+            working_hours: "{}".into(),
+            auth_email: "a@x.id".into(),
+            account_id: "acct-1".into(),
+            credential_id: "cred-1".into(),
+            credential_sealed: "sealed".into(),
+            created_at: "2026-01-01T00:00:00Z".into(),
+            updated_at: "2026-01-01T00:00:00Z".into(),
+            mailbox_email: "a@x.id".into(),
+            owner_name: "A".into(),
+        }
+    }
+
+    async fn seeded_pool() -> sqlx::SqlitePool {
+        let pool = iris_database::init_pool("sqlite::memory:").await.unwrap();
+        sqlx::query("INSERT INTO app_users (id,email,display_name,created_at,updated_at) VALUES ('u1','a@x.id','A','2026-01-01T00:00:00Z','2026-01-01T00:00:00Z')")
+            .execute(&pool).await.unwrap();
+        sqlx::query("INSERT INTO permanent_mailboxes (id,user_id,email_address,mail_server_account_id,status,created_at,updated_at) VALUES ('mb1','u1','a@x.id','acct-1','active','2026-01-01T00:00:00Z','2026-01-01T00:00:00Z')")
+            .execute(&pool).await.unwrap();
+        for (id, cal) in [("p1", "cal-1"), ("p2", "cal-1"), ("p3", "cal-2")] {
+            sqlx::query("INSERT INTO booking_pages (id,mailbox_id,calendar_id,owner_user_id,slug,title,duration_minutes,timezone,working_hours,auth_email,account_id,credential_id,credential_sealed,created_at,updated_at) VALUES (?,'mb1',?,'u1',?,'Intro',30,'UTC','{}','a@x.id','acct-1','cred-1','sealed','2026-01-01T00:00:00Z','2026-01-01T00:00:00Z')")
+                .bind(id).bind(cal).bind(id).execute(&pool).await.unwrap();
+        }
+        pool
+    }
+
+    /// Finding 5: the cap is one atomic statement; concurrent
+    /// attempts admit exactly `cap`, refused ones write no row.
+    #[tokio::test]
+    async fn rate_limit_atomic_and_blocked_writes_nothing() {
+        let pool = seeded_pool().await;
+        let mut handles = Vec::new();
+        for _ in 0..30 {
+            let pool = pool.clone();
+            handles.push(tokio::spawn(async move {
+                try_record_attempt(
+                    &pool,
+                    "subj",
+                    "booking",
+                    10,
+                    "2026-10-01T00:00:00Z",
+                    "2026-09-30T23:00:00Z",
+                )
+                .await
+                .unwrap()
+            }));
+        }
+        let mut allowed = 0;
+        for h in handles {
+            if h.await.unwrap() {
+                allowed += 1;
+            }
+        }
+        assert_eq!(allowed, 10);
+        let rows: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM rate_limit_events")
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+        assert_eq!(rows, 10, "blocked attempts must not insert");
+    }
+
+    /// Findings 6+8: a second page on the same calendar cannot
+    /// overlap (even offset), another calendar can, and the
+    /// per-page daily cap refuses transactionally.
+    #[tokio::test]
+    async fn calendar_scoped_conflict_and_daily_cap() {
+        let pool = seeded_pool().await;
+        let now = "2026-10-01T00:00:00Z";
+        let since = "2026-09-30T00:00:00Z";
+        let book = |pool: sqlx::SqlitePool,
+                    id: &'static str,
+                    page: PageRow,
+                    start: &'static str,
+                    end: &'static str| async move {
+            insert_booking(
+                &pool,
+                id,
+                &page,
+                "Guest",
+                "g@x.id",
+                None,
+                utc(start),
+                utc(end),
+                now,
+                since,
+            )
+            .await
+            .unwrap()
+        };
+        assert_eq!(
+            book(
+                pool.clone(),
+                "b1",
+                page_row("p1", "cal-1"),
+                "2026-10-02T09:00:00Z",
+                "2026-10-02T09:30:00Z"
+            )
+            .await,
+            InsertOutcome::Inserted
+        );
+        // Same calendar via another page, offset overlap.
+        assert_eq!(
+            book(
+                pool.clone(),
+                "b2",
+                page_row("p2", "cal-1"),
+                "2026-10-02T09:15:00Z",
+                "2026-10-02T09:45:00Z"
+            )
+            .await,
+            InsertOutcome::SlotTaken
+        );
+        // Different calendar, same instant: fine.
+        assert_eq!(
+            book(
+                pool.clone(),
+                "b3",
+                page_row("p3", "cal-2"),
+                "2026-10-02T09:00:00Z",
+                "2026-10-02T09:30:00Z"
+            )
+            .await,
+            InsertOutcome::Inserted
+        );
+        // Daily cap: p3 already has 1 today; add 19 more on
+        // distinct days, the 21st is refused.
+        for i in 0..19 {
+            let day = 3 + i;
+            let start = format!("2026-10-{day:02}T09:00:00Z");
+            let end = format!("2026-10-{day:02}T09:30:00Z");
+            let outcome = insert_booking(
+                &pool,
+                &format!("cap{i}"),
+                &page_row("p3", "cal-2"),
+                "Guest",
+                "g@x.id",
+                None,
+                utc(&start),
+                utc(&end),
+                now,
+                since,
+            )
+            .await
+            .unwrap();
+            assert_eq!(outcome, InsertOutcome::Inserted, "cap {i}");
+        }
+        assert_eq!(
+            book(
+                pool.clone(),
+                "cap-over",
+                page_row("p3", "cal-2"),
+                "2026-11-01T09:00:00Z",
+                "2026-11-01T09:30:00Z"
+            )
+            .await,
+            InsertOutcome::DailyCap
+        );
+    }
+
+    #[test]
+    fn far_slot_is_out_of_horizon_not_taken() {
+        let page = page_row("p1", "cal-1");
+        let now = utc("2026-10-01T00:00:00Z");
+        assert_eq!(
+            slot_rejection(&page, utc("2027-06-01T09:00:00Z"), now).1,
+            "out_of_horizon"
+        );
+        assert_eq!(
+            slot_rejection(&page, utc("2026-10-02T09:00:00Z"), now).1,
+            "slot_taken"
+        );
     }
 }

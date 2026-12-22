@@ -29,6 +29,9 @@ export type CalendarEvent = {
   attendees: string[]
   recurrence: Recurrence
   reminder_minutes: number | null
+  /** Opaque server recurrenceRule, carried back verbatim on edit so
+   * foreign rules (yearly, interval, byDay) are not destroyed. */
+  recurrence_rule?: unknown
 }
 
 /** One concrete occurrence of an event inside a queried range. */
@@ -305,6 +308,8 @@ export type EventDraft = {
   attendees: string[]
   recurrence: Recurrence
   reminderMinutes: number | null
+  recurrenceRule?: unknown
+  originalRecurrence?: Recurrence
 }
 
 export function parseAttendees(input: string): string[] {
@@ -370,6 +375,12 @@ export function eventPayload(d: EventDraft) {
     attendees: d.attendees,
     recurrence: d.recurrence,
     reminder_minutes: d.reminderMinutes,
+    // Carry the opaque rule back only when the user did not change
+    // the repeat option; changing it means a new simple rule.
+    ...(d.recurrenceRule !== undefined &&
+    d.recurrence === d.originalRecurrence
+      ? { recurrence_rule: d.recurrenceRule }
+      : {}),
   }
 }
 
@@ -394,5 +405,7 @@ export function draftFromEvent(event: CalendarEvent): EventDraft {
     attendees: event.attendees ?? [],
     recurrence: event.recurrence ?? 'none',
     reminderMinutes: event.reminder_minutes ?? null,
+    recurrenceRule: event.recurrence_rule,
+    originalRecurrence: event.recurrence ?? 'none',
   }
 }

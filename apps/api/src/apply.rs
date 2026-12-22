@@ -1549,6 +1549,7 @@ pub(crate) enum UndoOutcome {
 /// trade-off, no schema change and no Idempotency-Key header: two
 /// intentionally identical emails inside 10 seconds collapse to
 /// one.
+#[allow(clippy::too_many_arguments)] // state, user, mailbox identity, creds, body, key
 pub(crate) async fn queue_pending_send(
     s: &AppState,
     u: &CurrentUser,
@@ -1557,6 +1558,7 @@ pub(crate) async fn queue_pending_send(
     from: &str,
     creds: &Creds,
     body: ComposeBody,
+    idempotency_key: Option<&str>,
 ) -> Result<Queued, ApiError> {
     let now = chrono::Utc::now();
     let send_at = now + chrono::Duration::seconds(sending_db::UNDO_WINDOW_SECS);
@@ -1564,6 +1566,32 @@ pub(crate) async fn queue_pending_send(
     let payload = serde_json::to_string(&body)
         .map_err(|_| ApiError(StatusCode::INTERNAL_SERVER_ERROR, "internal_error"))?;
     let mut tx = s.pool.begin_with("BEGIN IMMEDIATE").await?;
+    // Idempotency-Key (offline queue replay): a retry of a send
+    // whose response was lost answers from the first queueing,
+    // even after the undo window and after dispatch. Keys are
+    // pruned after 7 days, matching the client queue expiry.
+    if let Some(key) = idempotency_key {
+        sqlx::query("DELETE FROM compose_send_keys WHERE created_at < ?")
+            .bind(crate::temp::ts(now - chrono::Duration::days(7)))
+            .execute(&mut *tx)
+            .await?;
+        let prior: Option<(String, String)> = sqlx::query_as(
+            "SELECT pending_id, send_at FROM compose_send_keys \
+             WHERE user_id = ? AND idempotency_key = ?",
+        )
+        .bind(&u.user_id)
+        .bind(key)
+        .fetch_optional(&mut *tx)
+        .await?;
+        if let Some((pending_id, send_at)) = prior {
+            tx.commit().await?;
+            return Ok(Queued {
+                id: pending_id,
+                send_at,
+                deduped: true,
+            });
+        }
+    }
     if let Some(existing) = sending_db::find_duplicate_pending_send(
         &mut tx,
         &u.user_id,
@@ -1604,6 +1632,20 @@ pub(crate) async fn queue_pending_send(
         created_at: crate::temp::ts(now),
     };
     sending_db::insert_pending_send_tx(&mut tx, &send).await?;
+    if let Some(key) = idempotency_key {
+        sqlx::query(
+            "INSERT INTO compose_send_keys \
+             (user_id, idempotency_key, pending_id, send_at, created_at) \
+             VALUES (?, ?, ?, ?, ?)",
+        )
+        .bind(&u.user_id)
+        .bind(key)
+        .bind(&id)
+        .bind(crate::temp::ts(send_at))
+        .bind(crate::temp::ts(now))
+        .execute(&mut *tx)
+        .await?;
+    }
     tx.commit().await?;
     Ok(Queued {
         id,

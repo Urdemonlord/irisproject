@@ -1,13 +1,20 @@
 import { SITE, footerLinks, initSite, setPage } from './site'
 import {
+  cacheDelete,
   cacheGet,
   cachePut,
+  canReplayItem,
   isCacheablePath,
+  isPublicRoute,
   isQueueableMutation,
+  newIdempotencyKey,
   queueAdd,
   queueAll,
   queueCount,
+  queuePruneExpired,
   queueRemove,
+  replayDecision,
+  shouldEvictCachedResponse,
   wipeOfflineCache,
 } from './offline-cache'
 import {
@@ -165,6 +172,18 @@ async function api<T>(path: string, init: RequestInit = {}): Promise<T> {
     'content-type': 'application/json',
     ...(init.headers as Record<string, string>),
   }
+  // Queueable mailbox mutations carry a client idempotency key from
+  // the first attempt, so if the response is lost and the queued
+  // copy replays later, the server can dedupe instead of sending
+  // twice. The same key is stored with the queued item.
+  const queueable = isQueueableMutation(method, path)
+  const idempotencyKey = queueable ? newIdempotencyKey() : null
+  if (
+    idempotencyKey &&
+    !headers['Idempotency-Key'] &&
+    !headers['idempotency-key']
+  )
+    headers['Idempotency-Key'] = idempotencyKey
   if (method !== 'GET' && method !== 'HEAD') {
     if (!csrfCookie())
       await fetch('/auth/csrf', { credentials: 'same-origin' }).catch(() => {})
@@ -183,9 +202,19 @@ async function api<T>(path: string, init: RequestInit = {}): Promise<T> {
       if (hit != null) return hit as T
     }
     if (
-      isQueueableMutation(method, path) &&
-      typeof init.body === 'string' &&
-      (await queueAdd(method, path, init.body))
+      queueable &&
+      (typeof init.body === 'string' || init.body == null) &&
+      // Tag with the signed-in account; without one the item could
+      // never replay safely, so the failure surfaces instead.
+      // Bodyless mutations (DELETE) queue with a null body.
+      (await queueAdd(
+        method,
+        path,
+        typeof init.body === 'string' ? init.body : null,
+        undefined,
+        Date.now(),
+        { owner: account?.email, idempotencyKey: idempotencyKey ?? undefined },
+      ))
     ) {
       void updateOfflineBanner()
       return { queued: true } as T
@@ -193,6 +222,14 @@ async function api<T>(path: string, init: RequestInit = {}): Promise<T> {
     throw new HttpError(0, 'network')
   }
   if (!res.ok) {
+    // Deleted or no longer accessible: the cached copy must not
+    // stay openable from IndexedDB after this answer.
+    if (
+      method === 'GET' &&
+      isCacheablePath(path) &&
+      shouldEvictCachedResponse(res.status)
+    )
+      void cacheDelete(path)
     const body = (await res.json().catch(() => ({}))) as {
       error?: string
       message?: string
@@ -231,15 +268,40 @@ async function updateOfflineBanner() {
     ? pending
       ? `Offline · ${pending} action${pending > 1 ? 's' : ''} waiting to sync`
       : 'Offline · showing saved mail'
-    : `Syncing ${pending} waiting action${pending > 1 ? 's' : ''}…`
+    : replaying
+      ? `Syncing ${pending} waiting action${pending > 1 ? 's' : ''}…`
+      : `${pending} action${pending > 1 ? 's' : ''} waiting to sync`
 }
 
 let replaying = false
 async function replayQueue() {
   if (replaying || !navigator.onLine) return
+  // Never replay before auth is known or on a public route: the
+  // session cookie alone does not prove these items belong to the
+  // account now signed in. ensureAccount() re-triggers replay once
+  // the session email is known.
+  const email = account?.email
+  if (!email || isPublicRoute(location.hash)) {
+    void updateOfflineBanner()
+    return
+  }
   replaying = true
+  const notes: string[] = []
   try {
+    const expired = await queuePruneExpired()
+    if (expired)
+      notes.push(
+        `${expired} offline action${expired > 1 ? 's' : ''} expired and ${expired > 1 ? 'were' : 'was'} dropped`,
+      )
+    let dropped = 0
+    let blocked: string | null = null
     for (const item of await queueAll()) {
+      // Account changed mid-replay (logout/login): stop rather
+      // than execute this account's items under the new session.
+      if (account?.email !== email) break
+      // Other accounts' items and untagged legacy items are held,
+      // never executed here. They expire out via the queue TTL.
+      if (!canReplayItem(item, email, location.hash)) continue
       // Fresh CSRF at replay: the token from queue time may be stale.
       if (!csrfCookie())
         await fetch('/auth/csrf', { credentials: 'same-origin' }).catch(
@@ -253,20 +315,49 @@ async function replayQueue() {
           headers: {
             'content-type': 'application/json',
             'x-csrf-token': csrfCookie() ?? '',
+            ...(item.idempotencyKey
+              ? { 'Idempotency-Key': item.idempotencyKey }
+              : {}),
           },
           body: item.body ?? undefined,
         })
       } catch {
+        blocked = 'connection lost'
         break // still offline; keep the rest queued
       }
-      // Done, or permanently refused (gone/forbidden): drop either way
-      // so one bad item cannot block the queue forever.
+      const decision = replayDecision(res.status)
+      if (decision === 'keep') {
+        // Transient/auth/conflict: keep the item (a queued send is
+        // not lost on a 500) and stop, preserving order. 401/403
+        // stop too: replaying the rest would fail the same way.
+        blocked =
+          res.status === 401 || res.status === 403
+            ? 'sign in again to finish syncing'
+            : res.status === 409
+              ? 'a conflict needs attention'
+              : 'the server could not apply it yet'
+        break
+      }
       await queueRemove(item.id)
-      if (!res.ok && res.status >= 500) break
+      if (decision === 'drop') dropped++
+    }
+    if (dropped)
+      notes.push(
+        `${dropped} offline action${dropped > 1 ? 's' : ''} could not be applied and ${dropped > 1 ? 'were' : 'was'} dropped`,
+      )
+    if (blocked) {
+      const remaining = (await queueAll()).filter((i) =>
+        canReplayItem(i, email, location.hash),
+      ).length
+      if (remaining)
+        notes.push(
+          `${remaining} offline action${remaining > 1 ? 's' : ''} still waiting to sync (${blocked})`,
+        )
     }
   } finally {
     replaying = false
     void updateOfflineBanner()
+    if (notes.length) toast(notes.join('. ') + '.')
   }
 }
 
@@ -279,7 +370,9 @@ function initOffline() {
   })
   window.addEventListener('offline', () => void updateOfflineBanner())
   void updateOfflineBanner()
-  void replayQueue()
+  // No replay at load: auth is not known yet and this may be a
+  // public page. ensureAccount() triggers replay after sign-in is
+  // confirmed; the online listener covers reconnects after that.
 }
 
 // ---------- DOM helpers ----------
@@ -1318,6 +1411,17 @@ const messageCache = new Map<
   string,
   { at: number; p: Promise<{ message: Detail }> }
 >()
+/** Readers showing a cache-first message register here so a
+ * revalidate that answers 404/403 can replace the painted copy
+ * with a gone state instead of leaving a deleted message open. */
+const messageGoneListeners = new Map<string, Set<() => void>>()
+const readerGoneCleanup = new WeakMap<HTMLElement, () => void>()
+function onMessageGone(url: string, fn: () => void) {
+  const set = messageGoneListeners.get(url) ?? new Set()
+  set.add(fn)
+  messageGoneListeners.set(url, set)
+  return () => set.delete(fn)
+}
 function prefetchMessage(url: string, init?: RequestInit) {
   const hit = messageCache.get(url)
   if (hit) {
@@ -1331,7 +1435,21 @@ function prefetchMessage(url: string, init?: RequestInit) {
     const cached = (await cacheGet(url)) as { message: Detail } | null
     if (cached?.message) {
       if (navigator.onLine)
-        api<{ message: Detail }>(url, init).catch(() => {})
+        api<{ message: Detail }>(url, init)
+          .then(() => messageGoneListeners.delete(url))
+          .catch((err) => {
+            // Deleted/forbidden on revalidate: evict both caches
+            // (api() already dropped the persistent entry) and tell
+            // any reader painting the cached copy. Other failures
+            // keep the cached copy: it is still the best available.
+            if (shouldEvictCachedResponse((err as HttpError).status)) {
+              if (messageCache.get(url)?.p === p) messageCache.delete(url)
+              void cacheDelete(url)
+              const listeners = messageGoneListeners.get(url)
+              messageGoneListeners.delete(url)
+              listeners?.forEach((fn) => fn())
+            } else messageGoneListeners.delete(url)
+          })
       return cached
     }
     return api<{ message: Detail }>(url, init)
@@ -1423,6 +1541,23 @@ async function openMessageAt(
   htmlBodyToken?: HtmlBodyMinter,
 ) {
   if (!messageCache.has(url)) reader.replaceChildren(readerSkeleton())
+  const showGone = () =>
+    reader.replaceChildren(
+      errorState('This message is no longer available.', () =>
+        openMessageAt(
+          url,
+          reader,
+          init,
+          onAuthFail,
+          position,
+          toolbar,
+          htmlBodyToken,
+        ),
+      ),
+    )
+  // Only the latest open in this reader may paint the gone state.
+  readerGoneCleanup.get(reader)?.()
+  readerGoneCleanup.set(reader, onMessageGone(url, showGone))
   try {
     const { message: m } = await prefetchMessage(url, init)
     const initial = (
@@ -1461,6 +1596,10 @@ async function openMessageAt(
   } catch (err) {
     if ([401, 410].includes((err as HttpError).status)) return onAuthFail()
     messageCache.delete(url)
+    if (shouldEvictCachedResponse((err as HttpError).status)) {
+      void cacheDelete(url)
+      return showGone()
+    }
     reader.replaceChildren(
       errorState('Could not open this message.', () =>
         openMessageAt(
@@ -3252,6 +3391,9 @@ async function ensureAccount() {
       is_admin: session.is_admin === true,
       boxes: mailboxes,
     }
+    // Session email is known now: flush this account's queued
+    // offline actions (replayQueue still guards public routes).
+    void replayQueue()
   }
   return account
 }
@@ -6381,7 +6523,7 @@ async function renderOrganize() {
     setLoadRemoteImages(remoteImagesToggle.checked)
   const privacySection = section(
     'Privacy',
-    'Images in mail load automatically. Senders can see when you open a message. Turn this off to block remote images until you load them per message.',
+    'Images in mail load automatically. Senders can see when you open a message and the IP address you open it from. Turn this off to block remote images until you load them per message.',
     h(
       'label',
       { className: 'privacy-toggle' },
@@ -6451,7 +6593,7 @@ async function renderOrganize() {
       loadOrg(base),
       api<{ filters: FilterRule[] }>(`${base}/filters`),
       api<{ contacts: Contact[] }>('/api/v1/contacts?limit=100'),
-      api<Signature>(`${base}/signature`).catch(() => ({ text: '', html: '' })),
+      api<Signature>(`${base}/signature`),
     ])
     filters = f.filters
     contacts = ct.contacts
@@ -7424,6 +7566,8 @@ async function renderCalendar() {
         attendees: parseAttendees(attendees.value),
         recurrence: recurrence.value as Recurrence,
         reminderMinutes: reminder.value === '' ? null : Number(reminder.value),
+        recurrenceRule: draft.recurrenceRule,
+        originalRecurrence: draft.originalRecurrence,
       }
       const problem = validateEventDraft(next)
       if (problem) {
@@ -7853,11 +7997,11 @@ function bookingPagesSection(
 
     const title = input('booking-title', 'text', existing?.title ?? '', {
       placeholder: 'Konsultasi 30 menit',
-      maxlength: 200,
+      maxlength: 120,
     })
     const slug = input('booking-slug', 'text', existing?.slug ?? '', {
       placeholder: 'konsultasi',
-      maxlength: 64,
+      maxlength: 40,
       spellcheck: false,
       autocapitalize: 'off',
     })
@@ -7892,7 +8036,7 @@ function bookingPagesSection(
     )
     const buffer = input('booking-buffer', 'number', String(existing?.buffer_minutes ?? 0), {
       min: 0,
-      max: 240,
+      max: 120,
       step: 5,
       inputMode: 'numeric',
     })
@@ -7906,7 +8050,7 @@ function bookingPagesSection(
       'booking-max-days',
       'number',
       String(existing?.max_days_ahead ?? 30),
-      { min: 1, max: 365, step: 1, inputMode: 'numeric' },
+      { min: 1, max: 90, step: 1, inputMode: 'numeric' },
     )
     const enabled = h('input', {
       id: 'booking-enabled',
@@ -8166,7 +8310,7 @@ async function renderBook(slug: string) {
     type: 'text',
     className: 'cal-input',
     autocomplete: 'name',
-    maxlength: 200,
+    maxlength: 100,
     placeholder: 'Your name',
   }) as HTMLInputElement
   const email = h('input', {
@@ -8345,16 +8489,21 @@ async function renderBook(slug: string) {
         // actually left; keep their typed details.
         selectedSlot = null
         drawSummary()
+        let refreshed = true
         try {
           const r = await api<{ page: PublicBookingPage; slots: string[] }>(
             `/api/v1/book/${encodeURIComponent(slug)}`,
           )
           slots = r.slots ?? []
         } catch {
-          /* keep the stale list; the message still explains */
+          refreshed = false
         }
         drawDays()
-        setStatus('That time was just taken. Pick another slot above.')
+        setStatus(
+          refreshed
+            ? 'That time was just taken. Pick another slot above.'
+            : 'That time was just taken, and the slot list could not refresh. Check your connection and reload the page before picking another slot.',
+        )
         daysWrap.scrollIntoView({ block: 'nearest' })
         return
       }
