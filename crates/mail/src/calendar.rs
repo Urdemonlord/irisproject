@@ -941,7 +941,10 @@ impl JmapClient {
         filter.insert("inCalendar".into(), json!(calendar_id));
         filter.insert("after".into(), json!(format_local(after_dt)));
         filter.insert("before".into(), json!(format_local(before_dt)));
-        filter.insert("timeZone".into(), json!(tz));
+        // timeZone is a CalendarEvent/query argument, not a
+        // filter property. Inside the filter Stalwart answers
+        // unsupportedFilter "timeZone" (proven live 22 Dec 2026,
+        // calendar events 502 while Calendar/get worked).
         let mut ids: Vec<Value> = Vec::new();
         let mut total: Option<usize> = None;
         loop {
@@ -955,6 +958,7 @@ impl JmapClient {
                         "filter": Value::Object(filter.clone()),
                         "sort": [{ "property": "start", "isAscending": true }],
                         "expandRecurrences": true,
+                        "timeZone": tz,
                         "limit": QUERY_PAGE,
                         "position": ids.len(),
                         "calculateTotal": true,
@@ -2099,10 +2103,13 @@ mod tests {
             "2026-10-01T00:00:00"
         );
         assert_eq!(query["methodCalls"][0][1]["expandRecurrences"], true);
-        assert_eq!(
-            query["methodCalls"][0][1]["filter"]["timeZone"],
-            "Europe/Rome"
-        );
+        // Live Stalwart shape: timeZone is a query argument.
+        // In the filter it is unsupportedFilter and every
+        // event list 502s.
+        assert_eq!(query["methodCalls"][0][1]["timeZone"], "Europe/Rome");
+        assert!(query["methodCalls"][0][1]["filter"]
+            .get("timeZone")
+            .is_none());
         assert_eq!(query["methodCalls"][0][1]["calculateTotal"], true);
         assert_eq!(
             query["methodCalls"][0][1]["sort"],

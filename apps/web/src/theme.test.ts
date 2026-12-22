@@ -2,7 +2,10 @@ import { describe, expect, it } from 'vitest'
 import css from './styles.css?raw'
 import {
   MailBodyThemeRefresh,
+  ThemeListeners,
   applyTheme,
+  buildFrameForCurrentTheme,
+  isStaleFrameBuild,
   loadThemeSetting,
   parseThemeSetting,
   resolveTheme,
@@ -68,6 +71,65 @@ describe('theme setting', () => {
   })
 })
 
+describe('theme control listeners', () => {
+  it('notify redraws connected controls, prunes detached ones', () => {
+    const listeners = new ThemeListeners()
+    let headerDraws = 0
+    let segDraws = 0
+    let headerConnected = true
+    listeners.add(
+      () => headerDraws++,
+      () => headerConnected,
+    )
+    listeners.add(
+      () => segDraws++,
+      () => true,
+    )
+    // OS change under System reaches the same notify path.
+    listeners.notify()
+    expect(headerDraws).toBe(1)
+    expect(segDraws).toBe(1)
+    // Route change discards the header DOM; the next notify drops
+    // its closure instead of redrawing detached nodes forever.
+    headerConnected = false
+    listeners.notify()
+    expect(headerDraws).toBe(1)
+    expect(segDraws).toBe(2)
+    expect(listeners.size).toBe(1)
+  })
+
+  it('add prunes stale entries, keeps not-yet-appended controls', () => {
+    const listeners = new ThemeListeners()
+    let staleConnected = true
+    listeners.add(
+      () => {},
+      () => staleConnected,
+    )
+    listeners.notify()
+    staleConnected = false
+    // A fresh topbar render registers before its DOM is appended;
+    // the stale entry prunes on add, the new one survives notify
+    // until it first connects, then draws and prunes normally.
+    let draws = 0
+    let connected = false
+    listeners.add(
+      () => draws++,
+      () => connected,
+    )
+    expect(listeners.size).toBe(1)
+    listeners.notify()
+    expect(draws).toBe(0)
+    expect(listeners.size).toBe(1)
+    connected = true
+    listeners.notify()
+    expect(draws).toBe(1)
+    connected = false
+    listeners.notify()
+    expect(draws).toBe(1)
+    expect(listeners.size).toBe(0)
+  })
+})
+
 describe('open mail body theme refresh', () => {
   it('refreshes only on an effective change while connected', () => {
     const registry = new MailBodyThemeRefresh()
@@ -115,6 +177,47 @@ describe('open mail body theme refresh', () => {
     clearSecond()
     registry.themeChanged(false)
     expect(second).toBe(1)
+  })
+
+  it('initial build rebuilds when the theme flips during the mint', async () => {
+    let dark = false
+    const builds: boolean[] = []
+    const built = await buildFrameForCurrentTheme(
+      async (d) => {
+        builds.push(d)
+        // Theme flips while the first mint is in flight.
+        if (builds.length === 1) dark = true
+        return `frame-${d ? 'dark' : 'light'}`
+      },
+      () => dark,
+    )
+    expect(builds).toEqual([false, true])
+    expect(built).toEqual({ frame: 'frame-dark', dark: true })
+  })
+
+  it('initial build runs once when the theme holds still', async () => {
+    let builds = 0
+    const built = await buildFrameForCurrentTheme(
+      async (d) => {
+        builds++
+        return d
+      },
+      () => true,
+    )
+    expect(builds).toBe(1)
+    expect(built).toEqual({ frame: true, dark: true })
+  })
+
+  it('a build superseded during its mint is stale, the newest is not', () => {
+    // Load-images click captures generation 1; a theme refresh
+    // starting during its mint bumps to 2 and owns the frame.
+    let generation = 0
+    const loadGen = ++generation
+    const refreshGen = ++generation
+    expect(isStaleFrameBuild(loadGen, generation, true)).toBe(true)
+    expect(isStaleFrameBuild(refreshGen, generation, true)).toBe(false)
+    // A disconnected body is stale even with the newest generation.
+    expect(isStaleFrameBuild(refreshGen, generation, false)).toBe(true)
   })
 })
 

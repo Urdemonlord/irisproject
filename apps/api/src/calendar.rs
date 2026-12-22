@@ -1065,11 +1065,17 @@ pub(crate) async fn list_events(
             Some("UTC"),
         )
         .await
-        .map_err(|e| match e {
-            iris_mail::MailError::Protocol(msg) if msg.starts_with("calendar_truncated") => {
-                ApiError(StatusCode::BAD_GATEWAY, "calendar_truncated")
+        .map_err(|e| {
+            // Server error type and description only, never
+            // credentials: a bare 502 here once hid an
+            // unsupportedFilter for a whole deploy cycle.
+            tracing::warn!("calendar events list failed: {e}");
+            match e {
+                iris_mail::MailError::Protocol(msg) if msg.starts_with("calendar_truncated") => {
+                    ApiError(StatusCode::BAD_GATEWAY, "calendar_truncated")
+                }
+                other => ApiError::from(other),
             }
-            other => ApiError::from(other),
         })?;
     Ok(Json(json!({
         "events": page.events,

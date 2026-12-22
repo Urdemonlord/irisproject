@@ -33,7 +33,10 @@ import {
 } from './reader-helpers'
 import {
   MailBodyThemeRefresh,
+  ThemeListeners,
   applyTheme,
+  buildFrameForCurrentTheme,
+  isStaleFrameBuild,
   loadThemeSetting,
   saveThemeSetting,
   type ThemeSetting,
@@ -1305,14 +1308,40 @@ const isDarkTheme = () => document.documentElement.dataset.theme === 'dark'
 // rebuild just that frame on an effective theme change. No route
 // re-render, so composer state and reader scroll stay put.
 const mailBodyTheme = new MailBodyThemeRefresh()
+const themeListeners = new ThemeListeners()
+// Single notify path: manual setting changes and OS changes under
+// System both land here, so header icon and Organize control stay
+// in sync either way. Listeners prune their own detached DOM.
 const applyThemeLive = (setting: ThemeSetting) => {
   const resolved = applyTheme(document, setting, systemDark())
   mailBodyTheme.themeChanged(resolved === 'dark')
+  themeListeners.notify()
 }
 const setThemeSetting = (setting: ThemeSetting) => {
   themeSetting = setting
   saveThemeSetting(localStorage, setting)
   applyThemeLive(setting)
+}
+/** Header theme button: cycles System, Light, Dark. The Organize
+ * segmented control stays; both stay in sync via themeListeners.
+ * Icon shows the resolved theme, label names the setting. */
+const themeToggle = () => {
+  const order: ThemeSetting[] = ['system', 'light', 'dark']
+  const b = h('button', {
+    type: 'button',
+    className: 'btn btn-ghost btn-icon-sm theme-toggle',
+  }) as HTMLButtonElement
+  const draw = () => {
+    const label = `Theme: ${themeSetting}. Tap to change.`
+    b.setAttribute('aria-label', label)
+    b.title = label
+    b.replaceChildren(icon(isDarkTheme() ? 'moon' : 'sun'))
+  }
+  b.onclick = () =>
+    setThemeSetting(order[(order.indexOf(themeSetting) + 1) % order.length])
+  themeListeners.add(draw, () => b.isConnected)
+  draw()
+  return b
 }
 const initTheme = () => {
   applyTheme(document, themeSetting, systemDark())
@@ -1334,7 +1363,7 @@ async function messageBody(
     return m.text_body
       ? [h('pre', { className: 'mail-text' }, m.text_body)]
       : []
-  const frame = (allowRemote: boolean) => {
+  const frame = (allowRemote: boolean, dark: boolean) => {
     // The srcdoc frame is sandboxed with no scripts and no top
     // navigation; allow-same-origin below exists only so the parent
     // can measure height, and is safe only while allow-scripts stays
@@ -1365,7 +1394,7 @@ async function messageBody(
       srcdoc:
         csp +
         fit +
-        mailDarkStyle(isDarkTheme()) +
+        mailDarkStyle(dark) +
         (allowRemote
           ? rewriteRemoteImages(inlineCidImages(m, attachmentBase))
           : inlineCidImages(m, attachmentBase)),
@@ -1408,9 +1437,10 @@ async function messageBody(
   // Any mint failure falls back to the srcdoc frame below.
   const srcFrame = async (
     allowRemote: boolean,
+    dark: boolean,
   ): Promise<HTMLElement | null> => {
     if (!mintUrl) return null
-    const src = await mintUrl(allowRemote, isDarkTheme()).catch(() => null)
+    const src = await mintUrl(allowRemote, dark).catch(() => null)
     if (!src) return null
     // sandbox without allow-same-origin / allow-scripts: the frame stays
     // an opaque origin even if the content origin is ever misconfigured.
@@ -1425,8 +1455,15 @@ async function messageBody(
     return f
   }
   let remoteAllowed = loadRemoteImages()
-  let body: HTMLElement =
-    (await srcFrame(remoteAllowed)) ?? frame(remoteAllowed)
+  // Rebuild if the theme flips during the mint: registering a
+  // stale-theme frame under the new theme would stick, because
+  // the registry would see no further change to refresh on.
+  const built = await buildFrameForCurrentTheme(
+    async (dark) =>
+      (await srcFrame(remoteAllowed, dark)) ?? frame(remoteAllowed, dark),
+    isDarkTheme,
+  )
+  let body: HTMLElement = built.frame
   // Theme refresh rebuilds only this frame, keeping the current
   // remote-image choice (a Load-images-once stays loaded) and the
   // reader scroll position. Generation guards a slow mint against a
@@ -1437,8 +1474,10 @@ async function messageBody(
     const scroller = body.closest('.reader')
     const scrollTop = scroller?.scrollTop
     const scrollY = window.scrollY
-    const next = (await srcFrame(remoteAllowed)) ?? frame(remoteAllowed)
-    if (gen !== generation || !body.isConnected) return
+    const dark = isDarkTheme()
+    const next =
+      (await srcFrame(remoteAllowed, dark)) ?? frame(remoteAllowed, dark)
+    if (isStaleFrameBuild(gen, generation, body.isConnected)) return
     if (body.style.height) next.style.height = body.style.height
     const restoreScroll = () => {
       if (scroller && scrollTop !== undefined)
@@ -1454,7 +1493,7 @@ async function messageBody(
     body = next
     restoreScroll()
   }
-  mailBodyTheme.register(isDarkTheme(), refreshForTheme, () =>
+  mailBodyTheme.register(built.dark, refreshForTheme, () =>
     body.isConnected,
   )
   if (remoteAllowed || !REMOTE_IMG.test(m.html_body)) return [body]
@@ -1473,11 +1512,17 @@ async function messageBody(
   )
   load.onclick = async () => {
     remoteAllowed = true
-    generation++
-    const next = (await srcFrame(true)) ?? frame(true)
+    // Capture own generation: a theme refresh (or a second click)
+    // starting during this mint bumps it and owns the frame. The
+    // refresh already reads remoteAllowed, so dropping this stale
+    // build loses neither the images nor the new theme.
+    const gen = ++generation
+    const dark = isDarkTheme()
+    const next = (await srcFrame(true, dark)) ?? frame(true, dark)
+    bar.remove()
+    if (isStaleFrameBuild(gen, generation, body.isConnected)) return
     body.replaceWith(next)
     body = next
-    bar.remove()
   }
   return [bar, body]
 }
@@ -4191,6 +4236,7 @@ async function renderMailbox(view: MailView = { kind: 'role', role: 'inbox' }) {
       'div',
       { className: 'topbar-right' },
       synced,
+      themeToggle(),
       accountChip(activeEmail),
       logout,
     ),
@@ -5046,7 +5092,7 @@ async function renderOrganize() {
     { className: 'topbar organize-top' },
     brand(location.hostname),
     back,
-    h('div', { className: 'topbar-right' }, accountChip(email)),
+    h('div', { className: 'topbar-right' }, themeToggle(), accountChip(email)),
   )
   const folderList = h('ul', { className: 'org-list' })
   const labelList = h('ul', { className: 'org-list' })
@@ -6813,10 +6859,9 @@ async function renderOrganize() {
           {
             type: 'button',
             'aria-pressed': String(themeSetting === t),
-            onclick: () => {
-              setThemeSetting(t)
-              drawThemeSeg()
-            },
+            // applyThemeLive notifies listeners, this control
+            // included; no explicit redraw (would double-draw).
+            onclick: () => setThemeSetting(t),
           },
           t,
         ),
@@ -6824,6 +6869,7 @@ async function renderOrganize() {
     )
   }
   drawThemeSeg()
+  themeListeners.add(drawThemeSeg, () => themeSeg.isConnected)
   const appearanceSection = section(
     'Appearance',
     'System follows your device. Dark also darkens message bodies, like Gmail.',
@@ -7012,7 +7058,7 @@ async function renderDmarc() {
     { className: 'topbar organize-top' },
     brand(location.hostname),
     back,
-    h('div', { className: 'topbar-right' }, accountChip(email)),
+    h('div', { className: 'topbar-right' }, themeToggle(), accountChip(email)),
   )
   const scanBtn = btn(
     'btn btn-primary btn-sm',
@@ -7362,7 +7408,7 @@ async function renderCalendar() {
     { className: 'topbar organize-top' },
     brand(location.hostname),
     back,
-    h('div', { className: 'topbar-right' }, accountChip(email)),
+    h('div', { className: 'topbar-right' }, themeToggle(), accountChip(email)),
   )
 
   const pickerWrap = h('div', { className: 'cal-picker' })
@@ -9408,6 +9454,7 @@ async function renderTempInbox(inbox: TempInbox, justCreated = false) {
             icon('account'),
             h('span', { className: 'btn-label' }, 'Sign in'),
           ),
+      themeToggle(),
       btn('btn btn-ghost btn-icon-sm', 'Discard address', 'close', {
         onclick: discard,
       }),
@@ -10074,7 +10121,7 @@ async function renderAdmin() {
     { className: 'topbar organize-top' },
     brand(location.hostname),
     back,
-    h('div', { className: 'topbar-right' }, accountChip(email)),
+    h('div', { className: 'topbar-right' }, themeToggle(), accountChip(email)),
   )
   const title = h('h1', { className: 'pane-title' }, 'Admin')
   const intro = h(
