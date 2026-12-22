@@ -148,5 +148,6 @@
   <symbol id="i-tag" viewBox="0 0 20 20"><path d="M2.75 2.75h7l7.5 7.5-7 7-7.5-7.5z" fill="none" stroke="currentColor" stroke-width="1.5"/><path d="M6 6h1.5v1.5H6z" fill="currentColor"/></symbol>
   <symbol id="i-filter" viewBox="0 0 20 20"><path d="M2.75 3.75h14.5l-5.5 6.5v6l-3.5-1.75v-4.25z" fill="none" stroke="currentColor" stroke-width="1.5"/></symbol>
   <symbol id="i-plus" viewBox="0 0 20 20"><path d="M10 3.75v12.5M3.75 10h12.5" fill="none" stroke="currentColor" stroke-width="1.5"/></symbol>
+  <symbol id="i-calendar" viewBox="0 0 20 20"><path d="M3 5.25h14v11.5H3z" fill="none" stroke="currentColor" stroke-width="1.5"/><path d="M3 8.75h14M6.5 3.25v3.5M13.5 3.25v3.5" fill="none" stroke="currentColor" stroke-width="1.5"/><path d="M6 12h2v2H6z" fill="currentColor"/></symbol>
   </g>
 </svg>

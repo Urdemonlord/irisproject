@@ -276,6 +276,7 @@ mod tests {
             "me@x.id",
             &test_user().creds,
             body(),
+            None,
         )
         .await
         .unwrap()
@@ -344,6 +345,7 @@ mod tests {
             "bob@x.id",
             &creds,
             body(),
+            None,
         )
         .await
         .unwrap();
@@ -375,6 +377,7 @@ mod tests {
             "me@x.id",
             &test_user().creds,
             html_body,
+            None,
         )
         .await
         .unwrap();
@@ -534,6 +537,7 @@ mod tests {
             "me@x.id",
             &test_user().creds,
             other,
+            None,
         )
         .await
         .unwrap();
@@ -544,6 +548,46 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(count, 2);
+    }
+
+    #[tokio::test]
+    async fn idempotency_key_replay_queues_once() {
+        // Offline queue replay after the undo window: same key,
+        // same answer, no second row, even if payload differs.
+        let state = state_with_relay(None).await;
+        let q1 = crate::apply::queue_pending_send(
+            &state,
+            &test_user(),
+            "mb1",
+            "acc1",
+            "me@x.id",
+            &test_user().creds,
+            body(),
+            Some("offline-key-1"),
+        )
+        .await
+        .unwrap();
+        let mut other = body();
+        other.subject = "changed".into();
+        let q2 = crate::apply::queue_pending_send(
+            &state,
+            &test_user(),
+            "mb1",
+            "acc1",
+            "me@x.id",
+            &test_user().creds,
+            other,
+            Some("offline-key-1"),
+        )
+        .await
+        .unwrap();
+        assert_eq!(q1.id, q2.id);
+        assert!(q2.deduped);
+        let count: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM pending_sends")
+            .fetch_one(&state.pool)
+            .await
+            .unwrap();
+        assert_eq!(count, 1);
     }
 
     #[tokio::test]

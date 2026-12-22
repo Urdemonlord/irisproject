@@ -10,9 +10,12 @@ use serde_json::{json, Value};
 use thiserror::Error;
 
 pub mod admin;
+pub mod calendar;
 pub mod dmarc;
 pub mod html;
 pub mod imap;
+
+pub use calendar::{CalendarEvent, CalendarEventInput, CalendarInfo, Recurrence};
 
 #[derive(Debug, Error)]
 pub enum MailError {
@@ -157,6 +160,9 @@ pub struct Attachment {
     pub content_type: String,
     pub size: u64,
     pub disposition: Option<String>,
+    /// Content-ID for inline parts, without angle brackets. The web
+    /// rewrites `cid:` image references to this part's attachment URL.
+    pub cid: Option<String>,
 }
 
 /// One leaf of the MIME tree, in order.
@@ -167,6 +173,8 @@ pub struct MimePart {
     pub name: Option<String>,
     pub disposition: Option<String>,
     pub size: u64,
+    pub cid: Option<String>,
+    pub blob_id: Option<String>,
 }
 
 /// A decompressed / extracted text preview of one attachment.
@@ -364,7 +372,7 @@ impl JmapClient {
         self.call_using(user, pass, &USING, calls).await
     }
 
-    async fn call_using(
+    pub(crate) async fn call_using(
         &self,
         user: &str,
         pass: &str,
@@ -1889,6 +1897,10 @@ fn walk_structure_into(v: &Value, out: &mut Vec<MimePart>) {
         name: v["name"].as_str().map(str::to_string),
         disposition: v["disposition"].as_str().map(str::to_string),
         size: v["size"].as_u64().unwrap_or(0),
+        cid: v["cid"]
+            .as_str()
+            .map(|c| c.trim_matches(|ch| ch == '<' || ch == '>').to_string()),
+        blob_id: v["blobId"].as_str().map(str::to_string),
     });
 }
 
@@ -1908,11 +1920,17 @@ fn attachments_from(e: &Value, parts: &[MimePart]) -> Vec<Attachment> {
                     .to_string(),
                 size: a["size"].as_u64().unwrap_or(0),
                 disposition: a["disposition"].as_str().map(str::to_string),
+                cid: a["cid"]
+                    .as_str()
+                    .map(|c| c.trim_matches(|ch| ch == '<' || ch == '>').to_string()),
             });
         }
     }
     for p in parts {
-        if p.disposition.as_deref() != Some("attachment") {
+        // Inline cid parts are attachments for rendering: the web
+        // fetches them through the attachment endpoint by part_id.
+        let is_cid_part = p.cid.is_some() && p.blob_id.is_some();
+        if p.disposition.as_deref() != Some("attachment") && !is_cid_part {
             continue;
         }
         if out.iter().any(|a| a.part_id == p.part_id) {
@@ -1920,11 +1938,12 @@ fn attachments_from(e: &Value, parts: &[MimePart]) -> Vec<Attachment> {
         }
         out.push(Attachment {
             part_id: p.part_id.clone(),
-            blob_id: String::new(),
+            blob_id: p.blob_id.clone().unwrap_or_default(),
             name: p.name.clone().unwrap_or_else(|| "attachment".to_string()),
             content_type: p.content_type.clone(),
             size: p.size,
             disposition: p.disposition.clone(),
+            cid: p.cid.clone(),
         });
     }
     out.retain(|a| !a.part_id.is_empty() && !a.blob_id.is_empty());
@@ -2330,6 +2349,24 @@ mod tests {
         assert_eq!(d.attachments[0].content_type, "application/gzip");
         assert_eq!(d.mime_parts.len(), 2);
         assert_eq!(d.raw_blob_id.as_deref(), Some("msg-blob-1"));
+    }
+
+    #[test]
+    fn inline_cid_part_becomes_a_fetchable_attachment() {
+        let mut e = dmarc_email();
+        e["bodyStructure"] = json!({"type": "multipart/related", "subParts": [
+            {"type": "text/html", "partId": "h1", "blobId": "bh", "size": 40},
+            {"type": "image/png", "partId": "i1", "blobId": "bi", "size": 99,
+             "name": "logo.png", "disposition": "inline", "cid": "<logo@x>"}
+        ]});
+        e["htmlBody"] = json!([{"type": "text/html", "partId": "h1"}]);
+        e["bodyValues"] = json!({"h1": {"value": "<img src=\"cid:logo@x\">"}});
+        e["attachments"] = json!([]);
+        let d = detail_from_email(&e);
+        assert_eq!(d.attachments.len(), 1);
+        assert_eq!(d.attachments[0].part_id, "i1");
+        assert_eq!(d.attachments[0].blob_id, "bi");
+        assert_eq!(d.attachments[0].cid.as_deref(), Some("logo@x"));
     }
 
     #[test]
