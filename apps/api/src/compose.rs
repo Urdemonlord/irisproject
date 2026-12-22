@@ -305,16 +305,284 @@ pub(crate) fn build(from: &str, b: ComposeBody) -> Result<(Compose, Option<Strin
     Ok((c, b.draft_id))
 }
 
+/// The client's Idempotency-Key, when well-formed. A malformed
+/// key is ignored rather than failing a send/draft that could
+/// succeed (the offline queue generates one key per attempt
+/// and resends it on replay).
+pub(crate) fn idempotency_key(headers: &HeaderMap) -> Option<&str> {
+    headers
+        .get("idempotency-key")
+        .and_then(|v| v.to_str().ok())
+        .map(str::trim)
+        .filter(|k| !k.is_empty() && k.len() <= 128 && k.bytes().all(|c| c.is_ascii_graphic()))
+}
+
+/// Hash binding an idempotency key to its exact payload and
+/// mailbox (finding 25): the same key replayed with a
+/// different body is a conflict, never a silent success that
+/// drops the second mail/draft.
+pub(crate) fn payload_hash(mailbox_id: &str, body: &ComposeBody) -> Result<String, ApiError> {
+    let payload = serde_json::to_string(body)
+        .map_err(|_| ApiError(StatusCode::INTERNAL_SERVER_ERROR, "internal_error"))?;
+    Ok(iris_auth::hash_token(&format!("{mailbox_id}\n{payload}")))
+}
+
+fn idempotency_conflict() -> ApiError {
+    ApiError(StatusCode::CONFLICT, "idempotency_conflict")
+}
+
+/// What a send-key lookup inside the queue transaction found.
+pub(crate) enum SendKeyLookup {
+    Fresh,
+    Replay { pending_id: String, send_at: String },
+}
+
+/// Prune expired send keys and look this key up, inside the
+/// caller's `BEGIN IMMEDIATE` transaction so lookup, dedupe,
+/// insert, and key record serialize. A stored payload hash
+/// that differs from this payload is a 409 (finding 25);
+/// pre-migration rows have no hash, cannot be verified, and
+/// are accepted until the 7-day prune removes them.
+pub(crate) async fn lookup_send_key(
+    tx: &mut sqlx::Transaction<'_, sqlx::Sqlite>,
+    user_id: &str,
+    key: &str,
+    hash: &str,
+    prune_before: &str,
+) -> Result<SendKeyLookup, ApiError> {
+    sqlx::query("DELETE FROM compose_send_keys WHERE created_at < ?")
+        .bind(prune_before)
+        .execute(&mut **tx)
+        .await?;
+    let prior: Option<(String, String, Option<String>)> = sqlx::query_as(
+        "SELECT pending_id, send_at, payload_hash FROM compose_send_keys \
+         WHERE user_id = ? AND idempotency_key = ?",
+    )
+    .bind(user_id)
+    .bind(key)
+    .fetch_optional(&mut **tx)
+    .await?;
+    match prior {
+        None => Ok(SendKeyLookup::Fresh),
+        Some((_, _, Some(stored))) if stored != hash => Err(idempotency_conflict()),
+        Some((pending_id, send_at, _)) => Ok(SendKeyLookup::Replay {
+            pending_id,
+            send_at,
+        }),
+    }
+}
+
+/// Record a send key for the pending row it queued (or, on a
+/// dedupe hit, the identical row already queued: finding 16,
+/// so a replay after the undo window still answers from this
+/// key instead of sending a second copy).
+pub(crate) async fn record_send_key(
+    tx: &mut sqlx::Transaction<'_, sqlx::Sqlite>,
+    user_id: &str,
+    key: &str,
+    pending_id: &str,
+    send_at: &str,
+    hash: &str,
+    now: &str,
+) -> Result<(), ApiError> {
+    sqlx::query(
+        "INSERT INTO compose_send_keys \
+         (user_id, idempotency_key, pending_id, send_at, created_at, payload_hash) \
+         VALUES (?, ?, ?, ?, ?, ?)",
+    )
+    .bind(user_id)
+    .bind(key)
+    .bind(pending_id)
+    .bind(send_at)
+    .bind(now)
+    .bind(hash)
+    .execute(&mut **tx)
+    .await?;
+    Ok(())
+}
+
+/// What claiming a draft-create key found (finding 28).
+pub(crate) enum DraftClaim {
+    /// This request owns the key and must create the draft,
+    /// then fill (or release) the claim.
+    Claimed,
+    /// A previous create with this key and payload finished;
+    /// answer its draft id without creating a duplicate.
+    Replay(String),
+    /// A create with this key is still in flight (or crashed
+    /// moments ago); the client retries and then replays.
+    InProgress,
+}
+
+/// Claim a draft-create idempotency key before the mail-server
+/// save, in one `BEGIN IMMEDIATE` transaction (prune included,
+/// indexed by created_at). The claim row starts with no draft
+/// id; `fill_draft_key` stores it after the save, so a lost
+/// response replays to the same draft. A claim left unfilled
+/// past `takeover_before` (the creator crashed between save
+/// and fill, or before either) may be taken over: that narrow
+/// crash window can still duplicate, which no client key can
+/// prevent without mail-server idempotency, but a merely lost
+/// response cannot.
+#[allow(clippy::too_many_arguments)]
+pub(crate) async fn claim_draft_key(
+    pool: &sqlx::SqlitePool,
+    user_id: &str,
+    mailbox_id: &str,
+    key: &str,
+    hash: &str,
+    now: &str,
+    prune_before: &str,
+    takeover_before: &str,
+) -> Result<DraftClaim, ApiError> {
+    let mut tx = pool.begin_with("BEGIN IMMEDIATE").await?;
+    sqlx::query("DELETE FROM compose_draft_keys WHERE created_at < ?")
+        .bind(prune_before)
+        .execute(&mut *tx)
+        .await?;
+    let prior: Option<(String, Option<String>, String, String)> = sqlx::query_as(
+        "SELECT mailbox_id, draft_id, payload_hash, updated_at FROM compose_draft_keys \
+         WHERE user_id = ? AND idempotency_key = ?",
+    )
+    .bind(user_id)
+    .bind(key)
+    .fetch_optional(&mut *tx)
+    .await?;
+    let claim = match prior {
+        None => {
+            sqlx::query(
+                "INSERT INTO compose_draft_keys \
+                 (user_id, idempotency_key, mailbox_id, draft_id, payload_hash, \
+                  created_at, updated_at) \
+                 VALUES (?, ?, ?, NULL, ?, ?, ?)",
+            )
+            .bind(user_id)
+            .bind(key)
+            .bind(mailbox_id)
+            .bind(hash)
+            .bind(now)
+            .bind(now)
+            .execute(&mut *tx)
+            .await?;
+            DraftClaim::Claimed
+        }
+        Some((stored_mailbox, _, stored_hash, _))
+            if stored_mailbox != mailbox_id || stored_hash != hash =>
+        {
+            tx.rollback().await?;
+            return Err(idempotency_conflict());
+        }
+        Some((_, Some(draft_id), _, _)) => DraftClaim::Replay(draft_id),
+        Some((_, None, _, updated_at)) if updated_at.as_str() > takeover_before => {
+            DraftClaim::InProgress
+        }
+        Some((_, None, _, updated_at)) => {
+            // Stale unfilled claim: take it over atomically.
+            let taken = sqlx::query(
+                "UPDATE compose_draft_keys SET updated_at = ? \
+                 WHERE user_id = ? AND idempotency_key = ? \
+                   AND draft_id IS NULL AND updated_at = ?",
+            )
+            .bind(now)
+            .bind(user_id)
+            .bind(key)
+            .bind(&updated_at)
+            .execute(&mut *tx)
+            .await?;
+            if taken.rows_affected() == 1 {
+                DraftClaim::Claimed
+            } else {
+                DraftClaim::InProgress
+            }
+        }
+    };
+    tx.commit().await?;
+    Ok(claim)
+}
+
+/// Store the created draft id on its claim. `false` when the
+/// claim vanished (pruned/taken over): the draft exists, a
+/// replay may duplicate it, and the caller logs that.
+pub(crate) async fn fill_draft_key(
+    pool: &sqlx::SqlitePool,
+    user_id: &str,
+    key: &str,
+    draft_id: &str,
+    now: &str,
+) -> Result<bool, ApiError> {
+    let done = sqlx::query(
+        "UPDATE compose_draft_keys SET draft_id = ?, updated_at = ? \
+         WHERE user_id = ? AND idempotency_key = ? AND draft_id IS NULL",
+    )
+    .bind(draft_id)
+    .bind(now)
+    .bind(user_id)
+    .bind(key)
+    .execute(pool)
+    .await?;
+    Ok(done.rows_affected() == 1)
+}
+
+/// Release an unfilled claim after a failed draft save, so an
+/// immediate retry with the same key can proceed.
+pub(crate) async fn release_draft_key(
+    pool: &sqlx::SqlitePool,
+    user_id: &str,
+    key: &str,
+) -> Result<(), ApiError> {
+    sqlx::query(
+        "DELETE FROM compose_draft_keys \
+         WHERE user_id = ? AND idempotency_key = ? AND draft_id IS NULL",
+    )
+    .bind(user_id)
+    .bind(key)
+    .execute(pool)
+    .await?;
+    Ok(())
+}
+
 pub(crate) async fn save_draft(
     State(s): S,
     Extension(u): Extension<CurrentUser>,
     Path(mailbox_id): Path<String>,
+    headers: HeaderMap,
     Json(b): Json<ComposeBody>,
 ) -> ApiResult {
     let mb = owned_mailbox(&s, &u, &mailbox_id).await?;
     let creds = mailbox_creds(&u, &mailbox_id)?;
+    // Draft-create idempotency (finding 28): a save whose
+    // response was lost must replay to the same draft, not
+    // create a second one. Same key, different payload: 409.
+    let key = idempotency_key(&headers).map(str::to_string);
+    let hash = match &key {
+        Some(_) => Some(payload_hash(&mailbox_id, &b)?),
+        None => None,
+    };
     let (c, replace) = build(&mb.email, b)?;
-    let id = s
+    if let (Some(key), Some(hash)) = (&key, &hash) {
+        let now = chrono::Utc::now();
+        match claim_draft_key(
+            &s.pool,
+            &u.user_id,
+            &mailbox_id,
+            key,
+            hash,
+            &crate::temp::ts(now),
+            &crate::temp::ts(now - chrono::Duration::days(7)),
+            &crate::temp::ts(now - chrono::Duration::minutes(2)),
+        )
+        .await?
+        {
+            DraftClaim::Claimed => {}
+            DraftClaim::Replay(id) => {
+                return Ok(Json(json!({ "id": id })).into_response());
+            }
+            DraftClaim::InProgress => {
+                return Err(ApiError(StatusCode::CONFLICT, "idempotency_in_progress"));
+            }
+        }
+    }
+    let saved = s
         .jmap
         .save_draft(
             &creds.user,
@@ -323,7 +591,39 @@ pub(crate) async fn save_draft(
             &c,
             replace.as_deref(),
         )
-        .await?;
+        .await;
+    let id = match saved {
+        Ok(id) => id,
+        Err(e) => {
+            if let Some(key) = &key {
+                if let Err(e) = release_draft_key(&s.pool, &u.user_id, key).await {
+                    tracing::warn!("draft idempotency claim release failed: {}", e.1);
+                }
+            }
+            return Err(e.into());
+        }
+    };
+    if let Some(key) = &key {
+        match fill_draft_key(
+            &s.pool,
+            &u.user_id,
+            key,
+            &id,
+            &crate::temp::ts(chrono::Utc::now()),
+        )
+        .await
+        {
+            Ok(true) => {}
+            Ok(false) => {
+                tracing::warn!(
+                    "draft idempotency claim for draft {id} vanished before fill; a replay may duplicate it"
+                );
+            }
+            Err(e) => {
+                tracing::warn!("draft idempotency fill failed for draft {id}: {}", e.1);
+            }
+        }
+    }
     Ok(Json(json!({ "id": id })).into_response())
 }
 
@@ -365,13 +665,7 @@ pub(crate) async fn send(
             "external_sending_disabled",
         ));
     }
-    // Offline queue replay resends the same key; a malformed key
-    // is ignored rather than failing a send that could succeed.
-    let idempotency_key = headers
-        .get("idempotency-key")
-        .and_then(|v| v.to_str().ok())
-        .map(str::trim)
-        .filter(|k| !k.is_empty() && k.len() <= 128 && k.bytes().all(|c| c.is_ascii_graphic()));
+    let idempotency_key = idempotency_key(&headers);
     let queued = crate::apply::queue_pending_send(
         &s,
         &u,
@@ -594,6 +888,223 @@ mod tests {
         let err = build("me@x.id", b).expect_err("must be rejected");
         assert_eq!(err.0, StatusCode::BAD_REQUEST);
         assert_eq!(err.1, "invalid_request");
+    }
+
+    #[test]
+    fn payload_hash_binds_body_and_mailbox() {
+        let a = body_with(vec![]);
+        let mut b = body_with(vec![]);
+        b.subject = "different".into();
+        assert_eq!(
+            payload_hash("mb1", &a).unwrap(),
+            payload_hash("mb1", &a.clone()).unwrap()
+        );
+        assert_ne!(
+            payload_hash("mb1", &a).unwrap(),
+            payload_hash("mb1", &b).unwrap()
+        );
+        assert_ne!(
+            payload_hash("mb1", &a).unwrap(),
+            payload_hash("mb2", &a).unwrap()
+        );
+    }
+
+    /// Findings 16+25+26 at the key-record layer: a recorded
+    /// key replays only for the same payload hash, a different
+    /// hash is a 409, legacy hash-less rows still replay, the
+    /// prune removes expired keys, and the created_at indexes
+    /// exist so the prune is not a scan under the write lock.
+    #[tokio::test]
+    async fn send_key_record_replay_conflict_prune() {
+        let pool = iris_database::init_pool("sqlite::memory:").await.unwrap();
+        for index in [
+            "idx_compose_send_keys_created",
+            "idx_compose_draft_keys_created",
+        ] {
+            let found: i64 = sqlx::query_scalar(
+                "SELECT COUNT(*) FROM sqlite_master WHERE type='index' AND name=?",
+            )
+            .bind(index)
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+            assert_eq!(found, 1, "{index}");
+        }
+        let mut tx = pool.begin_with("BEGIN IMMEDIATE").await.unwrap();
+        assert!(matches!(
+            lookup_send_key(&mut tx, "u1", "k1", "hash-a", "2026-09-24T00:00:00Z")
+                .await
+                .unwrap(),
+            SendKeyLookup::Fresh
+        ));
+        record_send_key(
+            &mut tx,
+            "u1",
+            "k1",
+            "pend-1",
+            "2026-10-01T00:00:10Z",
+            "hash-a",
+            "2026-10-01T00:00:00Z",
+        )
+        .await
+        .unwrap();
+        tx.commit().await.unwrap();
+
+        let mut tx = pool.begin_with("BEGIN IMMEDIATE").await.unwrap();
+        match lookup_send_key(&mut tx, "u1", "k1", "hash-a", "2026-09-24T00:00:00Z")
+            .await
+            .unwrap()
+        {
+            SendKeyLookup::Replay { pending_id, .. } => assert_eq!(pending_id, "pend-1"),
+            SendKeyLookup::Fresh => panic!("recorded key must replay"),
+        }
+        let err = lookup_send_key(&mut tx, "u1", "k1", "hash-b", "2026-09-24T00:00:00Z")
+            .await
+            .err()
+            .expect("different payload must conflict");
+        assert_eq!(err.0, StatusCode::CONFLICT);
+        assert_eq!(err.1, "idempotency_conflict");
+        tx.rollback().await.unwrap();
+
+        // Legacy row without a hash: accepted, then pruned by age.
+        sqlx::query(
+            "INSERT INTO compose_send_keys \
+             (user_id,idempotency_key,pending_id,send_at,created_at,payload_hash) \
+             VALUES ('u1','old','pend-old','2026-09-01T00:00:10Z',\
+                     '2026-09-01T00:00:00Z',NULL)",
+        )
+        .execute(&pool)
+        .await
+        .unwrap();
+        let mut tx = pool.begin_with("BEGIN IMMEDIATE").await.unwrap();
+        assert!(matches!(
+            lookup_send_key(&mut tx, "u1", "old", "any", "2026-08-25T00:00:00Z")
+                .await
+                .unwrap(),
+            SendKeyLookup::Replay { .. }
+        ));
+        // A later lookup prunes it (created before the bound).
+        assert!(matches!(
+            lookup_send_key(&mut tx, "u1", "k2", "hash-a", "2026-09-24T00:00:00Z")
+                .await
+                .unwrap(),
+            SendKeyLookup::Fresh
+        ));
+        tx.commit().await.unwrap();
+        let left: i64 = sqlx::query_scalar(
+            "SELECT COUNT(*) FROM compose_send_keys WHERE idempotency_key='old'",
+        )
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+        assert_eq!(left, 0);
+    }
+
+    /// Finding 28: draft claim lifecycle. Claim, in-progress
+    /// replay, payload conflict, fill then replay to the same
+    /// draft, release after failure, stale-claim takeover.
+    #[tokio::test]
+    async fn draft_key_claim_lifecycle() {
+        let pool = iris_database::init_pool("sqlite::memory:").await.unwrap();
+        let claim = |hash: &'static str, now: &'static str, takeover: &'static str| {
+            let pool = pool.clone();
+            async move {
+                claim_draft_key(
+                    &pool,
+                    "u1",
+                    "mb1",
+                    "dk1",
+                    hash,
+                    now,
+                    "2026-09-24T00:00:00Z",
+                    takeover,
+                )
+                .await
+            }
+        };
+        assert!(matches!(
+            claim("hash-a", "2026-10-01T00:00:00Z", "2026-09-30T23:58:00Z")
+                .await
+                .unwrap(),
+            DraftClaim::Claimed
+        ));
+        assert!(matches!(
+            claim("hash-a", "2026-10-01T00:00:30Z", "2026-09-30T23:58:30Z")
+                .await
+                .unwrap(),
+            DraftClaim::InProgress
+        ));
+        let err = claim("hash-b", "2026-10-01T00:00:30Z", "2026-09-30T23:58:30Z")
+            .await
+            .err()
+            .expect("different payload must conflict");
+        assert_eq!(err.0, StatusCode::CONFLICT);
+        // Lost response after fill: replay answers the same id.
+        assert!(
+            fill_draft_key(&pool, "u1", "dk1", "draft-1", "2026-10-01T00:01:00Z")
+                .await
+                .unwrap()
+        );
+        match claim("hash-a", "2026-10-01T01:00:00Z", "2026-10-01T00:58:00Z")
+            .await
+            .unwrap()
+        {
+            DraftClaim::Replay(id) => assert_eq!(id, "draft-1"),
+            _ => panic!("filled claim must replay"),
+        }
+        // Release never deletes a filled claim.
+        release_draft_key(&pool, "u1", "dk1").await.unwrap();
+        assert!(matches!(
+            claim("hash-a", "2026-10-01T02:00:00Z", "2026-10-01T01:58:00Z")
+                .await
+                .unwrap(),
+            DraftClaim::Replay(_)
+        ));
+        // Failed save releases the claim for an immediate retry.
+        claim_draft_key(
+            &pool,
+            "u1",
+            "mb1",
+            "dk2",
+            "hash-a",
+            "2026-10-01T00:00:00Z",
+            "2026-09-24T00:00:00Z",
+            "2026-09-30T23:58:00Z",
+        )
+        .await
+        .unwrap();
+        release_draft_key(&pool, "u1", "dk2").await.unwrap();
+        assert!(matches!(
+            claim_draft_key(
+                &pool,
+                "u1",
+                "mb1",
+                "dk2",
+                "hash-a",
+                "2026-10-01T00:00:10Z",
+                "2026-09-24T00:00:00Z",
+                "2026-09-30T23:58:10Z"
+            )
+            .await
+            .unwrap(),
+            DraftClaim::Claimed
+        ));
+        // Stale unfilled claim (creator crashed) is taken over.
+        assert!(matches!(
+            claim_draft_key(
+                &pool,
+                "u1",
+                "mb1",
+                "dk2",
+                "hash-a",
+                "2026-10-01T00:05:00Z",
+                "2026-09-24T00:00:00Z",
+                "2026-10-01T00:03:00Z"
+            )
+            .await
+            .unwrap(),
+            DraftClaim::Claimed
+        ));
     }
 
     #[test]

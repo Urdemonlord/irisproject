@@ -44,6 +44,7 @@ mod email_address;
 mod filters;
 mod heartbeat;
 mod html_body;
+mod img_proxy;
 mod import_imap;
 mod integration_apps;
 mod integration_keys;
@@ -512,6 +513,7 @@ async fn main() {
             "/api/v1/mailboxes/:mailbox_id/import/jobs/:job_id/cancel",
             post(import_imap::cancel_job),
         )
+        .route("/api/v1/img-proxy", get(img_proxy::img_proxy))
         .route("/api/v1/mailboxes/:mailbox_id/messages", get(list_messages))
         .route("/api/v1/mailboxes/:mailbox_id/events", get(mailbox_events))
         .route(
@@ -864,7 +866,12 @@ async fn csrf(State(s): S, headers: HeaderMap) -> Response {
 /// needs its host added here and in the fronting server's header.
 /// frame-src carries 'self' for the mail body's srcdoc fallback (a srcdoc
 /// frame inherits the app origin, and without 'self' the policy would blank
-/// it). The fronting server's header must additionally allow the
+/// it). A srcdoc frame also inherits this whole policy, and policies
+/// intersect, so `img-src 'self' data:` governs mail images too: remote
+/// images therefore load through the same-origin proxy
+/// (`/api/v1/img-proxy`, see img_proxy.rs), never by adding `https:` here,
+/// which would expose the reader's IP to every sender's image host.
+/// The fronting server's header must additionally allow the
 /// deployment's mail-content origin, so the separate-origin mail iframe
 /// (one-time token URL) can load: the API serves no framed document, so
 /// this const does not name that host.
@@ -874,11 +881,15 @@ pub(crate) const CSP_HEADER_VALUE: &str = "default-src 'self'; script-src 'self'
 /// excluded: it is a mail document rendered on the separate mail-content
 /// origin, and this policy would strip its inline styles. (The fronting
 /// server proxies that route to the mail-content host, whose own header
-/// already governs it.)
+/// already governs it.) The image proxy is excluded too: it serves
+/// sender-controlled bytes under its own stricter
+/// `default-src 'none'; sandbox` policy, which this header would
+/// otherwise overwrite.
 async fn csp_headers(req: Request, next: Next) -> Response {
-    let is_html_body = req.uri().path().ends_with("/html-body");
+    let path = req.uri().path();
+    let own_csp = path.ends_with("/html-body") || path == "/api/v1/img-proxy";
     let mut res = next.run(req).await;
-    if !is_html_body {
+    if !own_csp {
         res.headers_mut().insert(
             header::CONTENT_SECURITY_POLICY,
             axum::http::HeaderValue::from_static(CSP_HEADER_VALUE),
@@ -2362,6 +2373,18 @@ mod password_reset_webhook_tests {
                 "/api/v1/mailboxes/mb/messages/m/html-body",
                 get(|| async { "<p>mail</p>" }),
             )
+            .route(
+                "/api/v1/img-proxy",
+                get(|| async {
+                    (
+                        [(
+                            header::CONTENT_SECURITY_POLICY,
+                            "default-src 'none'; sandbox",
+                        )],
+                        "img",
+                    )
+                }),
+            )
             .layer(middleware::from_fn(csp_headers));
         let res = app
             .clone()
@@ -2389,7 +2412,14 @@ mod password_reset_webhook_tests {
             !csp.contains("unsafe-inline") && !csp.contains("unsafe-eval"),
             "{csp}"
         );
+        // Remote mail images go through the same-origin proxy; the
+        // shell policy must never grow an https: img-src (a srcdoc
+        // frame inherits it, and https: would hand the reader's IP
+        // to every sender's image host).
+        assert!(csp.contains("img-src 'self' data:"), "{csp}");
+        assert!(!csp.contains("img-src 'self' data: https:"), "{csp}");
         let res = app
+            .clone()
             .oneshot(
                 Request::builder()
                     .uri("/api/v1/mailboxes/mb/messages/m/html-body")
@@ -2401,6 +2431,22 @@ mod password_reset_webhook_tests {
         assert!(
             res.headers().get(header::CONTENT_SECURITY_POLICY).is_none(),
             "the mail body must not carry the app-shell policy"
+        );
+        let res = app
+            .oneshot(
+                Request::builder()
+                    .uri("/api/v1/img-proxy?u=https%3A%2F%2Fcdn.example.com%2Fa.png")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(
+            res.headers()
+                .get(header::CONTENT_SECURITY_POLICY)
+                .and_then(|v| v.to_str().ok()),
+            Some("default-src 'none'; sandbox"),
+            "the image proxy keeps its own stricter policy"
         );
     }
 

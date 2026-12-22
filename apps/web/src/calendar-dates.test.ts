@@ -6,12 +6,15 @@ import {
   eventPayload,
   expandEvents,
   gridRange,
+  hasForeignRecurrence,
+  localWindowToUtc,
   groupByDay,
   monthGrid,
   monthLabel,
   parseAttendees,
   pickDefaultCalendar,
   validateEventDraft,
+  wallTimeStatus,
   weekdayMon0,
   type CalendarEvent,
   type CalendarInfo,
@@ -364,5 +367,189 @@ describe('draft validation and payload', () => {
     // Changing the repeat option drops the opaque rule.
     const changed = { ...d, recurrence: 'weekly' as const }
     expect(eventPayload(changed)).not.toHaveProperty('recurrence_rule')
+  })
+})
+
+describe('review fixes', () => {
+  it('monthly long event overlapping from months earlier is kept', () => {
+    // 100-day monthly event starting 1 Jan: the January
+    // occurrence runs into April.
+    const occ = expandEvents(
+      [
+        ev({
+          recurrence: 'monthly',
+          start: '2026-01-01T09:00:00',
+          end: '2026-04-11T09:00:00',
+        }),
+      ],
+      '2026-04-01T00:00:00',
+      '2026-05-01T00:00:00',
+    )
+    expect(occ.map((o) => o.start)).toContain('2026-01-01T09:00:00')
+  })
+
+  it('monthly series with a very old master still expands', () => {
+    const occ = expandEvents(
+      [
+        ev({
+          recurrence: 'monthly',
+          start: '1900-01-15T09:00:00',
+          end: '1900-01-15T10:00:00',
+        }),
+      ],
+      '2026-12-01T00:00:00',
+      '2027-01-01T00:00:00',
+    )
+    expect(occ.map((o) => o.start)).toEqual(['2026-12-15T09:00:00'])
+  })
+
+  it('timed zero-duration event displays for one hour', () => {
+    const occ = expandEvents(
+      [ev({ start: '2026-12-22T09:00:00', end: '2026-12-22T09:00:00' })],
+      '2026-12-01T00:00:00',
+      '2027-01-01T00:00:00',
+    )
+    expect(occ).toHaveLength(1)
+    expect(occ[0].end).toBe('2026-12-22T10:00:00')
+    // Draft shows the same hour, crossing midnight correctly.
+    const d = draftFromEvent(
+      ev({ start: '2026-12-22T23:30:00', end: '2026-12-22T23:30:00' }),
+    )
+    expect(d.endKey).toBe('2026-12-23')
+    expect(d.endTime).toBe('00:30')
+  })
+
+  it('draftFromEvent edits the series from the master start', () => {
+    const d = draftFromEvent(
+      ev({
+        recurrence: 'weekly',
+        start: '2026-12-22T09:00:00',
+        end: '2026-12-22T10:30:00',
+        master_start: '2026-11-03T09:00:00',
+        series_id: 'master-1',
+      }),
+    )
+    expect(d.startKey).toBe('2026-11-03')
+    expect(d.endKey).toBe('2026-11-03')
+    expect(d.endTime).toBe('10:30')
+  })
+
+  it('dedupes expanded occurrences with distinct synthetic ids', () => {
+    const occ = expandEvents(
+      [
+        ev({
+          id: 'syn-1',
+          series_id: 'master',
+          recurrence: 'weekly',
+          start: '2026-12-01T09:00:00',
+          end: '2026-12-01T10:00:00',
+        }),
+        ev({
+          id: 'syn-2',
+          series_id: 'master',
+          recurrence: 'weekly',
+          start: '2026-12-08T09:00:00',
+          end: '2026-12-08T10:00:00',
+        }),
+      ],
+      '2026-12-01T00:00:00',
+      '2027-01-01T00:00:00',
+    )
+    expect(occ.map((o) => o.start)).toEqual([
+      '2026-12-01T09:00:00',
+      '2026-12-08T09:00:00',
+      '2026-12-15T09:00:00',
+      '2026-12-22T09:00:00',
+      '2026-12-29T09:00:00',
+    ])
+  })
+
+  it('foreign recurrence is detected, bare rule is not', () => {
+    expect(hasForeignRecurrence(ev())).toBe(false)
+    expect(
+      hasForeignRecurrence(
+        ev({
+          recurrence_rule: { '@type': 'RecurrenceRule', frequency: 'weekly' },
+        }),
+      ),
+    ).toBe(false)
+    expect(
+      hasForeignRecurrence(
+        ev({ recurrence_rule: { frequency: 'yearly', interval: 2 } }),
+      ),
+    ).toBe(true)
+    expect(
+      hasForeignRecurrence(
+        ev({
+          recurrence: 'weekly',
+          recurrence_rule: { frequency: 'weekly', count: 3 },
+        }),
+      ),
+    ).toBe(true)
+  })
+
+  it('local window converts to UTC bounds', () => {
+    expect(
+      localWindowToUtc('2026-12-01T00:00:00', '2027-01-01T00:00:00', 420),
+    ).toEqual({
+      after: '2026-11-30T17:00:00',
+      before: '2026-12-31T17:00:00',
+    })
+    expect(
+      localWindowToUtc('2026-12-01T00:00:00', '2027-01-01T00:00:00', -300),
+    ).toEqual({
+      after: '2026-12-01T05:00:00',
+      before: '2027-01-01T05:00:00',
+    })
+  })
+
+  it('DST gap and ambiguous wall times are rejected', () => {
+    expect(wallTimeStatus('2026-03-08', '02:30', 'America/New_York')).toBe(
+      'gap',
+    )
+    expect(wallTimeStatus('2026-11-01', '01:30', 'America/New_York')).toBe(
+      'ambiguous',
+    )
+    expect(wallTimeStatus('2026-03-08', '02:30', 'Asia/Jakarta')).toBe('ok')
+    expect(wallTimeStatus('2026-10-25', '02:30', 'Europe/Rome')).toBe(
+      'ambiguous',
+    )
+    const base: EventDraft = {
+      title: 'Rapat',
+      startKey: '2026-03-08',
+      endKey: '2026-03-08',
+      startTime: '02:30',
+      endTime: '03:30',
+      allDay: false,
+      timezone: 'America/New_York',
+      location: '',
+      description: '',
+      attendees: [],
+      recurrence: 'none',
+      reminderMinutes: null,
+    }
+    expect(validateEventDraft(base)).toMatch(/does not exist/)
+    expect(
+      validateEventDraft({
+        ...base,
+        startKey: '2026-11-01',
+        endKey: '2026-11-01',
+        startTime: '01:30',
+        endTime: '02:30',
+      }),
+    ).toMatch(/twice/)
+  })
+
+  it('payload flags a deliberate repeat change', () => {
+    const d = draftFromEvent(
+      ev({ recurrence: 'none', recurrence_rule: { frequency: 'yearly' } }),
+    )
+    expect(eventPayload(d)).toMatchObject({ recurrence_changed: false })
+    expect(eventPayload({ ...d, recurrence: 'weekly' })).toMatchObject({
+      recurrence_changed: true,
+    })
+    expect(eventPayload({ ...d, recurrence: 'weekly' })).not.toHaveProperty(
+      'recurrence_rule',
+    )
   })
 })

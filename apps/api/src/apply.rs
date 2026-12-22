@@ -1565,31 +1565,40 @@ pub(crate) async fn queue_pending_send(
     let id = uuid::Uuid::new_v4().to_string();
     let payload = serde_json::to_string(&body)
         .map_err(|_| ApiError(StatusCode::INTERNAL_SERVER_ERROR, "internal_error"))?;
+    // The key is bound to this exact payload and mailbox: the
+    // same key with a different body is a 409, not a success
+    // that silently drops the second mail (finding 25).
+    let payload_hash = match idempotency_key {
+        Some(_) => Some(crate::compose::payload_hash(mailbox_id, &body)?),
+        None => None,
+    };
     let mut tx = s.pool.begin_with("BEGIN IMMEDIATE").await?;
     // Idempotency-Key (offline queue replay): a retry of a send
     // whose response was lost answers from the first queueing,
     // even after the undo window and after dispatch. Keys are
     // pruned after 7 days, matching the client queue expiry.
-    if let Some(key) = idempotency_key {
-        sqlx::query("DELETE FROM compose_send_keys WHERE created_at < ?")
-            .bind(crate::temp::ts(now - chrono::Duration::days(7)))
-            .execute(&mut *tx)
-            .await?;
-        let prior: Option<(String, String)> = sqlx::query_as(
-            "SELECT pending_id, send_at FROM compose_send_keys \
-             WHERE user_id = ? AND idempotency_key = ?",
+    if let (Some(key), Some(hash)) = (idempotency_key, &payload_hash) {
+        match crate::compose::lookup_send_key(
+            &mut tx,
+            &u.user_id,
+            key,
+            hash,
+            &crate::temp::ts(now - chrono::Duration::days(7)),
         )
-        .bind(&u.user_id)
-        .bind(key)
-        .fetch_optional(&mut *tx)
-        .await?;
-        if let Some((pending_id, send_at)) = prior {
-            tx.commit().await?;
-            return Ok(Queued {
-                id: pending_id,
+        .await?
+        {
+            crate::compose::SendKeyLookup::Fresh => {}
+            crate::compose::SendKeyLookup::Replay {
+                pending_id,
                 send_at,
-                deduped: true,
-            });
+            } => {
+                tx.commit().await?;
+                return Ok(Queued {
+                    id: pending_id,
+                    send_at,
+                    deduped: true,
+                });
+            }
         }
     }
     if let Some(existing) = sending_db::find_duplicate_pending_send(
@@ -1601,6 +1610,21 @@ pub(crate) async fn queue_pending_send(
     )
     .await?
     {
+        // Record the key on a dedupe hit too (finding 16):
+        // without it, a replay after the undo window finds no
+        // key and no duplicate row, and sends a second copy.
+        if let (Some(key), Some(hash)) = (idempotency_key, &payload_hash) {
+            crate::compose::record_send_key(
+                &mut tx,
+                &u.user_id,
+                key,
+                &existing.id,
+                &existing.send_at,
+                hash,
+                &crate::temp::ts(now),
+            )
+            .await?;
+        }
         tx.commit().await?;
         return Ok(Queued {
             id: existing.id,
@@ -1632,18 +1656,16 @@ pub(crate) async fn queue_pending_send(
         created_at: crate::temp::ts(now),
     };
     sending_db::insert_pending_send_tx(&mut tx, &send).await?;
-    if let Some(key) = idempotency_key {
-        sqlx::query(
-            "INSERT INTO compose_send_keys \
-             (user_id, idempotency_key, pending_id, send_at, created_at) \
-             VALUES (?, ?, ?, ?, ?)",
+    if let (Some(key), Some(hash)) = (idempotency_key, &payload_hash) {
+        crate::compose::record_send_key(
+            &mut tx,
+            &u.user_id,
+            key,
+            &id,
+            &crate::temp::ts(send_at),
+            hash,
+            &crate::temp::ts(now),
         )
-        .bind(&u.user_id)
-        .bind(key)
-        .bind(&id)
-        .bind(crate::temp::ts(send_at))
-        .bind(crate::temp::ts(now))
-        .execute(&mut *tx)
         .await?;
     }
     tx.commit().await?;

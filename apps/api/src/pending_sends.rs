@@ -552,8 +552,11 @@ mod tests {
 
     #[tokio::test]
     async fn idempotency_key_replay_queues_once() {
-        // Offline queue replay after the undo window: same key,
-        // same answer, no second row, even if payload differs.
+        // Offline queue replay after the undo window: same key
+        // and same payload, same answer, no second row. The
+        // same key with a different payload is a 409, never a
+        // silent success that drops the second mail (finding
+        // 25; this test previously asserted the old behavior).
         let state = state_with_relay(None).await;
         let q1 = crate::apply::queue_pending_send(
             &state,
@@ -567,9 +570,23 @@ mod tests {
         )
         .await
         .unwrap();
+        let q2 = crate::apply::queue_pending_send(
+            &state,
+            &test_user(),
+            "mb1",
+            "acc1",
+            "me@x.id",
+            &test_user().creds,
+            body(),
+            Some("offline-key-1"),
+        )
+        .await
+        .unwrap();
+        assert_eq!(q1.id, q2.id);
+        assert!(q2.deduped);
         let mut other = body();
         other.subject = "changed".into();
-        let q2 = crate::apply::queue_pending_send(
+        let err = crate::apply::queue_pending_send(
             &state,
             &test_user(),
             "mb1",
@@ -580,14 +597,64 @@ mod tests {
             Some("offline-key-1"),
         )
         .await
-        .unwrap();
-        assert_eq!(q1.id, q2.id);
-        assert!(q2.deduped);
+        .err()
+        .expect("same key, different payload must conflict");
+        assert_eq!(err.0, axum::http::StatusCode::CONFLICT);
+        assert_eq!(err.1, "idempotency_conflict");
         let count: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM pending_sends")
             .fetch_one(&state.pool)
             .await
             .unwrap();
         assert_eq!(count, 1);
+    }
+
+    #[tokio::test]
+    async fn dedupe_hit_records_idempotency_key() {
+        // Finding 16: an identical payload deduped inside the
+        // undo window must still record the key, or a replay
+        // after the window queues a second copy.
+        let state = state_with_relay(None).await;
+        let q1 = queued(&state).await;
+        let q2 = crate::apply::queue_pending_send(
+            &state,
+            &test_user(),
+            "mb1",
+            "acc1",
+            "me@x.id",
+            &test_user().creds,
+            body(),
+            Some("offline-key-2"),
+        )
+        .await
+        .unwrap();
+        assert_eq!(q1.id, q2.id);
+        assert!(q2.deduped);
+        // After the window the pending row is gone (dispatched);
+        // the recorded key alone must answer the replay.
+        sqlx::query("DELETE FROM pending_sends WHERE id=?")
+            .bind(&q1.id)
+            .execute(&state.pool)
+            .await
+            .unwrap();
+        let q3 = crate::apply::queue_pending_send(
+            &state,
+            &test_user(),
+            "mb1",
+            "acc1",
+            "me@x.id",
+            &test_user().creds,
+            body(),
+            Some("offline-key-2"),
+        )
+        .await
+        .unwrap();
+        assert_eq!(q3.id, q1.id);
+        assert!(q3.deduped);
+        let count: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM pending_sends")
+            .fetch_one(&state.pool)
+            .await
+            .unwrap();
+        assert_eq!(count, 0, "replay must not queue a second copy");
     }
 
     #[tokio::test]

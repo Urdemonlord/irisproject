@@ -11,6 +11,20 @@
 // replay only under that account on a signed-in route; untagged
 // items from before tagging are held, never executed, and dropped
 // at the queue TTL.
+//
+// A replay failure never blocks the whole queue until expiry:
+// - 403/409 and other non-transient refusals park the one item.
+//   The banner surfaces the parked count with Retry/Drop actions.
+// - Transient failures (network, 408, 429, 5xx) retry on a timer
+//   with exponential backoff, then park after QUEUE_MAX_ATTEMPTS.
+// - 401 and CSRF failure stop the run: every later item would fail
+//   the same way, and sign-in re-triggers replay.
+// Ordering is preserved only where it can matter: mutations on the
+// same message (including a draft save/send carrying that draft id),
+// the signature, and one folder/label/filter resource never overtake
+// an earlier parked or retry-waiting mutation on the same key.
+// Independent actions (other messages, sends without a draft id,
+// collection creates) proceed past a blocked item.
 
 export type CachedResponse = {
   /** When the body was fetched. The TTL runs from here, so reading
@@ -36,6 +50,14 @@ export type QueuedMutation = {
   /** Sent as Idempotency-Key on the original attempt and on every
    * replay, so a retry after a lost response can dedupe server-side. */
   idempotencyKey?: string
+  /** Replay attempts that failed transiently or parked the item. */
+  attempts?: number
+  /** Last failure status (0 = network). Set with nextRetryAt null
+   * means parked: no automatic retry, the user retries or drops it
+   * from the banner. Set with a future nextRetryAt means waiting
+   * out a backoff. Absent/null means never failed. */
+  blockedStatus?: number | null
+  nextRetryAt?: number | null
 }
 
 export const CACHE_MAX_ENTRIES = 200
@@ -57,17 +79,220 @@ export function newIdempotencyKey(): string {
  * - done: applied, remove it.
  * - drop: permanently refused (the request can never succeed as
  *   queued), remove it and count it so the loss is surfaced.
- * - keep: transient, auth, or conflict failure. The item stays
- *   queued and replay stops, preserving order for everything after
- *   it. A queued send is never silently discarded on a 5xx/401/403/
- *   409, and unknown statuses keep too: only the named permanent
- *   class drops. */
-export type ReplayDecision = 'done' | 'drop' | 'keep'
+ * - park: refused in a way retrying will not fix (403, 409, other
+ *   4xx/3xx). The item stays queued for the user to retry or drop
+ *   from the banner, and later independent items still replay.
+ * - retry: transient (network status 0, 408, 429, 5xx). The item
+ *   waits out a backoff and a timer replays it; later independent
+ *   items still replay.
+ * - stop: 401 or CSRF failure. The session itself is the problem,
+ *   so the run stops instead of parking every remaining item.
+ * A queued send is never silently discarded: only the named
+ * permanent class drops. */
+export type ReplayDecision = 'done' | 'drop' | 'park' | 'retry' | 'stop'
 const PERMANENT_DROP_STATUSES = new Set([400, 404, 410, 422])
-export function replayDecision(status: number): ReplayDecision {
+export function replayDecision(status: number, code?: string): ReplayDecision {
   if (status >= 200 && status < 300) return 'done'
   if (PERMANENT_DROP_STATUSES.has(status)) return 'drop'
-  return 'keep'
+  if (status === 401 || (status === 403 && code === 'csrf_failed'))
+    return 'stop'
+  if (status === 0 || status === 408 || status === 429 || status >= 500)
+    return 'retry'
+  return 'park'
+}
+
+export const QUEUE_RETRY_BASE_MS = 5_000
+export const QUEUE_RETRY_MAX_MS = 5 * 60_000
+export const QUEUE_MAX_ATTEMPTS = 8
+
+/** Backoff after the given failed attempt count (1-based). */
+export function retryDelayMs(attempts: number): number {
+  const n = Math.max(1, attempts)
+  return Math.min(QUEUE_RETRY_MAX_MS, QUEUE_RETRY_BASE_MS * 2 ** (n - 1))
+}
+
+/** Retry-After as milliseconds, clamped. Null when absent/invalid. */
+export function retryAfterMs(
+  header: string | null | undefined,
+  now: number,
+): number | null {
+  if (!header) return null
+  const secs = Number(header)
+  const ms = Number.isFinite(secs) ? secs * 1000 : Date.parse(header) - now
+  if (!Number.isFinite(ms)) return null
+  return Math.min(15 * 60_000, Math.max(0, ms))
+}
+
+export const isParked = (item: QueuedMutation) =>
+  item.blockedStatus != null && item.nextRetryAt == null
+
+/** Due for an attempt now. A network-blocked item (status 0) is
+ * also due when connectivity returns, without waiting out a
+ * backoff meant for a dead connection; server backoff (5xx/429)
+ * is always honoured. */
+export function isDueForReplay(
+  item: QueuedMutation,
+  now: number,
+  forceNetworkRetry = false,
+): boolean {
+  if (isParked(item)) return false
+  if (item.nextRetryAt == null || item.nextRetryAt <= now) return true
+  return forceNetworkRetry && item.blockedStatus === 0
+}
+
+/** State after a park/retry failure. Transient failures park once
+ * the attempt cap is reached, so a poison item ends in the banner
+ * instead of retrying until the queue TTL. */
+export function queueFailurePatch(
+  item: QueuedMutation,
+  status: number,
+  now: number,
+  retryAfter?: string | null,
+): Pick<QueuedMutation, 'attempts' | 'blockedStatus' | 'nextRetryAt'> {
+  const attempts = (item.attempts ?? 0) + 1
+  if (replayDecision(status) === 'retry' && attempts < QUEUE_MAX_ATTEMPTS) {
+    const delay = Math.max(
+      retryDelayMs(attempts),
+      retryAfterMs(retryAfter, now) ?? 0,
+    )
+    return { attempts, blockedStatus: status, nextRetryAt: now + delay }
+  }
+  return { attempts, blockedStatus: status, nextRetryAt: null }
+}
+
+/** Ordering key: items sharing a key replay in queue order and
+ * never overtake a blocked earlier item with the same key. Items
+ * with a unique key are independent of everything else. */
+export function queueOrderingKey(item: QueuedMutation): string {
+  const p = item.path.split('?')[0]
+  const m = p.match(/^\/api\/v1\/mailboxes\/([^/]+)\/(.+)$/)
+  if (!m) return `item:${item.id}`
+  const [, mb, rest] = m
+  const msg = rest.match(/^messages\/([^/]+)(?:\/|$)/)
+  if (msg) return `msg:${mb}:${msg[1]}`
+  if (rest === 'drafts' || rest === 'send') {
+    // A draft save and the send/delete of that same draft are one
+    // sequence; a send without a draft id is independent.
+    try {
+      const draftId = (JSON.parse(item.body ?? '{}') as { draft_id?: unknown })
+        .draft_id
+      if (typeof draftId === 'string' && draftId)
+        return `msg:${mb}:${encodeURIComponent(draftId)}`
+    } catch {
+      /* unparseable body: treat as independent */
+    }
+    return `item:${item.id}`
+  }
+  if (rest === 'signature') return `signature:${mb}`
+  if (/^(folders|labels|filters)\/[^/]+$/.test(rest))
+    return `resource:${mb}:${rest}`
+  return `item:${item.id}`
+}
+
+export type ReplayAttemptResult = {
+  status: number
+  code?: string
+  retryAfter?: string | null
+}
+export type ReplaySummary = {
+  done: number
+  dropped: number
+  /** Items newly parked this run (need the banner actions). */
+  parked: number
+  /** Items newly waiting out a backoff this run. */
+  retrying: number
+  stopped: 'auth' | 'network' | null
+  aborted: boolean
+  earliestRetryAt: number | null
+}
+
+/** Replay already-filtered, queue-ordered items. `attempt` performs
+ * one request and resolves its status (throwing means the network
+ * failed); `remove`/`update` persist the outcome. A blocked item
+ * parks or waits and the run continues past it, except items that
+ * share its ordering key, which keep their place behind it. */
+export async function runQueueReplay(
+  items: QueuedMutation[],
+  attempt: (item: QueuedMutation) => Promise<ReplayAttemptResult>,
+  hooks: {
+    remove: (id: number) => Promise<void>
+    update: (item: QueuedMutation) => Promise<void>
+  },
+  opts: {
+    now?: number
+    forceNetworkRetry?: boolean
+    shouldContinue?: () => boolean
+  } = {},
+): Promise<ReplaySummary> {
+  const now = opts.now ?? Date.now()
+  const summary: ReplaySummary = {
+    done: 0,
+    dropped: 0,
+    parked: 0,
+    retrying: 0,
+    stopped: null,
+    aborted: false,
+    earliestRetryAt: null,
+  }
+  const blockedKeys = new Set<string>()
+  const noteRetryAt = (at: number | null | undefined) => {
+    if (
+      at != null &&
+      (summary.earliestRetryAt == null || at < summary.earliestRetryAt)
+    )
+      summary.earliestRetryAt = at
+  }
+  for (const item of items) {
+    const key = queueOrderingKey(item)
+    if (blockedKeys.has(key)) continue
+    if (!isDueForReplay(item, now, opts.forceNetworkRetry)) {
+      // Parked or waiting: holds its ordering key, nothing else.
+      blockedKeys.add(key)
+      noteRetryAt(item.nextRetryAt)
+      continue
+    }
+    if (opts.shouldContinue && !opts.shouldContinue()) {
+      summary.aborted = true
+      break
+    }
+    let result: ReplayAttemptResult
+    try {
+      result = await attempt(item)
+    } catch {
+      // Connection lost mid-run: later items would fail the same
+      // way, so stop, but this item retries on the backoff timer
+      // (or immediately when the online event fires).
+      const patch = queueFailurePatch(item, 0, now)
+      await hooks.update({ ...item, ...patch })
+      if (patch.nextRetryAt == null) summary.parked++
+      else {
+        summary.retrying++
+        noteRetryAt(patch.nextRetryAt)
+      }
+      summary.stopped = 'network'
+      break
+    }
+    const decision = replayDecision(result.status, result.code)
+    if (decision === 'stop') {
+      summary.stopped = 'auth'
+      break
+    }
+    if (decision === 'done' || decision === 'drop') {
+      await hooks.remove(item.id)
+      if (decision === 'done') summary.done++
+      else summary.dropped++
+      continue
+    }
+    const patch = queueFailurePatch(item, result.status, now, result.retryAfter)
+    await hooks.update({ ...item, ...patch })
+    blockedKeys.add(key)
+    if (patch.nextRetryAt == null) summary.parked++
+    else {
+      summary.retrying++
+      noteRetryAt(patch.nextRetryAt)
+    }
+  }
+  return summary
 }
 
 /** Routes that render without (or before) a session. The queue
@@ -90,6 +315,14 @@ export function isPublicRoute(hash: string): boolean {
 export const isQueueExpired = (item: QueuedMutation, now: number) =>
   now - item.at > QUEUE_TTL_MS
 
+export const isOwnedBy = (
+  item: QueuedMutation,
+  email: string | null | undefined,
+) =>
+  !!email &&
+  !!item.owner &&
+  item.owner.trim().toLowerCase() === email.trim().toLowerCase()
+
 /** An item replays only for the account that queued it, on a
  * signed-in route, inside its TTL. Untagged legacy items match no
  * account and therefore never execute. */
@@ -101,10 +334,7 @@ export function canReplayItem(
 ): boolean {
   if (!sessionEmail || isPublicRoute(hash) || isQueueExpired(item, now))
     return false
-  return (
-    !!item.owner &&
-    item.owner.trim().toLowerCase() === sessionEmail.trim().toLowerCase()
-  )
+  return isOwnedBy(item, sessionEmail)
 }
 
 /** A revalidated message the server now refuses (deleted or no
@@ -351,6 +581,55 @@ export async function queueCount(
   b: OfflineBackend = backend(),
 ): Promise<number> {
   return (await queueAll(b)).length
+}
+
+/** Persist a replay outcome (attempts / parked / next retry). */
+export async function queueUpdate(
+  item: QueuedMutation,
+  b: OfflineBackend = backend(),
+): Promise<void> {
+  try {
+    await b.queue.put(String(item.id), item)
+  } catch {
+    /* ignore: the item replays again next run */
+  }
+}
+
+/** Banner Drop action: discard this account's parked items only.
+ * Waiting items and other accounts' items are untouched. Returns
+ * how many were dropped. Dropping also unblocks later items that
+ * shared an ordering key with a parked item. */
+export async function queueDropParked(
+  email: string,
+  b: OfflineBackend = backend(),
+): Promise<number> {
+  let dropped = 0
+  for (const item of await queueAll(b)) {
+    if (isOwnedBy(item, email) && isParked(item)) {
+      await queueRemove(item.id, b)
+      dropped++
+    }
+  }
+  return dropped
+}
+
+/** Banner Retry action: clear the parked state of this account's
+ * parked items so the next replay attempts them again. */
+export async function queueUnpark(
+  email: string,
+  b: OfflineBackend = backend(),
+): Promise<number> {
+  let unparked = 0
+  for (const item of await queueAll(b)) {
+    if (isOwnedBy(item, email) && isParked(item)) {
+      await queueUpdate(
+        { ...item, attempts: 0, blockedStatus: null, nextRetryAt: null },
+        b,
+      )
+      unparked++
+    }
+  }
+  return unparked
 }
 
 /** Logout / session loss: no cached mail or queued action survives. */

@@ -15,7 +15,10 @@
 //! is the group account, exactly like a shared calendar read; if
 //! that member later loses the grant, the page stops working
 //! until a member recreates it. Deleting the page destroys the
-//! app password best-effort. PATCH never remints.
+//! app password; a credential no live page owns is recorded in
+//! `booking_credential_orphans` (migration 027) and retried by
+//! an opportunistic sweep, never dropped unrecorded. PATCH
+//! never remints.
 //!
 //! Timezones are fixed offsets only. Supported: `UTC`,
 //! `Asia/Jakarta` (+07), `Asia/Makassar` (+08), `Asia/Jayapura`
@@ -33,7 +36,10 @@
 //! pages over one calendar cannot double-book) and the
 //! per-page daily cap; partial unique indexes on page and on
 //! calendar are the backstop. A failed event create deletes
-//! the row again (or marks it cancelled, freeing the slot).
+//! the row again (or marks it cancelled, freeing the slot); a
+//! created event whose id cannot be stored fails the booking
+//! the same way, with the event deleted or recorded as
+//! pending cleanup, never a success with no cancel handle.
 use crate::email_address::valid_compose_address;
 use crate::{
     check_read_limit, client_ip, mailbox_creds, owned_mailbox, ApiError, ApiResult, AppState,
@@ -68,9 +74,12 @@ const MAX_NOTE_CHARS: usize = 1000;
 /// real horizon and a far valid slot is never misreported as
 /// taken because of the cap.
 const MAX_SLOTS: usize = 10_000;
-/// Confirmed-or-cancelled bookings one page may accept per
-/// rolling 24h. Bounds confirmation/notification mail (which
-/// draws on the owner's send quota) from an unverified guest.
+/// Confirmed bookings one page may accept per rolling 24h.
+/// Bounds confirmation/notification mail (which draws on the
+/// owner's send quota) from an unverified guest. Cancelled
+/// bookings do not count: counting them let 20 spam bookings
+/// that the owner cancelled lock the page for a day. The
+/// per-IP attempt cap still bounds book/cancel cycling.
 const MAX_BOOKINGS_PER_PAGE_PER_DAY: i64 = 20;
 const MAX_BOOKINGS_LISTED: i64 = 500;
 /// Public booking attempts per IP per hour.
@@ -197,6 +206,8 @@ struct BookingRow {
     end_utc: String,
     status: String,
     event_id: Option<String>,
+    cancel_reason: Option<String>,
+    cleanup_event_id: Option<String>,
     created_at: String,
 }
 
@@ -210,6 +221,13 @@ impl BookingRow {
             "start_utc": self.start_utc,
             "end_utc": self.end_utc,
             "status": self.status,
+            // Owner-only list: the event id is the cleanup
+            // handle for a booking cancelled by overlap dedupe
+            // or with a pending event cleanup, so it is shown
+            // here (never on the public page).
+            "event_id": self.event_id,
+            "cancel_reason": self.cancel_reason,
+            "cleanup_event_id": self.cleanup_event_id,
             "created_at": self.created_at,
         })
     }
@@ -605,19 +623,25 @@ async fn free_slots(s: &AppState, page: &PageRow) -> Result<Vec<DateTime<Utc>>, 
     // Confirmed bookings on the whole calendar, not just this
     // page: a second page over the same calendar blocks the
     // same instants.
-    let booked: Vec<(String, String)> = sqlx::query_as(
-        "SELECT start_utc, end_utc FROM bookings \
-         WHERE mailbox_id = ? AND calendar_id = ? \
-           AND status = 'confirmed' AND end_utc > ?",
+    let booked: Vec<(String, String, i64)> = sqlx::query_as(
+        "SELECT b.start_utc, b.end_utc, bp.buffer_minutes FROM bookings b \
+         JOIN booking_pages bp ON bp.id = b.page_id \
+         WHERE b.mailbox_id = ? AND b.calendar_id = ? \
+           AND b.status = 'confirmed' AND b.end_utc > ?",
     )
     .bind(&page.mailbox_id)
     .bind(&page.calendar_id)
     .bind(fmt_utc(now - Duration::days(1)))
     .fetch_all(&s.pool)
     .await?;
-    for (start, end) in booked {
+    for (start, end, other_buffer) in booked {
         if let (Some(start), Some(end)) = (parse_utc(&start), parse_utc(&end)) {
-            busy.push((start, end));
+            // `compute_slots` applies this page's buffer around
+            // busy intervals; widen by any extra buffer the
+            // booked page requires so a slot inside that buffer
+            // is not offered here and then refused at insert.
+            let extra = Duration::minutes((other_buffer - page.buffer_minutes).max(0));
+            busy.push((start - extra, end + extra));
         }
     }
     Ok(compute_slots(
@@ -762,10 +786,137 @@ async fn audit_booking(
     .await;
 }
 
+/// Record a minted app password that no live page row owns
+/// (finding 2). Idempotent per credential: re-recording
+/// updates the reason and keeps the original creation time,
+/// so the sweep age gate measures from first orphaning.
+async fn record_credential_orphan(
+    pool: &sqlx::SqlitePool,
+    auth_email: &str,
+    credential_id: &str,
+    credential_sealed: &str,
+    reason: &str,
+    now: &str,
+) -> Result<(), sqlx::Error> {
+    sqlx::query(
+        "INSERT INTO booking_credential_orphans \
+         (id, auth_email, credential_id, credential_sealed, reason, created_at) \
+         VALUES (?, ?, ?, ?, ?, ?) \
+         ON CONFLICT(credential_id) DO UPDATE SET \
+           auth_email = excluded.auth_email, \
+           credential_sealed = excluded.credential_sealed, \
+           reason = excluded.reason",
+    )
+    .bind(uuid::Uuid::new_v4().to_string())
+    .bind(auth_email)
+    .bind(credential_id)
+    .bind(credential_sealed)
+    .bind(reason)
+    .bind(now)
+    .execute(pool)
+    .await?;
+    Ok(())
+}
+
+/// Orphans due a destroy retry: `pending_create` rows wait an
+/// hour (a create still in flight owns its credential; the
+/// NOT EXISTS guard also spares any credential a live page
+/// now owns, e.g. when removing the orphan record after a
+/// successful create failed), other reasons retry after five
+/// minutes so a page list does not hammer a down mail server.
+async fn due_credential_orphans(
+    pool: &sqlx::SqlitePool,
+    pending_before: &str,
+    failed_before: &str,
+    limit: i64,
+) -> Result<Vec<(String, String, String, String)>, sqlx::Error> {
+    sqlx::query_as(
+        "SELECT o.id, o.auth_email, o.credential_id, o.credential_sealed \
+         FROM booking_credential_orphans o \
+         WHERE NOT EXISTS (SELECT 1 FROM booking_pages bp \
+                           WHERE bp.credential_id = o.credential_id) \
+           AND ((o.reason = 'pending_create' AND o.created_at < ?) \
+                OR (o.reason <> 'pending_create' AND o.created_at < ?)) \
+         ORDER BY o.created_at, o.id LIMIT ?",
+    )
+    .bind(pending_before)
+    .bind(failed_before)
+    .bind(limit)
+    .fetch_all(pool)
+    .await
+}
+
+/// Best-effort cleanup path for orphaned booking credentials:
+/// retry the destroy with the credential itself, delete the
+/// record on success (or already-gone), bump attempts on
+/// failure. Called opportunistically from the page handlers;
+/// never fails the request that triggered it.
+async fn sweep_credential_orphans(s: &AppState) {
+    let now = Utc::now();
+    let due = due_credential_orphans(
+        &s.pool,
+        &fmt_utc(now - Duration::hours(1)),
+        &fmt_utc(now - Duration::minutes(5)),
+        10,
+    )
+    .await;
+    let due = match due {
+        Ok(due) => due,
+        Err(e) => {
+            tracing::warn!("booking credential orphan sweep query failed: {e}");
+            return;
+        }
+    };
+    for (id, auth_email, credential_id, sealed) in due {
+        let destroyed = match auth::open_server(&s.config.session_secret, &sealed) {
+            Some(secret) => {
+                match s
+                    .jmap
+                    .destroy_app_password(&auth_email, &secret, &credential_id)
+                    .await
+                {
+                    Ok(()) | Err(iris_mail::MailError::NotFound) => true,
+                    Err(e) => {
+                        tracing::warn!(
+                            "booking credential orphan {credential_id} destroy retry failed: {e}"
+                        );
+                        false
+                    }
+                }
+            }
+            None => {
+                tracing::warn!(
+                    "booking credential orphan {credential_id} seal does not open; kept for manual cleanup"
+                );
+                false
+            }
+        };
+        let result = if destroyed {
+            sqlx::query("DELETE FROM booking_credential_orphans WHERE id = ?")
+                .bind(&id)
+                .execute(&s.pool)
+                .await
+        } else {
+            sqlx::query(
+                "UPDATE booking_credential_orphans \
+                 SET attempts = attempts + 1, last_attempt_at = ? WHERE id = ?",
+            )
+            .bind(auth::now())
+            .bind(&id)
+            .execute(&s.pool)
+            .await
+        };
+        if let Err(e) = result {
+            tracing::warn!("booking credential orphan {credential_id} record update failed: {e}");
+        }
+    }
+}
+
 /// GET /api/v1/booking/pages: pages in every mailbox the user
 /// can open (own personal plus shared grants).
 pub(crate) async fn list_pages(State(s): S, Extension(u): Extension<CurrentUser>) -> ApiResult {
     check_read_limit(&s, &u).await?;
+    sweep_credential_orphans(&s).await;
     let pages: Vec<PageRow> = sqlx::query_as(&format!(
         "{PAGE_SELECT} \
          WHERE pm.status = 'active' \
@@ -841,6 +992,40 @@ pub(crate) async fn create_page(
             &expiry.to_rfc3339_opts(chrono::SecondsFormat::Secs, true),
         )
         .await?;
+    // Record the credential before the page row exists
+    // (finding 2): a crash or failed insert between mint and
+    // insert otherwise leaves a live app password with its id
+    // recorded nowhere. The record is removed once the page
+    // lands; if that removal fails, the sweep's live-page
+    // guard spares the credential.
+    let sealed = auth::seal_server(&s.config.session_secret, &secret);
+    if let Err(e) = record_credential_orphan(
+        &s.pool,
+        &creds.user,
+        &credential_id,
+        &sealed,
+        "pending_create",
+        &auth::now(),
+    )
+    .await
+    {
+        tracing::error!(
+            "booking credential {credential_id} orphan record failed, destroying it: {e}"
+        );
+        if let Err(e) = s
+            .jmap
+            .destroy_app_password(&creds.user, &secret, &credential_id)
+            .await
+        {
+            tracing::error!(
+                "booking credential {credential_id} destroy after orphan-record failure also failed; it expires in 365 days: {e}"
+            );
+        }
+        return Err(ApiError(
+            StatusCode::INTERNAL_SERVER_ERROR,
+            "internal_error",
+        ));
+    }
     let page_id = uuid::Uuid::new_v4().to_string();
     let now = auth::now();
     let inserted = sqlx::query(
@@ -867,7 +1052,7 @@ pub(crate) async fn create_page(
     .bind(&creds.user)
     .bind(&mb.account_id)
     .bind(&credential_id)
-    .bind(auth::seal_server(&s.config.session_secret, &secret))
+    .bind(&sealed)
     .bind(&now)
     .bind(&now)
     .execute(&s.pool)
@@ -875,17 +1060,57 @@ pub(crate) async fn create_page(
     if let Err(e) = inserted {
         // Do not leak a live app password for a page that never
         // landed (slug race, mailbox deleted mid-create, ...).
-        if let Err(e) = s
+        // The orphan record stays until a destroy succeeds:
+        // the sweep retries it instead of the credential living
+        // out its 365 days unrecorded.
+        match s
             .jmap
             .destroy_app_password(&creds.user, &secret, &credential_id)
             .await
         {
-            tracing::warn!("booking app password destroy after failed insert failed: {e}");
+            Ok(()) | Err(iris_mail::MailError::NotFound) => {
+                if let Err(e) =
+                    sqlx::query("DELETE FROM booking_credential_orphans WHERE credential_id = ?")
+                        .bind(&credential_id)
+                        .execute(&s.pool)
+                        .await
+                {
+                    tracing::warn!("booking credential orphan record delete failed: {e}");
+                }
+            }
+            Err(e) => {
+                tracing::warn!(
+                    "booking app password destroy after failed insert failed, orphan recorded for sweep: {e}"
+                );
+                if let Err(e) = record_credential_orphan(
+                    &s.pool,
+                    &creds.user,
+                    &credential_id,
+                    &sealed,
+                    "destroy_failed",
+                    &auth::now(),
+                )
+                .await
+                {
+                    tracing::error!(
+                        "booking credential {credential_id} orphan re-record failed: {e}"
+                    );
+                }
+            }
         }
         if is_unique_violation(&e) {
             return Err(ApiError(StatusCode::CONFLICT, "slug_taken"));
         }
         return Err(e.into());
+    }
+    if let Err(e) = sqlx::query("DELETE FROM booking_credential_orphans WHERE credential_id = ?")
+        .bind(&credential_id)
+        .execute(&s.pool)
+        .await
+    {
+        // Harmless: the sweep never destroys a credential a
+        // live page owns.
+        tracing::warn!("booking credential orphan record delete after create failed: {e}");
     }
     let page = load_page(&s, &page_id).await?.ok_or_else(not_found)?;
     audit_booking(
@@ -972,13 +1197,44 @@ pub(crate) async fn delete_page(
         .bind(&page.id)
         .execute(&s.pool)
         .await?;
-    if let Some(creds) = page.creds(&s) {
-        if let Err(e) = s
-            .jmap
-            .destroy_app_password(&creds.user, &creds.pass, &page.credential_id)
+    // A failed destroy (or a seal that no longer opens) must
+    // not drop the only record of a live credential: keep it
+    // as an orphan for the sweep / manual cleanup instead of
+    // letting it live out its 365 days unrecorded (finding 2).
+    let destroy = match page.creds(&s) {
+        Some(creds) => {
+            s.jmap
+                .destroy_app_password(&creds.user, &creds.pass, &page.credential_id)
+                .await
+        }
+        None => Err(iris_mail::MailError::Protocol(
+            "stored booking credential does not open".into(),
+        )),
+    };
+    match destroy {
+        Ok(()) | Err(iris_mail::MailError::NotFound) => {}
+        Err(e) => {
+            let reason = if page.creds(&s).is_none() {
+                "seal_unreadable"
+            } else {
+                "destroy_failed"
+            };
+            tracing::warn!("booking app password destroy failed, orphan recorded: {e}");
+            if let Err(e) = record_credential_orphan(
+                &s.pool,
+                &page.auth_email,
+                &page.credential_id,
+                &page.credential_sealed,
+                reason,
+                &auth::now(),
+            )
             .await
-        {
-            tracing::warn!("booking app password destroy failed (expires on its own): {e}");
+            {
+                tracing::error!(
+                    "booking credential {} orphan record failed; it expires in 365 days: {e}",
+                    page.credential_id
+                );
+            }
         }
     }
     audit_booking(
@@ -1004,7 +1260,7 @@ pub(crate) async fn list_bookings(
     check_read_limit(&s, &u).await?;
     let bookings: Vec<BookingRow> = sqlx::query_as(
         "SELECT id, guest_name, guest_email, note, start_utc, end_utc, \
-         status, event_id, created_at FROM bookings WHERE page_id = ? \
+         status, event_id, cancel_reason, cleanup_event_id, created_at FROM bookings WHERE page_id = ? \
          ORDER BY CASE WHEN status = 'confirmed' AND start_utc >= ? THEN 0 \
                        WHEN status = 'confirmed' THEN 1 ELSE 2 END, \
                   start_utc ASC, created_at ASC LIMIT ?",
@@ -1095,9 +1351,13 @@ fn when_text(page: &PageRow, start: DateTime<Utc>, end: DateTime<Utc>) -> String
 }
 
 /// POST /api/v1/booking/pages/:id/bookings/:booking_id/cancel —
-/// mark cancelled (frees the slot), delete the event and mail
-/// the guest, both best-effort. Cancelling twice is a no-op
-/// that returns the booking.
+/// delete the calendar event, mark cancelled (frees the slot),
+/// mail the guest. Cancelling a booking that is already
+/// cancelled but still carries an event id (overlap-dedupe
+/// cancel, pending cleanup, or a pre-fix row) deletes that
+/// event and clears the handle instead of no-opping, so the
+/// owner cleanup path in the booking list actually works;
+/// with no event left it is a no-op that returns the booking.
 pub(crate) async fn cancel_booking(
     State(s): S,
     Extension(u): Extension<CurrentUser>,
@@ -1106,54 +1366,70 @@ pub(crate) async fn cancel_booking(
     let page = accessible_page(&s, &u, &page_id).await?;
     let booking: Option<BookingRow> = sqlx::query_as(
         "SELECT id, guest_name, guest_email, note, start_utc, end_utc, \
-         status, event_id, created_at FROM bookings WHERE id = ? AND page_id = ?",
+         status, event_id, cancel_reason, cleanup_event_id, created_at FROM bookings WHERE id = ? AND page_id = ?",
     )
     .bind(&booking_id)
     .bind(&page.id)
     .fetch_optional(&s.pool)
     .await?;
     let booking = booking.ok_or_else(not_found)?;
-    if booking.status == "cancelled" {
+    let mut event_ids: Vec<&str> = Vec::new();
+    for id in [&booking.event_id, &booking.cleanup_event_id]
+        .into_iter()
+        .flatten()
+    {
+        if !event_ids.contains(&id.as_str()) {
+            event_ids.push(id.as_str());
+        }
+    }
+    if booking.status == "cancelled" && event_ids.is_empty() {
         return Ok(Json(json!({ "booking": booking.to_json() })).into_response());
     }
-    // Delete the calendar event first. If that fails the
-    // booking stays confirmed and the cancel is retryable,
+    // Delete the calendar event(s) first. If that fails the
+    // booking state is unchanged and the cancel is retryable,
     // instead of flipping to cancelled (freeing the row slot
-    // forever) while the event keeps blocking the calendar and
-    // a second cancel no-ops. Already-gone is success.
-    if let Some(event_id) = &booking.event_id {
+    // forever) while the event keeps blocking the calendar.
+    // Already-gone is success.
+    if !event_ids.is_empty() {
         let creds = page
             .creds(&s)
             .ok_or(ApiError(StatusCode::BAD_GATEWAY, "mail_server_error"))?;
-        match s
-            .jmap
-            .delete_event(
-                &creds.user,
-                &creds.pass,
-                &page.account_id,
-                &page.calendar_id,
-                event_id,
-            )
-            .await
-        {
-            Ok(()) | Err(iris_mail::MailError::NotFound) => {}
-            Err(e) => {
-                tracing::warn!("booking event delete failed, cancel not applied: {e}");
-                return Err(ApiError(StatusCode::BAD_GATEWAY, "mail_server_error"));
+        for event_id in &event_ids {
+            match s
+                .jmap
+                .delete_event(
+                    &creds.user,
+                    &creds.pass,
+                    &page.account_id,
+                    &page.calendar_id,
+                    event_id,
+                )
+                .await
+            {
+                Ok(()) | Err(iris_mail::MailError::NotFound) => {}
+                Err(e) => {
+                    tracing::warn!("booking event delete failed, cancel not applied: {e}");
+                    return Err(ApiError(StatusCode::BAD_GATEWAY, "mail_server_error"));
+                }
             }
         }
     }
-    // Conditional update: only the request that flips the
-    // status mails the guest.
+    // Conditional update: only the request that flips a
+    // confirmed booking mails the guest; a cleanup-only cancel
+    // just clears the event handles.
+    let was_confirmed = booking.status == "confirmed";
     let flipped = sqlx::query(
-        "UPDATE bookings SET status = 'cancelled', updated_at = ? \
-         WHERE id = ? AND status = 'confirmed'",
+        "UPDATE bookings SET status = 'cancelled', event_id = NULL, \
+         cleanup_event_id = NULL, updated_at = ? \
+         WHERE id = ? AND (status = 'confirmed' \
+                           OR event_id IS NOT NULL \
+                           OR cleanup_event_id IS NOT NULL)",
     )
     .bind(auth::now())
     .bind(&booking.id)
     .execute(&s.pool)
     .await?;
-    if flipped.rows_affected() == 1 {
+    if was_confirmed && flipped.rows_affected() == 1 {
         if let (Some(start), Some(end)) =
             (parse_utc(&booking.start_utc), parse_utc(&booking.end_utc))
         {
@@ -1171,6 +1447,8 @@ pub(crate) async fn cancel_booking(
             };
             send_booking_mail(&s, &page, compose).await;
         }
+    }
+    if flipped.rows_affected() == 1 {
         audit_booking(
             &s,
             Some((&u.user_id, &u.email)),
@@ -1183,7 +1461,7 @@ pub(crate) async fn cancel_booking(
     }
     let booking: BookingRow = sqlx::query_as(
         "SELECT id, guest_name, guest_email, note, start_utc, end_utc, \
-         status, event_id, created_at FROM bookings WHERE id = ?",
+         status, event_id, cancel_reason, cleanup_event_id, created_at FROM bookings WHERE id = ?",
     )
     .bind(&booking.id)
     .fetch_one(&s.pool)
@@ -1319,25 +1597,41 @@ async fn insert_booking(
     cap_since: &str,
 ) -> Result<InsertOutcome, sqlx::Error> {
     let mut tx = pool.begin_with("BEGIN IMMEDIATE").await?;
-    let recent: i64 =
-        sqlx::query_scalar("SELECT COUNT(*) FROM bookings WHERE page_id = ? AND created_at > ?")
-            .bind(&page.id)
-            .bind(cap_since)
-            .fetch_one(&mut *tx)
-            .await?;
+    // Only live bookings count toward the cap (finding 18):
+    // a cancelled booking frees its cap slot again.
+    let recent: i64 = sqlx::query_scalar(
+        "SELECT COUNT(*) FROM bookings WHERE page_id = ? AND created_at > ? \
+         AND status IN ('confirmed', 'completed')",
+    )
+    .bind(&page.id)
+    .bind(cap_since)
+    .fetch_one(&mut *tx)
+    .await?;
     if recent >= MAX_BOOKINGS_PER_PAGE_PER_DAY {
         tx.rollback().await?;
         return Ok(InsertOutcome::DailyCap);
     }
+    // Buffer-aware overlap (finding 19): the gap to a confirmed
+    // booking on the same calendar must be at least the larger
+    // of the two pages' buffers, not just non-overlapping, or a
+    // cross-page race inside the buffer passes the insert check
+    // after slot generation refused it. `strftime` keeps the
+    // bound in the same `...T...Z` lexical format as start_utc.
     let overlap: i64 = sqlx::query_scalar(
-        "SELECT COUNT(*) FROM bookings \
-         WHERE mailbox_id = ? AND calendar_id = ? AND status = 'confirmed' \
-           AND start_utc < ? AND end_utc > ?",
+        "SELECT COUNT(*) FROM bookings b \
+         JOIN booking_pages bp ON bp.id = b.page_id \
+         WHERE b.mailbox_id = ? AND b.calendar_id = ? AND b.status = 'confirmed' \
+           AND b.start_utc < strftime('%Y-%m-%dT%H:%M:%SZ', ?, \
+                 '+' || max(?, bp.buffer_minutes) || ' minutes') \
+           AND b.end_utc > strftime('%Y-%m-%dT%H:%M:%SZ', ?, \
+                 '-' || max(?, bp.buffer_minutes) || ' minutes')",
     )
     .bind(&page.mailbox_id)
     .bind(&page.calendar_id)
     .bind(fmt_utc(end))
+    .bind(page.buffer_minutes)
     .bind(fmt_utc(start))
+    .bind(page.buffer_minutes)
     .fetch_one(&mut *tx)
     .await?;
     if overlap > 0 {
@@ -1395,6 +1689,31 @@ fn slot_rejection(page: &PageRow, start: DateTime<Utc>, now: DateTime<Utc>) -> A
     } else {
         slot_taken()
     }
+}
+
+/// Store the created event's id on the booking, retrying a
+/// transient database failure. `false` when the id could not
+/// be persisted (including the row having vanished): the
+/// caller must not report a booking whose cancel has no event
+/// handle.
+async fn persist_event_id(pool: &sqlx::SqlitePool, booking_id: &str, event_id: &str) -> bool {
+    for attempt in 0..3 {
+        match sqlx::query("UPDATE bookings SET event_id = ?, updated_at = ? WHERE id = ?")
+            .bind(event_id)
+            .bind(auth::now())
+            .bind(booking_id)
+            .execute(pool)
+            .await
+        {
+            Ok(done) if done.rows_affected() == 1 => return true,
+            Ok(_) => return false,
+            Err(e) => {
+                tracing::warn!("booking event id store attempt {} failed: {e}", attempt + 1);
+                tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+            }
+        }
+    }
+    false
 }
 
 /// POST /api/v1/book/:slug: book one generated slot. Order:
@@ -1569,15 +1888,64 @@ pub(crate) async fn public_book(
             return Err(ApiError(StatusCode::BAD_GATEWAY, "mail_server_error"));
         }
     };
-    if let Err(e) = sqlx::query("UPDATE bookings SET event_id = ?, updated_at = ? WHERE id = ?")
-        .bind(&event.id)
+    if !persist_event_id(&s.pool, &booking_id, &event.id).await {
+        // The event exists but its id cannot be stored
+        // (finding 1): reporting success would leave a booking
+        // whose cancel cannot delete the event, and the orphan
+        // event would block the slot forever. Fail the booking
+        // instead: delete the event and cancel the row (slot
+        // freed). If the event delete also fails, persist it
+        // as pending cleanup on the cancelled row so the owner
+        // cancel path can retry; if even that write fails, log
+        // both ids at error for manual cleanup.
+        tracing::error!(
+            "booking {booking_id} event {} id store failed; failing the booking",
+            event.id
+        );
+        let deleted = match page.creds(&s) {
+            Some(creds) => {
+                s.jmap
+                    .delete_event(
+                        &creds.user,
+                        &creds.pass,
+                        &page.account_id,
+                        &page.calendar_id,
+                        &event.id,
+                    )
+                    .await
+            }
+            None => Err(iris_mail::MailError::Protocol(
+                "stored booking credential does not open".into(),
+            )),
+        };
+        let cleanup_event_id = match deleted {
+            Ok(()) | Err(iris_mail::MailError::NotFound) => None,
+            Err(e) => {
+                tracing::error!(
+                    "booking {booking_id} orphan event {} delete failed: {e}",
+                    event.id
+                );
+                Some(event.id.as_str())
+            }
+        };
+        if let Err(e) = sqlx::query(
+            "UPDATE bookings SET status = 'cancelled', \
+             cancel_reason = 'event_id_store_failed', \
+             cleanup_event_id = ?, updated_at = ? WHERE id = ?",
+        )
+        .bind(cleanup_event_id)
         .bind(auth::now())
         .bind(&booking_id)
         .execute(&s.pool)
         .await
-    {
-        // The booking stands; only cancel loses its event handle.
-        tracing::warn!("booking event id store failed: {e}");
+        {
+            tracing::error!(
+                "booking {booking_id} cancel after event id store failure failed; \
+                 orphan event {} may block the slot: {e}",
+                event.id
+            );
+        }
+        return Err(ApiError(StatusCode::BAD_GATEWAY, "mail_server_error"));
     }
 
     let when = when_text(&page, start, end);
@@ -2170,6 +2538,373 @@ mod tests {
             .await,
             InsertOutcome::DailyCap
         );
+    }
+
+    /// Finding 19: the insert overlap check respects the
+    /// larger of the two pages' buffers, in both directions;
+    /// a gap of exactly the buffer is allowed.
+    #[tokio::test]
+    async fn buffer_aware_overlap_insert() {
+        let pool = seeded_pool().await;
+        // The existing booking's buffer is read from its page
+        // row in the database, as in production.
+        sqlx::query("UPDATE booking_pages SET buffer_minutes=30 WHERE id='p1'")
+            .execute(&pool)
+            .await
+            .unwrap();
+        let now = "2026-10-01T00:00:00Z";
+        let since = "2026-09-30T00:00:00Z";
+        let mut buffered = page_row("p1", "cal-1");
+        buffered.buffer_minutes = 30;
+        let plain = page_row("p2", "cal-1");
+        // Existing booking from the buffered page.
+        assert_eq!(
+            insert_booking(
+                &pool,
+                "b1",
+                &buffered,
+                "G",
+                "g@x.id",
+                None,
+                utc("2026-10-02T09:00:00Z"),
+                utc("2026-10-02T09:30:00Z"),
+                now,
+                since
+            )
+            .await
+            .unwrap(),
+            InsertOutcome::Inserted
+        );
+        // 15m gap on the plain page: inside p1's buffer.
+        assert_eq!(
+            insert_booking(
+                &pool,
+                "b2",
+                &plain,
+                "G",
+                "g@x.id",
+                None,
+                utc("2026-10-02T09:45:00Z"),
+                utc("2026-10-02T10:15:00Z"),
+                now,
+                since
+            )
+            .await
+            .unwrap(),
+            InsertOutcome::SlotTaken
+        );
+        // Exactly 30m gap: allowed.
+        assert_eq!(
+            insert_booking(
+                &pool,
+                "b3",
+                &plain,
+                "G",
+                "g@x.id",
+                None,
+                utc("2026-10-02T10:00:00Z"),
+                utc("2026-10-02T10:30:00Z"),
+                now,
+                since
+            )
+            .await
+            .unwrap(),
+            InsertOutcome::Inserted
+        );
+        // Reverse: existing plain booking, new buffered page
+        // 15m after it on another day is inside its own buffer.
+        assert_eq!(
+            insert_booking(
+                &pool,
+                "b4",
+                &plain,
+                "G",
+                "g@x.id",
+                None,
+                utc("2026-10-03T09:00:00Z"),
+                utc("2026-10-03T09:30:00Z"),
+                now,
+                since
+            )
+            .await
+            .unwrap(),
+            InsertOutcome::Inserted
+        );
+        assert_eq!(
+            insert_booking(
+                &pool,
+                "b5",
+                &buffered,
+                "G",
+                "g@x.id",
+                None,
+                utc("2026-10-03T09:45:00Z"),
+                utc("2026-10-03T10:15:00Z"),
+                now,
+                since
+            )
+            .await
+            .unwrap(),
+            InsertOutcome::SlotTaken
+        );
+    }
+
+    /// Finding 18: cancelled bookings do not count toward the
+    /// daily cap, so cancelling spam reopens the page.
+    #[tokio::test]
+    async fn cancelled_bookings_free_daily_cap() {
+        let pool = seeded_pool().await;
+        for i in 0..MAX_BOOKINGS_PER_PAGE_PER_DAY {
+            sqlx::query(
+                "INSERT INTO bookings (id,page_id,mailbox_id,calendar_id,guest_name,\
+                 guest_email,start_utc,end_utc,status,created_at,updated_at) \
+                 VALUES (?,'p1','mb1','cal-1','G','g@x.id',?,?,'cancelled',\
+                         '2026-10-01T00:00:00Z','2026-10-01T00:00:00Z')",
+            )
+            .bind(format!("spam{i}"))
+            .bind(format!("2026-11-{:02}T09:00:00Z", i + 1))
+            .bind(format!("2026-11-{:02}T09:30:00Z", i + 1))
+            .execute(&pool)
+            .await
+            .unwrap();
+        }
+        assert_eq!(
+            insert_booking(
+                &pool,
+                "real",
+                &page_row("p1", "cal-1"),
+                "G",
+                "g@x.id",
+                None,
+                utc("2026-12-01T09:00:00Z"),
+                utc("2026-12-01T09:30:00Z"),
+                "2026-10-01T01:00:00Z",
+                "2026-09-30T01:00:00Z"
+            )
+            .await
+            .unwrap(),
+            InsertOutcome::Inserted
+        );
+    }
+
+    /// Finding 1: event id persistence reports failure instead
+    /// of warning past it (missing row = not persisted).
+    #[tokio::test]
+    async fn persist_event_id_reports_failure() {
+        let pool = seeded_pool().await;
+        insert_booking(
+            &pool,
+            "b1",
+            &page_row("p1", "cal-1"),
+            "G",
+            "g@x.id",
+            None,
+            utc("2026-10-02T09:00:00Z"),
+            utc("2026-10-02T09:30:00Z"),
+            "2026-10-01T00:00:00Z",
+            "2026-09-30T00:00:00Z",
+        )
+        .await
+        .unwrap();
+        assert!(persist_event_id(&pool, "b1", "ev-1").await);
+        let stored: Option<String> =
+            sqlx::query_scalar("SELECT event_id FROM bookings WHERE id='b1'")
+                .fetch_one(&pool)
+                .await
+                .unwrap();
+        assert_eq!(stored.as_deref(), Some("ev-1"));
+        assert!(!persist_event_id(&pool, "missing", "ev-2").await);
+    }
+
+    /// Finding 2: orphan records are idempotent per credential,
+    /// age-gated by reason, and never due while a live page
+    /// owns the credential.
+    #[tokio::test]
+    async fn credential_orphan_record_and_due_gate() {
+        let pool = seeded_pool().await;
+        // Seeded pages own credential_id 'cred-1'.
+        record_credential_orphan(
+            &pool,
+            "a@x.id",
+            "cred-live",
+            "sealed",
+            "destroy_failed",
+            "2026-10-01T00:00:00Z",
+        )
+        .await
+        .unwrap();
+        sqlx::query("UPDATE booking_pages SET credential_id='cred-live' WHERE id='p1'")
+            .execute(&pool)
+            .await
+            .unwrap();
+        record_credential_orphan(
+            &pool,
+            "a@x.id",
+            "cred-pending",
+            "sealed",
+            "pending_create",
+            "2026-10-01T00:30:00Z",
+        )
+        .await
+        .unwrap();
+        record_credential_orphan(
+            &pool,
+            "a@x.id",
+            "cred-failed",
+            "sealed",
+            "pending_create",
+            "2026-10-01T00:00:00Z",
+        )
+        .await
+        .unwrap();
+        // Re-record updates the reason, keeps one row.
+        record_credential_orphan(
+            &pool,
+            "a@x.id",
+            "cred-failed",
+            "sealed2",
+            "destroy_failed",
+            "2026-10-01T00:40:00Z",
+        )
+        .await
+        .unwrap();
+        let rows: i64 = sqlx::query_scalar(
+            "SELECT COUNT(*) FROM booking_credential_orphans WHERE credential_id='cred-failed'",
+        )
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+        assert_eq!(rows, 1);
+        // At 01:00: pending (30m old) not due, failed due,
+        // live-owned never due.
+        let due = due_credential_orphans(&pool, "2026-10-01T00:00:00Z", "2026-10-01T00:55:00Z", 10)
+            .await
+            .unwrap();
+        let ids: Vec<&str> = due.iter().map(|d| d.2.as_str()).collect();
+        assert_eq!(ids, vec!["cred-failed"]);
+        // At 02:00 the pending orphan is due too.
+        let due = due_credential_orphans(&pool, "2026-10-01T01:00:00Z", "2026-10-01T01:55:00Z", 10)
+            .await
+            .unwrap();
+        assert_eq!(due.len(), 2);
+    }
+
+    /// Finding 14: migration 027's dedupe statement, extracted
+    /// from the shipped file, cancels later overlapping
+    /// confirmed bookings across pages on one calendar, keeps
+    /// the earliest, keeps a booking overlapping only a
+    /// cancelled duplicate, and leaves the event id plus
+    /// cancel reason for owner cleanup.
+    #[tokio::test]
+    async fn migration_027_overlap_dedupe() {
+        let pool = seeded_pool().await;
+        let rows = [
+            (
+                "a",
+                "p1",
+                "cal-1",
+                "2026-10-02T09:00:00Z",
+                "2026-10-02T09:30:00Z",
+                "confirmed",
+                "2026-10-01T00:00:00Z",
+            ),
+            (
+                "b",
+                "p2",
+                "cal-1",
+                "2026-10-02T09:15:00Z",
+                "2026-10-02T09:45:00Z",
+                "confirmed",
+                "2026-10-01T01:00:00Z",
+            ),
+            // Overlaps only b (the duplicate), not kept a.
+            (
+                "c",
+                "p1",
+                "cal-1",
+                "2026-10-02T09:40:00Z",
+                "2026-10-02T10:10:00Z",
+                "confirmed",
+                "2026-10-01T02:00:00Z",
+            ),
+            // Other calendar, same instant: untouched.
+            (
+                "d",
+                "p3",
+                "cal-2",
+                "2026-10-02T09:15:00Z",
+                "2026-10-02T09:45:00Z",
+                "confirmed",
+                "2026-10-01T03:00:00Z",
+            ),
+            // Adjacent to c: not an overlap.
+            (
+                "e",
+                "p1",
+                "cal-1",
+                "2026-10-02T10:10:00Z",
+                "2026-10-02T10:40:00Z",
+                "confirmed",
+                "2026-10-01T04:00:00Z",
+            ),
+        ];
+        for (id, page, cal, start, end, status, created) in rows {
+            sqlx::query(
+                "INSERT INTO bookings (id,page_id,mailbox_id,calendar_id,guest_name,\
+                 guest_email,start_utc,end_utc,status,event_id,created_at,updated_at) \
+                 VALUES (?,?,'mb1',?,'G','g@x.id',?,?,?, ?, ?, ?)",
+            )
+            .bind(id)
+            .bind(page)
+            .bind(cal)
+            .bind(start)
+            .bind(end)
+            .bind(status)
+            .bind(format!("ev-{id}"))
+            .bind(created)
+            .bind(created)
+            .execute(&pool)
+            .await
+            .unwrap();
+        }
+        let migration = include_str!("../../../migrations/027_booking_overlap_dedupe.sql");
+        let stmt = migration
+            .split("-- dedupe-begin")
+            .nth(1)
+            .unwrap()
+            .split("-- dedupe-end")
+            .next()
+            .unwrap();
+        sqlx::query(stmt).execute(&pool).await.unwrap();
+        let got: Vec<(String, String, Option<String>, Option<String>)> =
+            sqlx::query_as("SELECT id, status, cancel_reason, event_id FROM bookings ORDER BY id")
+                .fetch_all(&pool)
+                .await
+                .unwrap();
+        assert_eq!(
+            got,
+            vec![
+                ("a".into(), "confirmed".into(), None, Some("ev-a".into())),
+                (
+                    "b".into(),
+                    "cancelled".into(),
+                    Some("overlap_dedupe".into()),
+                    Some("ev-b".into())
+                ),
+                ("c".into(), "confirmed".into(), None, Some("ev-c".into())),
+                ("d".into(), "confirmed".into(), None, Some("ev-d".into())),
+                ("e".into(), "confirmed".into(), None, Some("ev-e".into())),
+            ]
+        );
+        // Idempotent: a second run cancels nothing more.
+        sqlx::query(stmt).execute(&pool).await.unwrap();
+        let cancelled: i64 = sqlx::query_scalar(
+            "SELECT COUNT(*) FROM bookings WHERE cancel_reason='overlap_dedupe'",
+        )
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+        assert_eq!(cancelled, 1);
     }
 
     #[test]

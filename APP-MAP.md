@@ -22,7 +22,7 @@ Basis: main `fa9f44d` (19 Desember 2026), sesudah pilot company mail live. Layar
 | `/privacy/` | Halaman privasi statis | `apps/web/privacy/index.html` |
 | `/terms/` | Halaman syarat statis | `apps/web/terms/index.html` |
 
-Gaya: `apps/web/src/styles.css`. Entrypoint web: `apps/web/index.html`. Offline/cepat-buka: service worker app-shell `apps/web/public/sw.js`, cache pesan persisten + antrean mutasi offline `apps/web/src/offline-cache.ts` (banner dan replay di `main.ts`).
+Gaya: `apps/web/src/styles.css`. Entrypoint web: `apps/web/index.html`. Offline/cepat-buka: service worker app-shell `apps/web/public/sw.js`, cache pesan persisten + antrean mutasi offline `apps/web/src/offline-cache.ts` (banner di `main.ts`, termasuk hitungan aksi blocked/parked dengan tombol Retry blocked dan Drop blocked; replay transient memakai timer backoff). CSP iframe body pesan + registry listener reader-gone: `apps/web/src/reader-helpers.ts`.
 
 ## Backend/API (ringkas; daftar route lengkap di `apps/api/src/main.rs`)
 
@@ -46,5 +46,6 @@ Gaya: `apps/web/src/styles.css`. Entrypoint web: `apps/web/index.html`. Offline/
 | Two-factor TOTP dan recovery codes | `apps/api/src/two_factor.rs` |
 | Import IMAP/Gmail | `apps/api/src/import_imap.rs` |
 | `/api/v1/company/backup*` | `apps/api/src/backup.rs` |
+| `/api/v1/img-proxy` (proxy gambar remote mail, rewrite di web) | `apps/api/src/img_proxy.rs`, `apps/web/src/remote-images.ts` |
 
 Aturan: agent yang mengubah UI wajib memperbarui peta ini di perubahan yang sama.
