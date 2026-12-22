@@ -1,22 +1,28 @@
 import { SITE, footerLinks, initSite, setPage } from './site'
+import { rewriteRemoteImages } from './remote-images'
 import {
   cacheDelete,
   cacheGet,
   cachePut,
   canReplayItem,
   isCacheablePath,
+  isOwnedBy,
+  isParked,
   isPublicRoute,
   isQueueableMutation,
   newIdempotencyKey,
   queueAdd,
   queueAll,
-  queueCount,
+  queueDropParked,
   queuePruneExpired,
   queueRemove,
-  replayDecision,
+  queueUnpark,
+  queueUpdate,
+  runQueueReplay,
   shouldEvictCachedResponse,
   wipeOfflineCache,
 } from './offline-cache'
+import { MessageGoneRegistry, mailFrameCsp } from './reader-helpers'
 import {
   createPasswordToggle,
   passwordLengthState,
@@ -47,6 +53,8 @@ import {
   expandEvents,
   gridRange,
   groupByDay,
+  hasForeignRecurrence,
+  localWindowToUtc,
   monthGrid,
   monthLabel,
   parseAttendees,
@@ -247,11 +255,19 @@ async function api<T>(path: string, init: RequestInit = {}): Promise<T> {
 }
 
 // ---------- Offline: banner, queue replay, service worker ----------
+// Counts and banner actions cover only the signed-in account's
+// items: another account's queued actions are neither shown nor
+// droppable here, and before auth is known nothing is counted.
 let offlineBanner: HTMLElement | null = null
 async function updateOfflineBanner() {
-  const pending = await queueCount()
+  const email = account?.email
+  const mine = email
+    ? (await queueAll()).filter((i) => isOwnedBy(i, email))
+    : []
+  const parked = mine.filter(isParked).length
+  const waiting = mine.length - parked
   const offline = !navigator.onLine
-  if (!offline && !pending) {
+  if (!offline && !mine.length) {
     offlineBanner?.remove()
     offlineBanner = null
     return
@@ -264,17 +280,79 @@ async function updateOfflineBanner() {
     })
     document.body.append(offlineBanner)
   }
-  offlineBanner.textContent = offline
-    ? pending
-      ? `Offline · ${pending} action${pending > 1 ? 's' : ''} waiting to sync`
-      : 'Offline · showing saved mail'
-    : replaying
-      ? `Syncing ${pending} waiting action${pending > 1 ? 's' : ''}…`
-      : `${pending} action${pending > 1 ? 's' : ''} waiting to sync`
+  const parts: string[] = []
+  if (offline) parts.push('Offline')
+  if (parked)
+    parts.push(
+      `${parked} blocked action${parked > 1 ? 's' : ''} need${parked > 1 ? '' : 's'} attention`,
+    )
+  if (waiting)
+    parts.push(
+      replaying && !offline
+        ? `Syncing ${waiting} waiting action${waiting > 1 ? 's' : ''}…`
+        : `${waiting} action${waiting > 1 ? 's' : ''} waiting to sync`,
+    )
+  if (!parts.length || (offline && !mine.length))
+    parts.push('showing saved mail')
+  const kids: (Node | string)[] = [h('span', {}, parts.join(' · '))]
+  if (parked && email) {
+    kids.push(
+      h(
+        'button',
+        {
+          type: 'button',
+          className: 'offline-banner-btn',
+          onclick: async () => {
+            await queueUnpark(email)
+            void updateOfflineBanner()
+            void replayQueue()
+          },
+        },
+        'Retry blocked',
+      ),
+      h(
+        'button',
+        {
+          type: 'button',
+          className: 'offline-banner-btn',
+          onclick: async () => {
+            const ok = await confirmDialog(
+              'Drop blocked actions?',
+              `${parked} blocked offline action${parked > 1 ? 's' : ''} will be discarded and will not sync. This cannot be undone.`,
+              'Drop blocked',
+            )
+            if (!ok) return
+            const dropped = await queueDropParked(email)
+            if (dropped)
+              toast(
+                `${dropped} blocked offline action${dropped > 1 ? 's' : ''} dropped.`,
+              )
+            void updateOfflineBanner()
+            // Dropping can unblock later actions held behind a
+            // parked item with the same ordering key.
+            void replayQueue()
+          },
+        },
+        'Drop blocked',
+      ),
+    )
+  }
+  offlineBanner.replaceChildren(...kids)
 }
 
 let replaying = false
-async function replayQueue() {
+let replayTimer: number | undefined
+function scheduleReplayRetry(at: number | null) {
+  window.clearTimeout(replayTimer)
+  replayTimer = undefined
+  if (at == null) return
+  replayTimer = window.setTimeout(
+    () => void replayQueue(),
+    Math.max(0, at - Date.now()),
+  )
+}
+
+async function replayQueue(opts: { forceNetworkRetry?: boolean } = {}) {
   if (replaying || !navigator.onLine) return
   // Never replay before auth is known or on a public route: the
   // session cookie alone does not prove these items belong to the
@@ -293,67 +371,94 @@ async function replayQueue() {
       notes.push(
         `${expired} offline action${expired > 1 ? 's' : ''} expired and ${expired > 1 ? 'were' : 'was'} dropped`,
       )
-    let dropped = 0
-    let blocked: string | null = null
-    for (const item of await queueAll()) {
-      // Account changed mid-replay (logout/login): stop rather
-      // than execute this account's items under the new session.
-      if (account?.email !== email) break
-      // Other accounts' items and untagged legacy items are held,
-      // never executed here. They expire out via the queue TTL.
-      if (!canReplayItem(item, email, location.hash)) continue
-      // Fresh CSRF at replay: the token from queue time may be stale.
-      if (!csrfCookie())
-        await fetch('/auth/csrf', { credentials: 'same-origin' }).catch(
-          () => {},
-        )
-      let res: Response
-      try {
-        res = await fetch(item.path, {
-          method: item.method,
-          credentials: 'same-origin',
-          headers: {
-            'content-type': 'application/json',
-            'x-csrf-token': csrfCookie() ?? '',
-            ...(item.idempotencyKey
-              ? { 'Idempotency-Key': item.idempotencyKey }
-              : {}),
-          },
-          body: item.body ?? undefined,
-        })
-      } catch {
-        blocked = 'connection lost'
-        break // still offline; keep the rest queued
-      }
-      const decision = replayDecision(res.status)
-      if (decision === 'keep') {
-        // Transient/auth/conflict: keep the item (a queued send is
-        // not lost on a 500) and stop, preserving order. 401/403
-        // stop too: replaying the rest would fail the same way.
-        blocked =
-          res.status === 401 || res.status === 403
-            ? 'sign in again to finish syncing'
-            : res.status === 409
-              ? 'a conflict needs attention'
-              : 'the server could not apply it yet'
-        break
-      }
-      await queueRemove(item.id)
-      if (decision === 'drop') dropped++
-    }
-    if (dropped)
+    // Other accounts' items and untagged legacy items are held,
+    // never executed here. They expire out via the queue TTL.
+    const items = (await queueAll()).filter((i) =>
+      canReplayItem(i, email, location.hash),
+    )
+    const summary = await runQueueReplay(
+      items,
+      async (item) => {
+        // Fresh CSRF at replay: the token from queue time may be
+        // stale. A csrf_failed answer refreshes once and retries
+        // the same item; only a second failure stops the run.
+        for (let attemptNo = 0; ; attemptNo++) {
+          if (!csrfCookie() || attemptNo > 0)
+            await fetch('/auth/csrf', { credentials: 'same-origin' }).catch(
+              () => {},
+            )
+          const res = await fetch(item.path, {
+            method: item.method,
+            credentials: 'same-origin',
+            headers: {
+              'content-type': 'application/json',
+              'x-csrf-token': csrfCookie() ?? '',
+              ...(item.idempotencyKey
+                ? { 'Idempotency-Key': item.idempotencyKey }
+                : {}),
+            },
+            body: item.body ?? undefined,
+          })
+          if (res.ok)
+            return {
+              status: res.status,
+              retryAfter: res.headers.get('retry-after'),
+            }
+          const body = (await res.clone().json().catch(() => ({}))) as {
+            error?: string
+          }
+          if (
+            res.status === 403 &&
+            body.error === 'csrf_failed' &&
+            attemptNo === 0
+          )
+            continue
+          return {
+            status: res.status,
+            code: body.error,
+            retryAfter: res.headers.get('retry-after'),
+          }
+        }
+      },
+      {
+        remove: (id) => queueRemove(id),
+        update: (item) => queueUpdate(item),
+      },
+      {
+        forceNetworkRetry: opts.forceNetworkRetry,
+        // Account changed mid-replay (logout/login): stop rather
+        // than execute this account's items under the new session.
+        shouldContinue: () =>
+          account?.email === email && !isPublicRoute(location.hash),
+      },
+    )
+    if (summary.dropped)
       notes.push(
-        `${dropped} offline action${dropped > 1 ? 's' : ''} could not be applied and ${dropped > 1 ? 'were' : 'was'} dropped`,
+        `${summary.dropped} offline action${summary.dropped > 1 ? 's' : ''} could not be applied and ${summary.dropped > 1 ? 'were' : 'was'} dropped`,
       )
-    if (blocked) {
+    if (summary.parked)
+      notes.push(
+        `${summary.parked} offline action${summary.parked > 1 ? 's' : ''} ${summary.parked > 1 ? 'are' : 'is'} blocked and need${summary.parked > 1 ? '' : 's'} attention in the banner below`,
+      )
+    if (summary.stopped === 'auth') {
       const remaining = (await queueAll()).filter((i) =>
         canReplayItem(i, email, location.hash),
       ).length
       if (remaining)
         notes.push(
-          `${remaining} offline action${remaining > 1 ? 's' : ''} still waiting to sync (${blocked})`,
+          `${remaining} offline action${remaining > 1 ? 's' : ''} still waiting to sync (sign in again to finish syncing)`,
         )
     }
+    // Transient failures retry on a timer, not only on the next
+    // online event or sign-in.
+    const nextRetry = (await queueAll())
+      .filter((i) => isOwnedBy(i, email) && i.nextRetryAt != null)
+      .reduce<number | null>(
+        (min, i) =>
+          min == null || i.nextRetryAt! < min ? i.nextRetryAt! : min,
+        null,
+      )
+    scheduleReplayRetry(nextRetry)
   } finally {
     replaying = false
     void updateOfflineBanner()
@@ -366,7 +471,9 @@ function initOffline() {
     navigator.serviceWorker.register('/sw.js').catch(() => {})
   window.addEventListener('online', () => {
     void updateOfflineBanner()
-    void replayQueue()
+    // Connectivity is back: network-blocked items retry now,
+    // server backoff (5xx/429) is still honoured.
+    void replayQueue({ forceNetworkRetry: true })
   })
   window.addEventListener('offline', () => void updateOfflineBanner())
   void updateOfflineBanner()
@@ -1110,14 +1217,14 @@ async function messageBody(
     // navigation; allow-same-origin below exists only so the parent
     // can measure height, and is safe only while allow-scripts stays
     // absent. Adding allow-scripts would make this same-origin XSS.
-    // This meta CSP is its only policy. The directives
-    // below only restate the 'none' that default-src already enforces
-    // (each falls back to default-src), so the effective policy is
-    // unchanged — they stay 'none' even if default-src is ever loosened.
-    // style-src 'unsafe-inline' must stay: real HTML mail relies on
-    // inline styles, and dropping it would break rendering of most HTML
-    // messages. frame-ancestors/sandbox cannot be set via <meta>.
-    const csp = `<meta http-equiv="Content-Security-Policy" content="default-src 'none'; script-src 'none'; object-src 'none'; media-src 'none'; font-src 'none'; connect-src 'none'; worker-src 'none'; manifest-src 'none'; frame-src 'none'; base-uri 'none'; form-action 'none'; style-src 'unsafe-inline'; img-src data: cid: 'self'${allowRemote ? ' https:' : ''}">`
+    // This meta CSP is its only policy (mailFrameCsp in
+    // reader-helpers.ts): img-src carries no bare 'self' and no
+    // https:, only this message's attachment prefix and, when remote
+    // images are allowed, the same-origin image proxy path. The
+    // srcdoc frame also inherits the app shell CSP (img-src 'self'
+    // data:) and policies intersect, so direct https: could never
+    // load; remote images are rewritten to the proxy instead.
+    const csp = `<meta http-equiv="Content-Security-Policy" content="${mailFrameCsp(location.origin, attachmentBase, allowRemote)}">`
     // Email HTML is authored for a 600px desktop column. Without a
     // viewport it renders at that width inside a phone frame: huge
     // type, right edge cut off, sideways scroll. Inject a viewport
@@ -1133,7 +1240,12 @@ async function messageBody(
     const f = h('iframe', {
       className: 'mail-frame',
       title: 'Message body',
-      srcdoc: csp + fit + inlineCidImages(m, attachmentBase),
+      srcdoc:
+        csp +
+        fit +
+        (allowRemote
+          ? rewriteRemoteImages(inlineCidImages(m, attachmentBase))
+          : inlineCidImages(m, attachmentBase)),
       loading: 'lazy',
     })
     // allow-same-origin without allow-scripts lets the parent measure
@@ -1413,14 +1525,15 @@ const messageCache = new Map<
 >()
 /** Readers showing a cache-first message register here so a
  * revalidate that answers 404/403 can replace the painted copy
- * with a gone state instead of leaving a deleted message open. */
-const messageGoneListeners = new Map<string, Set<() => void>>()
+ * with a gone state instead of leaving a deleted message open.
+ * The registry prunes readers that left the document and deletes
+ * empty per-url sets, so a long session does not accumulate
+ * listeners (or the detached reader DOM they close over). */
+const messageGone = new MessageGoneRegistry()
 const readerGoneCleanup = new WeakMap<HTMLElement, () => void>()
-function onMessageGone(url: string, fn: () => void) {
-  const set = messageGoneListeners.get(url) ?? new Set()
-  set.add(fn)
-  messageGoneListeners.set(url, set)
-  return () => set.delete(fn)
+function cleanupReaderGone(reader: HTMLElement) {
+  readerGoneCleanup.get(reader)?.()
+  readerGoneCleanup.delete(reader)
 }
 function prefetchMessage(url: string, init?: RequestInit) {
   const hit = messageCache.get(url)
@@ -1436,7 +1549,7 @@ function prefetchMessage(url: string, init?: RequestInit) {
     if (cached?.message) {
       if (navigator.onLine)
         api<{ message: Detail }>(url, init)
-          .then(() => messageGoneListeners.delete(url))
+          .then(() => messageGone.clear(url))
           .catch((err) => {
             // Deleted/forbidden on revalidate: evict both caches
             // (api() already dropped the persistent entry) and tell
@@ -1445,10 +1558,8 @@ function prefetchMessage(url: string, init?: RequestInit) {
             if (shouldEvictCachedResponse((err as HttpError).status)) {
               if (messageCache.get(url)?.p === p) messageCache.delete(url)
               void cacheDelete(url)
-              const listeners = messageGoneListeners.get(url)
-              messageGoneListeners.delete(url)
-              listeners?.forEach((fn) => fn())
-            } else messageGoneListeners.delete(url)
+              messageGone.fire(url)
+            } else messageGone.clear(url)
           })
       return cached
     }
@@ -1523,6 +1634,9 @@ function writeListCache(
 }
 function clearMailCache(wipePersistent = false) {
   messageCache.clear()
+  // No reader from before logout/session loss may paint (or be
+  // retained) after it.
+  messageGone.clearAll()
   if (wipePersistent) void wipeOfflineCache()
   try {
     sessionStorage.removeItem(LIST_KEY)
@@ -1555,9 +1669,11 @@ async function openMessageAt(
         ),
       ),
     )
-  // Only the latest open in this reader may paint the gone state.
-  readerGoneCleanup.get(reader)?.()
-  readerGoneCleanup.set(reader, onMessageGone(url, showGone))
+  // Only the latest open in this reader may paint the gone state:
+  // replacing the message cleans up the previous registration.
+  cleanupReaderGone(reader)
+  const goneCleanup = messageGone.register(url, reader, showGone)
+  readerGoneCleanup.set(reader, goneCleanup)
   try {
     const { message: m } = await prefetchMessage(url, init)
     const initial = (
@@ -1594,6 +1710,12 @@ async function openMessageAt(
     )
     reader.focus({ preventScroll: true })
   } catch (err) {
+    // The open failed and an error/gone state paints instead: this
+    // registration has nothing left to notify. Guard the WeakMap
+    // slot so a newer open in this reader keeps its registration.
+    goneCleanup()
+    if (readerGoneCleanup.get(reader) === goneCleanup)
+      readerGoneCleanup.delete(reader)
     if ([401, 410].includes((err as HttpError).status)) return onAuthFail()
     messageCache.delete(url)
     if (shouldEvictCachedResponse((err as HttpError).status)) {
@@ -1668,6 +1790,8 @@ function mailShell(o: {
     },
     hide: (idle: HTMLElement) => {
       layout.dataset.view = 'list'
+      // Reader closed: its gone registration must not outlive it.
+      cleanupReaderGone(readerBody)
       readerBody.replaceChildren(idle)
     },
   }
@@ -7006,6 +7130,10 @@ const calendarErrors: Record<string, string> = {
   invalid_event: 'Check the event details and try again.',
   not_found: 'That calendar or event no longer exists. Reload and try again.',
   forbidden: 'You do not have access to that calendar.',
+  unsupported_recurrence:
+    'This event repeats on a custom rule IRIS cannot express. Change the repeat option to replace it, or leave the event untouched.',
+  calendar_truncated:
+    'This month has too many events to load completely. Narrow the view or remove some events.',
   mail_server_unavailable: errorText.mail_server_unavailable,
   mail_server_error: errorText.mail_server_error,
   database_unavailable: errorText.database_unavailable,
@@ -7036,6 +7164,7 @@ async function renderCalendar() {
   let selectedKey = todayKey()
   let byDay = new Map<string, Occurrence[]>()
   let loadSeq = 0
+  let calendarsPartial = false
 
   const back = h(
     'a',
@@ -7177,7 +7306,11 @@ async function renderCalendar() {
     const meta = [
       ...(endKey > startKey ? [`${shortDay(startKey)} – ${shortDay(endKey)}`] : []),
       ...(e.location ? [e.location] : []),
-      ...(e.recurrence !== 'none' ? [`Repeats ${e.recurrence}`] : []),
+      ...(hasForeignRecurrence(e)
+        ? ['Repeats (custom rule)']
+        : e.recurrence !== 'none'
+          ? [`Repeats ${e.recurrence}`]
+          : []),
       ...(e.attendees?.length ? [`${e.attendees.length} invited`] : []),
     ].join(' · ')
     return h(
@@ -7239,8 +7372,14 @@ async function renderCalendar() {
     if (showSkeleton) agenda.replaceChildren(skeleton(2))
     try {
       const { after, before } = gridRange(view.year, view.month)
-      const qs = new URLSearchParams({ after, before })
-      const { events } = await api<{ events: CalendarEvent[] }>(
+      // The API reads bounds as UTC; convert the local month
+      // window so it does not shift with the server zone.
+      const qs = new URLSearchParams(localWindowToUtc(after, before))
+      const { events, partial, skipped } = await api<{
+        events: CalendarEvent[]
+        partial?: boolean
+        skipped?: number
+      }>(
         `/api/v1/calendars/${encodeURIComponent(cal.mailbox_id)}/${encodeURIComponent(cal.calendar_id)}/events?${qs}`,
       )
       if (seq !== loadSeq) return
@@ -7250,7 +7389,19 @@ async function renderCalendar() {
         cells[0].key,
         addDaysKey(cells[41].key, 1),
       )
-      status.replaceChildren()
+      const warnings = [
+        ...(calendarsPartial
+          ? ['Some mailboxes could not be loaded, so this list may be incomplete.']
+          : []),
+        ...(partial
+          ? [
+              `${skipped ?? 0} event${skipped === 1 ? '' : 's'} could not be read and ${skipped === 1 ? 'is' : 'are'} not shown.`,
+            ]
+          : []),
+      ]
+      status.replaceChildren(
+        ...warnings.map((w) => h('p', { className: 'field-hint' }, w)),
+      )
       drawAll()
     } catch (err) {
       if (seq !== loadSeq) return
@@ -7273,10 +7424,12 @@ async function renderCalendar() {
     status.replaceChildren()
     agenda.replaceChildren(skeleton(3))
     try {
-      const { calendars: list } = await api<{ calendars: CalendarInfo[] }>(
-        '/api/v1/calendars',
-      )
+      const { calendars: list, partial } = await api<{
+        calendars: CalendarInfo[]
+        partial?: boolean
+      }>('/api/v1/calendars')
       calendars = list ?? []
+      calendarsPartial = partial === true
       selected =
         calendars.find(
           (c) =>
@@ -7496,12 +7649,17 @@ async function renderCalendar() {
       field('cal-location', 'Location', location),
       field('cal-attendees', 'Attendees', attendees, 'Separate addresses with commas.'),
       field('cal-description', 'Description', description),
-      ...(existing && existing.recurrence !== 'none'
+      ...(existing &&
+      (existing.recurrence !== 'none' || hasForeignRecurrence(existing))
         ? [
             h(
               'p',
               { className: 'field-hint' },
-              'This event repeats. Saving or deleting changes the whole series.',
+              hasForeignRecurrence(existing)
+                ? 'This event repeats on a custom rule. Saving or deleting changes the whole series; the custom rule is kept only while the repeat option stays untouched.'
+                : existing.master_start
+                  ? `This event repeats. Saving or deleting changes the whole series from its first occurrence on ${existing.master_start.slice(0, 10)}.`
+                  : 'This event repeats. Saving or deleting changes the whole series.',
             ),
           ]
         : []),
@@ -7578,19 +7736,38 @@ async function renderCalendar() {
       const restore = busy(save, 'Saving…')
       try {
         if (existing) {
-          await api(`${base}/${encodeURIComponent(existing.id)}`, {
-            method: 'PATCH',
+          const r = await api<{ invite_sent?: boolean; partial?: boolean }>(
+            `${base}/${encodeURIComponent(existing.series_id ?? existing.id)}`,
+            {
+              method: 'PATCH',
+              body: JSON.stringify(eventPayload(next)),
+            },
+          )
+          close()
+          toast(
+            r.partial
+              ? 'Event saved, but attendee mail or reload did not finish. Check before retrying.'
+              : r.invite_sent
+                ? 'Event saved. Attendees notified.'
+                : 'Event saved',
+          )
+        } else {
+          const r = await api<{
+            event: CalendarEvent
+            invite_sent?: boolean
+            partial?: boolean
+          }>(base, {
+            method: 'POST',
             body: JSON.stringify(eventPayload(next)),
           })
           close()
-          toast('Event saved')
-        } else {
-          const r = await api<{ event: CalendarEvent; invite_sent?: boolean }>(
-            base,
-            { method: 'POST', body: JSON.stringify(eventPayload(next)) },
+          toast(
+            r.partial
+              ? 'Event created, but invites or reload did not finish. Check before retrying.'
+              : r.invite_sent
+                ? 'Event created. Invites sent.'
+                : 'Event created',
           )
-          close()
-          toast(r.invite_sent ? 'Event created. Invites sent.' : 'Event created')
         }
         afterChange(next.startKey)
       } catch (e2) {
@@ -7601,7 +7778,8 @@ async function renderCalendar() {
 
     if (deleteBtn && existing) {
       deleteBtn.onclick = async () => {
-        const series = existing.recurrence !== 'none'
+        const series =
+          existing.recurrence !== 'none' || hasForeignRecurrence(existing)
         const ok = await confirmDialog(
           'Delete event?',
           series
@@ -7612,11 +7790,16 @@ async function renderCalendar() {
         if (!ok) return
         const restore = busy(deleteBtn as HTMLButtonElement, 'Deleting…')
         try {
-          await api(`${base}/${encodeURIComponent(existing.id)}`, {
-            method: 'DELETE',
-          })
+          const r = await api<{ partial?: boolean } | null>(
+            `${base}/${encodeURIComponent(existing.series_id ?? existing.id)}`,
+            { method: 'DELETE' },
+          )
           close()
-          toast('Event deleted')
+          toast(
+            r?.partial
+              ? 'Event deleted, but the cancellation mail did not send.'
+              : 'Event deleted',
+          )
           afterChange(selectedKey)
         } catch (e2) {
           restore()
@@ -7791,8 +7974,16 @@ function bookingPagesSection(
   }
 
   function drawBookings(page: BookingPage, box: HTMLElement) {
-    const upcoming = upcomingBookings(bookingsByPage.get(page.id) ?? [])
-    if (!upcoming.length) {
+    const all = bookingsByPage.get(page.id) ?? []
+    const upcoming = upcomingBookings(all)
+    // Cancelled rows that still hold a calendar event (overlap
+    // dedupe, failed cleanup) stay visible so the owner can remove
+    // the leftover event; cancelling such a row deletes it.
+    const leftovers = all.filter(
+      (b) =>
+        b.status === 'cancelled' && (b.event_id || b.cleanup_event_id),
+    )
+    if (!upcoming.length && !leftovers.length) {
       box.replaceChildren(
         h('p', { className: 'muted booking-none' }, 'No upcoming bookings.'),
       )
@@ -7802,6 +7993,50 @@ function bookingPagesSection(
       h(
         'div',
         { className: 'booking-rows' },
+        ...leftovers.map((b) => {
+          const when = formatBookingWhen(b.start_utc, b.end_utc, page.timezone)
+          const cleanBtn = btn(
+            'btn btn-ghost btn-sm',
+            'Remove leftover event',
+            undefined,
+            {
+              onclick: async () => {
+                const restore = busy(
+                  cleanBtn as HTMLButtonElement,
+                  'Removing…',
+                )
+                try {
+                  await api(
+                    `/api/v1/booking/pages/${encodeURIComponent(page.id)}/bookings/${encodeURIComponent(b.id)}/cancel`,
+                    { method: 'POST' },
+                  )
+                  toast('Leftover event removed')
+                  await loadBookings(page, box)
+                } catch (err) {
+                  restore()
+                  fail(err)
+                }
+              },
+            },
+          )
+          return h(
+            'div',
+            { className: 'booking-row' },
+            h(
+              'div',
+              { className: 'booking-row-body' },
+              h('span', { className: 'booking-row-when' }, when),
+              h(
+                'span',
+                { className: 'booking-row-guest' },
+                `${b.guest_name} · cancelled${
+                  b.cancel_reason ? ` (${b.cancel_reason})` : ''
+                }, calendar event still present`,
+              ),
+            ),
+            cleanBtn,
+          )
+        }),
         ...upcoming.map((b) => {
           const when = formatBookingWhen(b.start_utc, b.end_utc, page.timezone)
           const cancelBtn = btn('btn btn-ghost btn-sm', 'Cancel', undefined, {

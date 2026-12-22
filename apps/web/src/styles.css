@@ -2477,6 +2477,12 @@ div.form-error:not(:empty) {
   left: 50%;
   bottom: var(--iris-space-6);
   transform: translateX(-50%);
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: center;
+  gap: var(--iris-space-2) var(--iris-space-3);
+  max-width: calc(100vw - 32px);
   padding: var(--iris-space-2) var(--iris-space-4);
   background: var(--iris-ink);
   color: var(--iris-cream);
@@ -2484,8 +2490,23 @@ div.form-error:not(:empty) {
   font-size: var(--iris-text-xs);
   letter-spacing: var(--iris-tracking-label);
   text-transform: uppercase;
-  white-space: nowrap;
+  text-align: center;
   box-shadow: 4px 4px 0 var(--iris-vermilion);
+}
+.offline-banner-btn {
+  padding: var(--iris-space-1) var(--iris-space-2);
+  border: 1px solid var(--iris-cream);
+  background: transparent;
+  color: inherit;
+  font: inherit;
+  letter-spacing: inherit;
+  text-transform: inherit;
+  cursor: pointer;
+}
+.offline-banner-btn:hover,
+.offline-banner-btn:focus-visible {
+  background: var(--iris-cream);
+  color: var(--iris-ink);
 }
 
 /* Toast */

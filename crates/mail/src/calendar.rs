@@ -18,10 +18,10 @@
 //! The typed structs here are the API contract shape: `start`/`end`
 //! are local ISO strings (`2026-10-01T12:00:00`), `end` computed
 //! from the wire duration. An all-day event keeps its midnight
-//! start; the end is whatever start + duration gives (a one-day
-//! event created with end = start + 1 day lists back the same, and
-//! a zero-length all-day event round-trips as end == start). The
-//! mapping never invents or drops a day.
+//! start and its end is exclusive: end == start on write (or a
+//! zero/absent duration on read) normalizes to start + 1 day, so
+//! a one-day event is never stored as `P0D` and read back as
+//! zero days by other clients.
 
 use crate::{JmapClient, MailError};
 use chrono::{Duration, NaiveDate, NaiveDateTime};
@@ -32,6 +32,12 @@ const USING_CALENDARS: [&str; 2] = [
     "urn:ietf:params:jmap:core",
     "urn:ietf:params:jmap:calendars",
 ];
+
+/// Longest event duration the contract carries, on read and on
+/// write alike: five years. A longer stored duration reads as
+/// corrupt (the event is skipped), so writing one would create
+/// an event that can never be read back or edited.
+pub const MAX_EVENT_DURATION_DAYS: i64 = 366 * 5;
 
 /// One calendar in one account.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
@@ -139,6 +145,119 @@ pub fn recurrence_rule_supported(rule: &Value) -> bool {
             .and_then(Value::as_str)
             .and_then(Recurrence::parse)
             .is_some_and(|r| r != Recurrence::None)
+}
+
+/// A listed event plus series identity. Expanded occurrences
+/// carry a synthetic id and an occurrence `start`; editing from
+/// that start would move the series and drop earlier
+/// occurrences, so the master start and the base (series) id
+/// travel alongside. `master_start` is `None` only when the
+/// base event could not be re-read.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct CalendarEventDetail {
+    #[serde(flatten)]
+    pub event: CalendarEvent,
+    pub master_start: Option<String>,
+    pub series_id: String,
+}
+
+/// One window listing: the events plus how many stored events
+/// in the window could not be mapped and were skipped, so a
+/// partial list never looks complete.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CalendarEventPage {
+    pub events: Vec<CalendarEventDetail>,
+    pub skipped: usize,
+}
+
+/// Grammar check for a carried JSCalendar `recurrenceRule`.
+/// Only known fields, bounded counts, and sane ranges pass;
+/// `secondly`/`minutely` are refused outright (expansion of a
+/// sub-hourly series over a year window is a server DoS, and
+/// the contract never creates one). This checks shape only:
+/// binding a carried rule to the stored rule is the update
+/// path's job, so a valid-but-foreign rule cannot be swapped
+/// in through an edit.
+pub fn validate_recurrence_rule(rule: &Value) -> bool {
+    let Some(obj) = rule.as_object() else {
+        return false;
+    };
+    if rule.to_string().len() > 2000 {
+        return false;
+    }
+    let int_in = |v: &Value, lo: i64, hi: i64| v.as_i64().is_some_and(|n| (lo..=hi).contains(&n));
+    let int_list = |v: &Value, lo: i64, hi: i64, max: usize| {
+        v.as_array().is_some_and(|a| {
+            a.len() <= max && a.iter().all(|n| int_in(n, lo, hi) && n.as_i64() != Some(0))
+        })
+    };
+    let day_name = |s: &str| matches!(s, "mo" | "tu" | "we" | "th" | "fr" | "sa" | "su");
+    for (key, value) in obj {
+        let ok = match key.as_str() {
+            "@type" => value.as_str() == Some("RecurrenceRule"),
+            "frequency" => matches!(
+                value.as_str(),
+                Some("hourly" | "daily" | "weekly" | "monthly" | "yearly")
+            ),
+            "interval" => int_in(value, 1, 1000),
+            "count" => int_in(value, 1, 10_000),
+            "until" => value.as_str().is_some_and(|s| parse_local(s).is_some()),
+            "byDay" => value.as_array().is_some_and(|a| {
+                a.len() <= 31
+                    && a.iter().all(|d| match d {
+                        Value::Object(day) => {
+                            day.keys()
+                                .all(|k| matches!(k.as_str(), "@type" | "day" | "nthOfPeriod"))
+                                && day.get("day").and_then(Value::as_str).is_some_and(day_name)
+                                && day
+                                    .get("nthOfPeriod")
+                                    .is_none_or(|n| int_in(n, -53, 53) && n.as_i64() != Some(0))
+                        }
+                        Value::String(s) => {
+                            // iCalendar-style "1MO" / "-1FR" / "MO".
+                            let (digits, name) = s.split_at(s.len().saturating_sub(2));
+                            day_name(&name.to_lowercase())
+                                && (digits.is_empty()
+                                    || digits
+                                        .parse::<i64>()
+                                        .is_ok_and(|n| (-53..=53).contains(&n) && n != 0))
+                        }
+                        _ => false,
+                    })
+            }),
+            "byMonthDay" => int_list(value, -31, 31, 62),
+            "byYearDay" => int_list(value, -366, 366, 366),
+            "byWeekNo" => int_list(value, -53, 53, 53),
+            "byHour" => value
+                .as_array()
+                .is_some_and(|a| a.len() <= 24 && a.iter().all(|n| int_in(n, 0, 23))),
+            "byMinute" | "bySecond" => value
+                .as_array()
+                .is_some_and(|a| a.len() <= 60 && a.iter().all(|n| int_in(n, 0, 60))),
+            "bySetPosition" => int_list(value, -366, 366, 366),
+            "byMonth" => value.as_array().is_some_and(|a| {
+                a.len() <= 12
+                    && a.iter().all(|m| match m {
+                        Value::Number(_) => int_in(m, 1, 12),
+                        Value::String(s) => s
+                            .trim_end_matches('L')
+                            .parse::<i64>()
+                            .is_ok_and(|n| (1..=12).contains(&n)),
+                        _ => false,
+                    })
+            }),
+            "firstDayOfWeek" => value.as_str().is_some_and(day_name),
+            "rscale" => value
+                .as_str()
+                .is_some_and(|s| !s.is_empty() && s.len() <= 16),
+            "skip" => matches!(value.as_str(), Some("omit" | "backward" | "forward")),
+            _ => false,
+        };
+        if !ok {
+            return false;
+        }
+    }
+    obj.contains_key("frequency")
 }
 
 impl CalendarEvent {
@@ -353,6 +472,81 @@ fn mailto_decode(value: &str) -> String {
     String::from_utf8_lossy(&out).into_owned()
 }
 
+/// Decoded `sendTo.imip` address of one participant, lowercased
+/// for matching; `None` when the participant has no mailto.
+fn participant_email(p: &Value) -> Option<String> {
+    let imip = p["sendTo"]["imip"].as_str()?;
+    let email = mailto_decode(imip.strip_prefix("mailto:").unwrap_or(imip).trim())
+        .trim()
+        .to_lowercase();
+    (!email.is_empty()).then_some(email)
+}
+
+/// True when a participant is an invitee the contract lists as
+/// an attendee. Owner/chair/informational-only participants are
+/// not attendees: listing them would invite the organizer to
+/// their own event and, on edit, rewrite them as plain
+/// attendees. No roles at all reads as attendee (legacy wire).
+fn participant_is_attendee(p: &Value) -> bool {
+    match p["roles"].as_object() {
+        None => true,
+        Some(roles) if roles.is_empty() => true,
+        Some(roles) => {
+            roles.get("attendee").and_then(Value::as_bool) == Some(true)
+                || roles.get("optional").and_then(Value::as_bool) == Some(true)
+        }
+    }
+}
+
+/// Participants object for a write. On update, `preserved` is
+/// the stored participants map: entries for attendees still on
+/// the list keep their stored object verbatim (roles,
+/// participationStatus, name), and non-attendee entries (the
+/// owner above all) are kept even though they never appear in
+/// the contract attendee list. Only genuinely new attendees
+/// get a fresh attendee entry; removed attendees drop out.
+fn build_participants(
+    attendees: &[String],
+    preserved: Option<&Map<String, Value>>,
+) -> Map<String, Value> {
+    let mut out = Map::new();
+    let mut matched: Vec<String> = Vec::new();
+    if let Some(stored) = preserved {
+        for (key, participant) in stored {
+            let email = participant_email(participant);
+            let keep = !participant_is_attendee(participant)
+                || email
+                    .as_ref()
+                    .is_some_and(|e| attendees.iter().any(|a| a.to_lowercase() == *e));
+            if keep {
+                if let Some(email) = email {
+                    matched.push(email);
+                }
+                out.insert(key.clone(), participant.clone());
+            }
+        }
+    }
+    let mut next = 1usize;
+    for email in attendees {
+        if matched.contains(&email.to_lowercase()) {
+            continue;
+        }
+        while out.contains_key(&format!("p{next}")) {
+            next += 1;
+        }
+        out.insert(
+            format!("p{next}"),
+            json!({
+                "@type": "Participant",
+                "sendTo": { "imip": format!("mailto:{}", mailto_encode(email)) },
+                "roles": { "attendee": true },
+            }),
+        );
+        next += 1;
+    }
+    out
+}
+
 /// Contract input -> JSCalendar event object. With `patch` set the
 /// object is a JMAP update patch: every clearable field is present,
 /// `null` where the input clears it, and the identity fields
@@ -363,6 +557,15 @@ fn event_to_jscalendar(
     calendar_id: &str,
     input: &CalendarEventInput,
     patch: bool,
+) -> Result<Value, MailError> {
+    event_to_jscalendar_preserving(calendar_id, input, patch, None)
+}
+
+fn event_to_jscalendar_preserving(
+    calendar_id: &str,
+    input: &CalendarEventInput,
+    patch: bool,
+    preserved_participants: Option<&Map<String, Value>>,
 ) -> Result<Value, MailError> {
     let start = parse_local(&input.start)
         .ok_or_else(|| MailError::Protocol(format!("bad event start: {}", input.start)))?;
@@ -383,18 +586,25 @@ fn event_to_jscalendar(
     if end < start {
         return Err(MailError::Protocol("event end before start".into()));
     }
+    // All-day end is exclusive; end == start is one day, never
+    // a stored P0D other clients read as zero days.
+    let end = if input.all_day && end == start {
+        end + Duration::days(1)
+    } else {
+        end
+    };
+    if end - start > Duration::days(MAX_EVENT_DURATION_DAYS) {
+        return Err(MailError::Protocol(
+            "event duration over the five-year read cap".into(),
+        ));
+    }
     if let Some(minutes) = input.reminder_minutes {
         if !(0..=60 * 24 * 366).contains(&minutes) {
             return Err(MailError::Protocol("reminder out of range".into()));
         }
     }
     if let Some(rule) = &input.recurrence_rule {
-        let valid = rule
-            .as_object()
-            .and_then(|o| o.get("frequency"))
-            .and_then(Value::as_str)
-            .is_some_and(|f| !f.is_empty() && f.len() <= 32);
-        if !valid {
+        if !validate_recurrence_rule(rule) {
             return Err(MailError::Protocol("bad recurrence rule".into()));
         }
     }
@@ -428,21 +638,7 @@ fn event_to_jscalendar(
         .as_deref()
         .map(str::trim)
         .filter(|l| !l.is_empty());
-    let participants: Map<String, Value> = input
-        .attendees
-        .iter()
-        .enumerate()
-        .map(|(i, email)| {
-            (
-                format!("p{}", i + 1),
-                json!({
-                    "@type": "Participant",
-                    "sendTo": { "imip": format!("mailto:{}", mailto_encode(email)) },
-                    "roles": { "attendee": true },
-                }),
-            )
-        })
-        .collect();
+    let participants = build_participants(&input.attendees, preserved_participants);
 
     // (field, value when set) for every clearable field.
     let clearable: [(&str, Option<Value>); 5] = [
@@ -513,13 +709,27 @@ fn event_from_jscalendar(calendar_id: &str, v: &Value) -> Option<CalendarEvent> 
             let parsed = raw.as_str().and_then(parse_duration)?;
             // Five years is beyond any real event; past that the
             // server value is corrupt and the event is skipped.
-            if parsed < Duration::zero() || parsed > Duration::days(366 * 5) {
+            // Writes are bound to the same cap, so a skipped
+            // event is never one this contract created.
+            if parsed < Duration::zero() || parsed > Duration::days(MAX_EVENT_DURATION_DAYS) {
                 return None;
             }
             parsed
         }
     };
+    // A zero-length all-day event is one day (exclusive end);
+    // a zero-length timed event stays zero here and gets its
+    // display hour in the web layer only, never written back.
+    let duration = if all_day && duration == Duration::zero() {
+        Duration::days(1)
+    } else {
+        duration
+    };
     let end = start.checked_add_signed(duration)?;
+    // Fail closed on calendar identity: an event with no
+    // calendarIds gets an empty calendar, never the caller's
+    // path calendar, so update/delete verification against the
+    // named calendar cannot pass on a guess.
     let calendar = v["calendarIds"]
         .as_object()
         .and_then(|ids| {
@@ -529,7 +739,7 @@ fn event_from_jscalendar(calendar_id: &str, v: &Value) -> Option<CalendarEvent> 
                 ids.keys().next().cloned()
             }
         })
-        .unwrap_or_else(|| calendar_id.to_string());
+        .unwrap_or_default();
     let location = v["locations"]
         .as_object()
         .and_then(|locs| locs.values().next())
@@ -540,9 +750,8 @@ fn event_from_jscalendar(calendar_id: &str, v: &Value) -> Option<CalendarEvent> 
         .map(|parts| {
             parts
                 .values()
-                .filter_map(|p| p["sendTo"]["imip"].as_str())
-                .map(|imip| mailto_decode(imip.strip_prefix("mailto:").unwrap_or(imip).trim()))
-                .filter(|email| !email.is_empty())
+                .filter(|p| participant_is_attendee(p))
+                .filter_map(participant_email)
                 .collect()
         })
         .unwrap_or_default();
@@ -642,23 +851,21 @@ impl JmapClient {
         Ok(calendars)
     }
 
-    /// Events in one calendar overlapping the local
-    /// `after`/`before` window, recurrences expanded by the
-    /// server. Both bounds are required: expanding recurrences
-    /// over an unbounded window can materialize forever, so an
-    /// unbounded or over-wide (>370 days) request is refused
-    /// here even if a caller forgets to check. Bounds are
-    /// normalized to canonical local form; `timezone`, when
-    /// given, is sent as the filter timeZone the bounds are
-    /// read in. Query results are paged (limit/position) and
-    /// fetched in chunks of 100 ids, respecting a server
-    /// maxObjectsInGet; the total is capped so a pathological
-    /// calendar cannot exhaust memory. Expanded instances carry
-    /// the master event id (the contract has no occurrence id),
-    /// so editing one edits the series. Events the mapping
-    /// cannot read are skipped, never fatal to the whole list.
+    /// Events in one calendar overlapping the `after`/`before`
+    /// window, recurrences expanded by the server. Both bounds
+    /// are required: expanding recurrences over an unbounded
+    /// window can materialize forever, so an unbounded or
+    /// over-wide (>370 days) request is refused here even if a
+    /// caller forgets to check. The filter always carries an
+    /// explicit timeZone (the caller's, or UTC): without one
+    /// the server reads the bounds in its own default zone and
+    /// the window silently shifts. Results are sorted by start
+    /// on the server, the total is counted, and a window with
+    /// more events than the cap is an error, never a silently
+    /// truncated list that looks complete. Events the mapping
+    /// cannot read are counted in `skipped`, never fatal.
     #[allow(clippy::too_many_arguments)]
-    pub async fn list_events(
+    pub async fn list_events_detailed(
         &self,
         user: &str,
         pass: &str,
@@ -667,7 +874,7 @@ impl JmapClient {
         after: Option<&str>,
         before: Option<&str>,
         timezone: Option<&str>,
-    ) -> Result<Vec<CalendarEvent>, MailError> {
+    ) -> Result<CalendarEventPage, MailError> {
         const MAX_WINDOW_DAYS: i64 = 370;
         const QUERY_PAGE: usize = 1000;
         const GET_CHUNK: usize = 100;
@@ -687,14 +894,14 @@ impl JmapClient {
         if before_dt <= after_dt || before_dt - after_dt > Duration::days(MAX_WINDOW_DAYS) {
             return Err(MailError::Protocol("calendar window too wide".into()));
         }
+        let tz = timezone.filter(|tz| !tz.is_empty()).unwrap_or("UTC");
         let mut filter = Map::new();
         filter.insert("inCalendar".into(), json!(calendar_id));
         filter.insert("after".into(), json!(format_local(after_dt)));
         filter.insert("before".into(), json!(format_local(before_dt)));
-        if let Some(tz) = timezone.filter(|tz| !tz.is_empty()) {
-            filter.insert("timeZone".into(), json!(tz));
-        }
+        filter.insert("timeZone".into(), json!(tz));
         let mut ids: Vec<Value> = Vec::new();
+        let mut total: Option<usize> = None;
         loop {
             let r = self
                 .call_using(
@@ -704,13 +911,17 @@ impl JmapClient {
                     json!([["CalendarEvent/query", {
                         "accountId": account,
                         "filter": Value::Object(filter.clone()),
+                        "sort": [{ "property": "start", "isAscending": true }],
                         "expandRecurrences": true,
                         "limit": QUERY_PAGE,
                         "position": ids.len(),
-                        "calculateTotal": false,
+                        "calculateTotal": true,
                     }, "q"]]),
                 )
                 .await?;
+            if let Some(t) = r[0]["total"].as_u64() {
+                total = Some(t as usize);
+            }
             let page: Vec<Value> = r[0]["ids"].as_array().cloned().unwrap_or_default();
             let page_len = page.len();
             ids.extend(page);
@@ -718,8 +929,9 @@ impl JmapClient {
                 break;
             }
         }
-        ids.truncate(MAX_EVENTS);
-        let mut events: Vec<CalendarEvent> = Vec::new();
+        check_query_complete(total, ids.len(), MAX_EVENTS)?;
+        let mut raw_events: Vec<Value> = Vec::new();
+        let mut skipped = 0usize;
         for chunk in ids.chunks(GET_CHUNK) {
             let r = self
                 .call_using(
@@ -729,27 +941,115 @@ impl JmapClient {
                     json!([["CalendarEvent/get", { "accountId": account, "ids": chunk }, "g"]]),
                 )
                 .await?;
-            if let Some(list) = r[0]["list"].as_array() {
-                events.extend(
-                    list.iter()
-                        .filter_map(|v| event_from_jscalendar(calendar_id, v)),
-                );
+            let list = r[0]["list"].as_array().cloned().unwrap_or_default();
+            skipped += chunk.len().saturating_sub(list.len());
+            raw_events.extend(list);
+        }
+        // Expanded occurrences name their base event; fetch the
+        // masters so an edit can start from the series start,
+        // not the occurrence the user clicked.
+        let mut base_ids: Vec<String> = Vec::new();
+        for v in &raw_events {
+            if let Some(base) = base_event_id(v) {
+                if !base_ids.contains(&base) {
+                    base_ids.push(base);
+                }
             }
         }
-        events.sort_by(|a, b| a.start.cmp(&b.start).then_with(|| a.id.cmp(&b.id)));
-        Ok(events)
+        let mut master_starts: std::collections::HashMap<String, String> =
+            std::collections::HashMap::new();
+        for chunk in base_ids.chunks(GET_CHUNK) {
+            let r = self
+                .call_using(
+                    user,
+                    pass,
+                    &USING_CALENDARS,
+                    json!([["CalendarEvent/get", { "accountId": account, "ids": chunk }, "g"]]),
+                )
+                .await?;
+            if let Some(list) = r[0]["list"].as_array() {
+                for v in list {
+                    if let (Some(id), Some(start)) = (v["id"].as_str(), v["start"].as_str()) {
+                        if let Some(start) = normalize_local(start) {
+                            master_starts.insert(id.to_string(), start);
+                        }
+                    }
+                }
+            }
+        }
+        let mut events: Vec<CalendarEventDetail> = Vec::new();
+        for v in &raw_events {
+            let Some(event) = event_from_jscalendar(calendar_id, v) else {
+                skipped += 1;
+                continue;
+            };
+            let (series_id, master_start) = match base_event_id(v) {
+                Some(base) => {
+                    let master = master_starts.get(&base).cloned();
+                    (base, master)
+                }
+                None => (event.id.clone(), Some(event.start.clone())),
+            };
+            events.push(CalendarEventDetail {
+                event,
+                master_start,
+                series_id,
+            });
+        }
+        events.sort_by(|a, b| {
+            a.event
+                .start
+                .cmp(&b.event.start)
+                .then_with(|| a.event.id.cmp(&b.event.id))
+        });
+        Ok(CalendarEventPage { events, skipped })
     }
 
-    /// Create one event; returns it as stored (re-read from the
-    /// server, falling back to the input when the re-read fails).
-    pub async fn create_event(
+    /// Plain event list for callers that only need busy times.
+    /// Truncation still errors (a partial busy list would
+    /// double-book); skipped unreadable events are dropped as
+    /// before, the detailed form surfaces their count.
+    #[allow(clippy::too_many_arguments)]
+    pub async fn list_events(
+        &self,
+        user: &str,
+        pass: &str,
+        account: &str,
+        calendar_id: &str,
+        after: Option<&str>,
+        before: Option<&str>,
+        timezone: Option<&str>,
+    ) -> Result<Vec<CalendarEvent>, MailError> {
+        Ok(self
+            .list_events_detailed(user, pass, account, calendar_id, after, before, timezone)
+            .await?
+            .events
+            .into_iter()
+            .map(|d| d.event)
+            .collect())
+    }
+
+    /// Create one event. Returns the event as stored and
+    /// whether the re-read succeeded: on re-read failure the
+    /// input is echoed with the new id and the flag is false,
+    /// so the caller can mark the response partial instead of
+    /// presenting a guess as the stored event. A carried
+    /// recurrence rule is refused on create: the enum is the
+    /// only rule a new event may get, foreign rules only ever
+    /// round-trip on update.
+    pub async fn create_event_detailed(
         &self,
         user: &str,
         pass: &str,
         account: &str,
         calendar_id: &str,
         input: &CalendarEventInput,
-    ) -> Result<CalendarEvent, MailError> {
+    ) -> Result<(CalendarEvent, bool), MailError> {
+        if input.recurrence_rule.is_some() {
+            return Err(MailError::Protocol(
+                "invalid_recurrence_rule: create takes the recurrence enum only".into(),
+            ));
+        }
         let event = event_to_jscalendar(calendar_id, input, false)?;
         let r = self
             .call_using(
@@ -766,17 +1066,92 @@ impl JmapClient {
             Some(id) => id.to_string(),
             None => return Err(set_error(&r[0]["notCreated"]["n"], "event not created")),
         };
+        match self.get_event(user, pass, account, calendar_id, &id).await {
+            Ok(Some(stored)) => Ok((stored, true)),
+            _ => Ok((CalendarEvent::from_input(id, calendar_id, input), false)),
+        }
+    }
+
+    pub async fn create_event(
+        &self,
+        user: &str,
+        pass: &str,
+        account: &str,
+        calendar_id: &str,
+        input: &CalendarEventInput,
+    ) -> Result<CalendarEvent, MailError> {
         Ok(self
-            .get_event(user, pass, account, calendar_id, &id)
-            .await
-            .ok()
-            .flatten()
-            .unwrap_or_else(|| CalendarEvent::from_input(id, calendar_id, input)))
+            .create_event_detailed(user, pass, account, calendar_id, input)
+            .await?
+            .0)
     }
 
     /// Replace an event's writable fields (full-field patch:
-    /// cleared fields are sent as null). Returns the event as
-    /// stored, with the same re-read fallback as create.
+    /// cleared fields are sent as null). A synthetic occurrence
+    /// id resolves to its base event first, so an edit always
+    /// edits the series, never one occurrence or a truncated
+    /// series. A carried recurrence rule must be the stored
+    /// rule verbatim; a foreign stored rule with no carried
+    /// rule is refused unless `recurrence_changed` says the
+    /// user deliberately picked a new repeat option. Stored
+    /// participants are preserved (see `build_participants`).
+    /// Returns the stored event plus the re-read flag, as
+    /// create does.
+    #[allow(clippy::too_many_arguments)]
+    pub async fn update_event_detailed(
+        &self,
+        user: &str,
+        pass: &str,
+        account: &str,
+        calendar_id: &str,
+        event_id: &str,
+        input: &CalendarEventInput,
+        recurrence_changed: bool,
+    ) -> Result<(CalendarEvent, bool), MailError> {
+        let (series_id, raw) = self
+            .resolve_series(user, pass, account, event_id)
+            .await?
+            .ok_or(MailError::NotFound)?;
+        let existing = event_from_jscalendar(calendar_id, &raw).ok_or(MailError::NotFound)?;
+        if existing.calendar_id != calendar_id {
+            return Err(MailError::NotFound);
+        }
+        check_rule_binding(
+            existing.recurrence_rule.as_ref(),
+            input.recurrence_rule.as_ref(),
+            recurrence_changed,
+        )?;
+        let preserved = raw["participants"].as_object();
+        let patch = event_to_jscalendar_preserving(calendar_id, input, true, preserved)?;
+        let r = self
+            .call_using(
+                user,
+                pass,
+                &USING_CALENDARS,
+                json!([["CalendarEvent/set", {
+                    "accountId": account,
+                    "update": { &series_id: patch },
+                }, "s"]]),
+            )
+            .await?;
+        if r[0]["updated"].get(&series_id).is_none() {
+            return Err(set_error(
+                &r[0]["notUpdated"][&series_id],
+                "event not updated",
+            ));
+        }
+        match self
+            .get_event(user, pass, account, calendar_id, &series_id)
+            .await
+        {
+            Ok(Some(stored)) => Ok((stored, true)),
+            _ => Ok((
+                CalendarEvent::from_input(series_id, calendar_id, input),
+                false,
+            )),
+        }
+    }
+
     pub async fn update_event(
         &self,
         user: &str,
@@ -786,53 +1161,16 @@ impl JmapClient {
         event_id: &str,
         input: &CalendarEventInput,
     ) -> Result<CalendarEvent, MailError> {
-        // The event must exist in the named calendar, and a
-        // foreign recurrence rule the contract cannot express
-        // must not be destroyed by a full-field replace that
-        // does not carry it back opaque.
-        let existing = self
-            .get_event(user, pass, account, calendar_id, event_id)
-            .await?
-            .ok_or(MailError::NotFound)?;
-        if existing.calendar_id != calendar_id {
-            return Err(MailError::NotFound);
-        }
-        if let Some(rule) = &existing.recurrence_rule {
-            if !recurrence_rule_supported(rule) && input.recurrence_rule.is_none() {
-                return Err(MailError::Protocol(
-                    "unsupported_recurrence: stored rule cannot be expressed;                      carry recurrence_rule back or leave the event untouched"
-                        .into(),
-                ));
-            }
-        }
-        let patch = event_to_jscalendar(calendar_id, input, true)?;
-        let r = self
-            .call_using(
-                user,
-                pass,
-                &USING_CALENDARS,
-                json!([["CalendarEvent/set", {
-                    "accountId": account,
-                    "update": { event_id: patch },
-                }, "s"]]),
-            )
-            .await?;
-        if r[0]["updated"].get(event_id).is_none() {
-            return Err(set_error(
-                &r[0]["notUpdated"][event_id],
-                "event not updated",
-            ));
-        }
         Ok(self
-            .get_event(user, pass, account, calendar_id, event_id)
-            .await
-            .ok()
-            .flatten()
-            .unwrap_or_else(|| CalendarEvent::from_input(event_id.to_string(), calendar_id, input)))
+            .update_event_detailed(user, pass, account, calendar_id, event_id, input, false)
+            .await?
+            .0)
     }
 
-    /// Destroy one event in the named calendar. A missing
-    /// event, or one that lives in another calendar, is
+    /// Destroy one event in the named calendar. A synthetic
+    /// occurrence id destroys its whole series, matching the
+    /// contract. A missing event, or one that lives in another
+    /// calendar (including one with no calendarIds at all), is
     /// NotFound: the calendar in the route is verified, never
     /// decorative.
     pub async fn delete_event(
@@ -843,10 +1181,11 @@ impl JmapClient {
         calendar_id: &str,
         event_id: &str,
     ) -> Result<(), MailError> {
-        let existing = self
-            .get_event(user, pass, account, calendar_id, event_id)
+        let (series_id, raw) = self
+            .resolve_series(user, pass, account, event_id)
             .await?
             .ok_or(MailError::NotFound)?;
+        let existing = event_from_jscalendar(calendar_id, &raw).ok_or(MailError::NotFound)?;
         if existing.calendar_id != calendar_id {
             return Err(MailError::NotFound);
         }
@@ -857,33 +1196,30 @@ impl JmapClient {
                 &USING_CALENDARS,
                 json!([["CalendarEvent/set", {
                     "accountId": account,
-                    "destroy": [event_id],
+                    "destroy": [&series_id],
                 }, "s"]]),
             )
             .await?;
         let destroyed = r[0]["destroyed"]
             .as_array()
-            .is_some_and(|ids| ids.iter().any(|id| id.as_str() == Some(event_id)));
+            .is_some_and(|ids| ids.iter().any(|id| id.as_str() == Some(series_id.as_str())));
         if destroyed {
             return Ok(());
         }
         Err(set_error(
-            &r[0]["notDestroyed"][event_id],
+            &r[0]["notDestroyed"][&series_id],
             "event not destroyed",
         ))
     }
 
-    /// One event by id, mapped to the contract shape. `None`
-    /// when the server has no such event (or it cannot be read
-    /// without guessing; see `event_from_jscalendar`).
-    pub async fn get_event(
+    /// Raw stored event object by id, unmapped.
+    async fn get_event_raw(
         &self,
         user: &str,
         pass: &str,
         account: &str,
-        calendar_id: &str,
         event_id: &str,
-    ) -> Result<Option<CalendarEvent>, MailError> {
+    ) -> Result<Option<Value>, MailError> {
         let r = self
             .call_using(
                 user,
@@ -898,7 +1234,99 @@ impl JmapClient {
         Ok(r[0]["list"]
             .as_array()
             .and_then(|list| list.first())
-            .and_then(|v| event_from_jscalendar(calendar_id, v)))
+            .cloned())
+    }
+
+    /// Resolve an id to its series: a synthetic occurrence id
+    /// (expanded instance) resolves through `baseEventId` to
+    /// the stored master; any other id is its own series.
+    /// Returns the series id and the master's raw object.
+    async fn resolve_series(
+        &self,
+        user: &str,
+        pass: &str,
+        account: &str,
+        event_id: &str,
+    ) -> Result<Option<(String, Value)>, MailError> {
+        let Some(raw) = self.get_event_raw(user, pass, account, event_id).await? else {
+            return Ok(None);
+        };
+        match base_event_id(&raw) {
+            Some(base) if base != event_id => {
+                let master = self.get_event_raw(user, pass, account, &base).await?;
+                Ok(master.map(|m| (base, m)))
+            }
+            _ => Ok(Some((event_id.to_string(), raw))),
+        }
+    }
+
+    /// One event by id, mapped to the contract shape. `None`
+    /// when the server has no such event (or it cannot be read
+    /// without guessing; see `event_from_jscalendar`).
+    pub async fn get_event(
+        &self,
+        user: &str,
+        pass: &str,
+        account: &str,
+        calendar_id: &str,
+        event_id: &str,
+    ) -> Result<Option<CalendarEvent>, MailError> {
+        Ok(self
+            .get_event_raw(user, pass, account, event_id)
+            .await?
+            .and_then(|v| event_from_jscalendar(calendar_id, &v)))
+    }
+}
+
+/// Base (series) id of an expanded occurrence, when the server
+/// marks it synthetic with `baseEventId`.
+fn base_event_id(v: &Value) -> Option<String> {
+    v["baseEventId"]
+        .as_str()
+        .filter(|s| !s.is_empty())
+        .map(str::to_string)
+}
+
+/// A query window is complete only when every counted id was
+/// fetched and the cap was not hit with more behind it. Any
+/// other shape is an error: a partial calendar must never
+/// look complete (or, for booking, free).
+fn check_query_complete(total: Option<usize>, fetched: usize, cap: usize) -> Result<(), MailError> {
+    let truncated = match total {
+        Some(total) => total > cap || fetched < total,
+        None => fetched >= cap,
+    };
+    if truncated {
+        return Err(MailError::Protocol(format!(
+            "calendar_truncated: window has more than {cap} events or the query came back short"
+        )));
+    }
+    Ok(())
+}
+
+/// Bind a carried recurrence rule to the stored one. Equal
+/// rules round-trip; a different carried rule is a swap and
+/// is refused; no carried rule over a foreign stored rule is
+/// refused unless the user deliberately changed the repeat
+/// option, in which case the contract enum replaces it.
+fn check_rule_binding(
+    stored: Option<&Value>,
+    carried: Option<&Value>,
+    recurrence_changed: bool,
+) -> Result<(), MailError> {
+    match (stored, carried) {
+        (Some(stored), Some(carried)) if stored == carried => Ok(()),
+        (_, Some(_)) => Err(MailError::Protocol(
+            "invalid_recurrence_rule: carried rule is not the stored rule".into(),
+        )),
+        (Some(stored), None) if !recurrence_rule_supported(stored) && !recurrence_changed => {
+            Err(MailError::Protocol(
+                "unsupported_recurrence: stored rule cannot be expressed; \
+                 carry recurrence_rule back or change the repeat option"
+                    .into(),
+            ))
+        }
+        _ => Ok(()),
     }
 }
 
@@ -1152,6 +1580,127 @@ mod tests {
         stored["id"] = json!("ev-9");
         let back = event_from_jscalendar("cal-1", &stored).unwrap();
         assert_eq!(back.attendees, vec!["a?b&c@example.com"]);
+    }
+
+    #[test]
+    fn all_day_zero_normalizes_and_duration_capped_on_write() {
+        let mut ev = input();
+        ev.all_day = true;
+        ev.start = "2026-12-25T00:00:00".into();
+        ev.end = "2026-12-25T00:00:00".into();
+        let v = event_to_jscalendar("cal-1", &ev, false).unwrap();
+        assert_eq!(v["duration"], "P1D");
+        // Legacy stored P0D reads back as one day.
+        let stored = json!({ "id": "e", "calendarIds": { "cal-1": true },
+            "title": "T", "start": "2026-12-25T00:00:00",
+            "duration": "P0D", "showWithoutTime": true });
+        assert_eq!(
+            event_from_jscalendar("cal-1", &stored).unwrap().end,
+            "2026-12-26T00:00:00"
+        );
+        // Over the five-year read cap is refused on write.
+        let mut long = input();
+        long.start = "2026-01-01T09:00:00".into();
+        long.end = "2032-01-02T09:00:00".into();
+        assert!(event_to_jscalendar("cal-1", &long, false).is_err());
+    }
+
+    #[test]
+    fn empty_calendar_ids_fail_closed() {
+        for v in [
+            json!({ "id": "e", "title": "T", "start": "2026-10-01T12:00:00" }),
+            json!({ "id": "e", "calendarIds": {}, "title": "T",
+                "start": "2026-10-01T12:00:00" }),
+        ] {
+            let event = event_from_jscalendar("cal-1", &v).unwrap();
+            assert_eq!(event.calendar_id, "");
+            assert_ne!(event.calendar_id, "cal-1");
+        }
+    }
+
+    #[test]
+    fn owner_not_attendee_and_participants_preserved() {
+        let stored = json!({ "id": "e", "calendarIds": { "cal-1": true },
+            "title": "T", "start": "2026-10-01T12:00:00", "duration": "PT1H",
+            "participants": {
+                "own": { "@type": "Participant", "name": "Alice",
+                    "sendTo": { "imip": "mailto:alice@example.com" },
+                    "roles": { "owner": true } },
+                "p9": { "@type": "Participant", "name": "Bob",
+                    "sendTo": { "imip": "mailto:bob@example.com" },
+                    "roles": { "attendee": true },
+                    "participationStatus": "accepted" },
+                "p10": { "@type": "Participant",
+                    "sendTo": { "imip": "mailto:gone@example.com" },
+                    "roles": { "attendee": true } },
+            } });
+        let event = event_from_jscalendar("cal-1", &stored).unwrap();
+        assert_eq!(event.attendees, vec!["bob@example.com", "gone@example.com"]);
+        // Edit keeps bob's stored object and the owner entry,
+        // drops the removed attendee, adds the new one fresh.
+        let mut edit = input();
+        edit.attendees = vec!["bob@example.com".into(), "new@example.com".into()];
+        let preserved = stored["participants"].as_object().unwrap();
+        let patch = event_to_jscalendar_preserving("cal-1", &edit, true, Some(preserved)).unwrap();
+        let parts = patch["participants"].as_object().unwrap();
+        assert_eq!(parts["own"]["roles"]["owner"], true);
+        assert_eq!(parts["p9"]["participationStatus"], "accepted");
+        assert_eq!(parts["p9"]["name"], "Bob");
+        assert!(!parts.contains_key("p10"));
+        assert!(parts
+            .values()
+            .any(|p| p["sendTo"]["imip"] == "mailto:new@example.com"));
+    }
+
+    #[test]
+    fn recurrence_rule_grammar_and_binding() {
+        for good in [
+            json!({ "@type": "RecurrenceRule", "frequency": "yearly", "interval": 2,
+                "count": 5, "byDay": [{ "@type": "NDay", "day": "mo", "nthOfPeriod": 1 }] }),
+            json!({ "frequency": "monthly", "until": "2027-01-01T00:00:00",
+                "byMonthDay": [1, -1], "byMonth": ["1", 12] }),
+            json!({ "frequency": "weekly", "byDay": ["1MO", "FR"] }),
+        ] {
+            assert!(validate_recurrence_rule(&good), "{good}");
+        }
+        for bad in [
+            json!({ "frequency": "secondly" }),
+            json!({ "frequency": "minutely", "interval": 1 }),
+            json!({ "frequency": "daily", "interval": 0 }),
+            json!({ "frequency": "daily", "interval": -1 }),
+            json!({ "frequency": "daily", "count": 0 }),
+            json!({ "frequency": "daily", "count": 10001 }),
+            json!({ "frequency": "daily", "until": "junk" }),
+            json!({ "frequency": "weekly", "byDay": [{ "day": "xx" }] }),
+            json!({ "frequency": "weekly", "byDay": ["99MO"] }),
+            json!({ "frequency": "monthly", "byMonthDay": [32] }),
+            json!({ "frequency": "daily", "surprise": true }),
+            json!({ "interval": 2 }),
+            json!("daily"),
+        ] {
+            assert!(!validate_recurrence_rule(&bad), "{bad}");
+        }
+        let stored = json!({ "frequency": "yearly", "interval": 2 });
+        assert!(check_rule_binding(Some(&stored), Some(&stored), false).is_ok());
+        // Foreign swap and uncarried foreign rule are refused;
+        // a deliberate repeat change may replace it.
+        let other = json!({ "frequency": "daily", "interval": 3 });
+        assert!(check_rule_binding(Some(&stored), Some(&other), false).is_err());
+        assert!(check_rule_binding(None, Some(&other), false).is_err());
+        assert!(check_rule_binding(Some(&stored), None, false).is_err());
+        assert!(check_rule_binding(Some(&stored), None, true).is_ok());
+        let bare = json!({ "frequency": "weekly" });
+        assert!(check_rule_binding(Some(&bare), None, false).is_ok());
+    }
+
+    #[test]
+    fn query_truncation_is_an_error() {
+        assert!(check_query_complete(Some(5), 5, 10_000).is_ok());
+        assert!(check_query_complete(Some(10_000), 10_000, 10_000).is_ok());
+        assert!(check_query_complete(Some(10_001), 10_000, 10_000).is_err());
+        assert!(check_query_complete(Some(50), 40, 10_000).is_err());
+        assert!(check_query_complete(None, 10_000, 10_000).is_err());
+        assert!(check_query_complete(None, 3, 10_000).is_ok());
     }
 
     /// Fake JMAP server for the calendar methods: records request
@@ -1433,6 +1982,15 @@ mod tests {
             "2026-10-01T00:00:00"
         );
         assert_eq!(query["methodCalls"][0][1]["expandRecurrences"], true);
+        assert_eq!(
+            query["methodCalls"][0][1]["filter"]["timeZone"],
+            "Europe/Rome"
+        );
+        assert_eq!(query["methodCalls"][0][1]["calculateTotal"], true);
+        assert_eq!(
+            query["methodCalls"][0][1]["sort"],
+            json!([{ "property": "start", "isAscending": true }])
+        );
         let create = requests
             .iter()
             .find(|r| r["methodCalls"][0][1].get("create").is_some())

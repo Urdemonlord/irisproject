@@ -32,6 +32,11 @@ export type CalendarEvent = {
   /** Opaque server recurrenceRule, carried back verbatim on edit so
    * foreign rules (yearly, interval, byDay) are not destroyed. */
   recurrence_rule?: unknown
+  /** Series master start when this row is an expanded occurrence;
+   * editing starts from here, never from the occurrence. */
+  master_start?: string | null
+  /** Base event id of the series (PATCH/DELETE target). */
+  series_id?: string
 }
 
 /** One concrete occurrence of an event inside a queried range. */
@@ -196,7 +201,9 @@ export function expandEvents(
   const push = (event: CalendarEvent, startMs: number, durMs: number) => {
     if (startMs >= beforeMs || startMs + durMs <= afterMs) return
     const start = msToISO(startMs)
-    const dedupe = `${event.id}|${start}`
+    // Expanded occurrences may carry distinct synthetic ids;
+    // the series id is the dedupe identity.
+    const dedupe = `${event.series_id ?? event.id}|${start}`
     if (seen.has(dedupe)) return
     seen.add(dedupe)
     out.push({ event, start, end: msToISO(startMs + durMs) })
@@ -206,8 +213,13 @@ export function expandEvents(
     const e = parseLocalISO(event.end)
     if (!s || !e) continue
     // All-day end is exclusive; a same-day end means one day.
+    // A timed event with no duration (PT0S on the wire) shows
+    // for one display hour so it does not vanish from the
+    // grid; this is display only, the stored end is untouched
+    // unless the user edits and saves the event.
     let durMs = e.ms - s.ms
     if (event.all_day && durMs <= 0) durMs = DAY_MS
+    if (!event.all_day && durMs === 0) durMs = 3_600_000
     if (durMs <= 0) continue
     if (event.recurrence === 'daily' || event.recurrence === 'weekly') {
       const step = (event.recurrence === 'daily' ? 1 : 7) * DAY_MS
@@ -218,10 +230,15 @@ export function expandEvents(
     } else if (event.recurrence === 'monthly') {
       const sp = parseDateKey(s.key)!
       const ap = parseDateKey(msToKey(afterMs))!
-      // Start one month early so a long event overlapping the range
-      // from the previous month is not missed.
-      let k = Math.max(0, (ap.y - sp.y) * 12 + (ap.m - sp.m) - 1)
-      for (; k < 1200; k++) {
+      // Start early enough that an occurrence whose duration
+      // reaches into the range is not missed, however long it
+      // is, and cap iterations relative to that start so a
+      // series whose master is more than 100 years before the
+      // range still expands.
+      const monthsBack = Math.ceil(durMs / (28 * DAY_MS)) + 1
+      let k = Math.max(0, (ap.y - sp.y) * 12 + (ap.m - sp.m) - monthsBack)
+      const kStart = k
+      for (; k - kStart < 1400; k++) {
         const { year, month } = addMonths(sp.y, sp.m, k)
         if (sp.d > daysInMonth(year, month)) {
           if (Date.UTC(year, month, 1) >= beforeMs) break
@@ -291,6 +308,109 @@ export function pickDefaultCalendar(
   )
 }
 
+/**
+ * True when the stored recurrence rule is not the bare
+ * daily/weekly/monthly the repeat select can express (yearly,
+ * interval, count, until, byDay, ...). Such an event must not
+ * read as "does not repeat": the UI labels it a custom rule
+ * and warns that editing preserves it only while the repeat
+ * option stays untouched.
+ */
+export function hasForeignRecurrence(event: CalendarEvent): boolean {
+  const rule = event.recurrence_rule
+  if (rule == null) return false
+  if (typeof rule !== 'object' || Array.isArray(rule)) return true
+  const obj = rule as Record<string, unknown>
+  const bare = Object.keys(obj).every((k) => k === '@type' || k === 'frequency')
+  return !(
+    bare && ['daily', 'weekly', 'monthly'].includes(String(obj.frequency))
+  )
+}
+
+/**
+ * Convert naive local window bounds to naive UTC bounds for
+ * the events query. The API reads bounds as UTC and passes an
+ * explicit timeZone to the mail server, so the window is the
+ * exact local month instead of shifting with the server
+ * default zone. `offsetMinutes` (east of UTC) is injectable
+ * for tests; by default each bound uses the browser offset in
+ * force at that wall time.
+ */
+export function localWindowToUtc(
+  after: string,
+  before: string,
+  offsetMinutes?: number,
+): { after: string; before: string } {
+  const convert = (iso: string) => {
+    const p = parseLocalISO(iso)
+    if (!p) return iso
+    let offset = offsetMinutes
+    if (offset == null) {
+      const [y, m, d] = p.key.split('-').map(Number)
+      const [hh, mm] = p.time.split(':').map(Number)
+      offset = -new Date(y, m - 1, d, hh, mm).getTimezoneOffset()
+    }
+    return msToISO(p.ms - offset * 60_000)
+  }
+  return { after: convert(after), before: convert(before) }
+}
+
+/**
+ * Classify a wall time in a zone using the browser tz
+ * database: 'gap' when clocks jump over it (spring forward),
+ * 'ambiguous' when it happens twice (fall back). The wire
+ * contract carries wall time plus zone and cannot encode
+ * which of the two ambiguous instants was meant, so both are
+ * rejected at validation instead of being resolved by
+ * whichever default the server happens to pick.
+ */
+export function wallTimeStatus(
+  key: string,
+  time: string,
+  timeZone: string,
+): 'ok' | 'gap' | 'ambiguous' {
+  const p = parseDateKey(key)
+  if (!p || !TIME_RE.test(time)) return 'ok'
+  const [hh, mm] = time.split(':').map(Number)
+  const wallMs = Date.UTC(p.y, p.m, p.d, hh, mm)
+  let fmt: Intl.DateTimeFormat
+  try {
+    fmt = new Intl.DateTimeFormat('en-US', {
+      timeZone,
+      hourCycle: 'h23',
+      year: 'numeric',
+      month: '2-digit',
+      day: '2-digit',
+      hour: '2-digit',
+      minute: '2-digit',
+      second: '2-digit',
+    })
+  } catch {
+    return 'ok'
+  }
+  const offsetAt = (instantMs: number) => {
+    const parts = Object.fromEntries(
+      fmt.formatToParts(new Date(instantMs)).map((x) => [x.type, x.value]),
+    )
+    const shown = Date.UTC(
+      Number(parts.year),
+      Number(parts.month) - 1,
+      Number(parts.day),
+      Number(parts.hour) % 24,
+      Number(parts.minute),
+      Number(parts.second),
+    )
+    return shown - instantMs
+  }
+  const candidates = new Set<number>()
+  for (const sample of [wallMs - DAY_MS, wallMs, wallMs + DAY_MS]) {
+    const candidate = wallMs - offsetAt(sample)
+    if (candidate + offsetAt(candidate) === wallMs) candidates.add(candidate)
+  }
+  if (candidates.size === 0) return 'gap'
+  return candidates.size > 1 ? 'ambiguous' : 'ok'
+}
+
 // ---------- Event draft (create/edit sheet) ----------
 
 export type EventDraft = {
@@ -355,6 +475,18 @@ export function validateEventDraft(d: EventDraft): string | null {
   } catch {
     return `“${d.timezone.trim()}” is not a known timezone.`
   }
+  if (!d.allDay) {
+    for (const [key, time] of [
+      [d.startKey, d.startTime],
+      [d.endKey, d.endTime],
+    ] as const) {
+      const status = wallTimeStatus(key, time, d.timezone.trim())
+      if (status === 'gap')
+        return `${time} does not exist in ${d.timezone.trim()} that day (clocks jump over it). Pick another time.`
+      if (status === 'ambiguous')
+        return `${time} happens twice in ${d.timezone.trim()} that day (clocks go back). Pick a time outside the repeated hour.`
+    }
+  }
   return null
 }
 
@@ -374,6 +506,11 @@ export function eventPayload(d: EventDraft) {
     description: d.description.trim(),
     attendees: d.attendees,
     recurrence: d.recurrence,
+    // Lets the server tell a deliberate repeat change (replace
+    // a foreign stored rule) from an edit that must preserve it.
+    recurrence_changed:
+      d.originalRecurrence !== undefined &&
+      d.recurrence !== d.originalRecurrence,
     reminder_minutes: d.reminderMinutes,
     // Carry the opaque rule back only when the user did not change
     // the repeat option; changing it means a new simple rule.
@@ -384,20 +521,52 @@ export function eventPayload(d: EventDraft) {
   }
 }
 
-/** Draft for the edit sheet, from the series master event. */
+/**
+ * Draft for the edit sheet. An expanded occurrence edits its
+ * series: the draft starts at the master start (same duration
+ * and time of day), never at the clicked occurrence, so saving
+ * cannot truncate earlier occurrences.
+ */
 export function draftFromEvent(event: CalendarEvent): EventDraft {
   const s = parseLocalISO(event.start)
   const e = parseLocalISO(event.end)
-  const startKey = s?.key ?? todayKey()
-  let endKey = e?.key ?? startKey
+  const master = event.master_start
+    ? parseLocalISO(event.master_start)
+    : null
+  const shifted =
+    s && e && master && master.ms !== s.ms
+      ? {
+          start: master,
+          end: parseLocalISO(
+            msToISO(
+              master.ms +
+                Math.max(
+                  e.ms - s.ms,
+                  event.all_day ? DAY_MS : e.ms <= s.ms ? 3_600_000 : 0,
+                ),
+            ),
+          ),
+        }
+      : null
+  const start = shifted?.start ?? s
+  const end = shifted?.end ?? e
+  const startKey = start?.key ?? todayKey()
+  let endKey = end?.key ?? startKey
   if (event.all_day)
     endKey = endKey > startKey ? addDaysKey(endKey, -1) : startKey
+  // A timed event with no stored duration drafts as one hour,
+  // matching its display length; the user sees and can change
+  // it before anything is written back.
+  const zeroEnd =
+    !event.all_day && s && e && e.ms <= s.ms && !shifted
+      ? parseLocalISO(msToISO(s.ms + 3_600_000))
+      : null
   return {
     title: event.title,
     startKey,
-    endKey,
-    startTime: s?.time ?? '09:00',
-    endTime: e?.time ?? '10:00',
+    endKey: zeroEnd?.key ?? endKey,
+    startTime: start?.time ?? '09:00',
+    endTime: zeroEnd?.time ?? end?.time ?? '10:00',
     allDay: event.all_day,
     timezone: event.timezone,
     location: event.location ?? '',

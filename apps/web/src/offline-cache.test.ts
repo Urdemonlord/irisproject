@@ -2,21 +2,33 @@ import { describe, expect, it } from 'vitest'
 import {
   CACHE_MAX_ENTRIES,
   CACHE_TTL_MS,
+  QUEUE_MAX_ATTEMPTS,
+  QUEUE_RETRY_MAX_MS,
   QUEUE_TTL_MS,
   cacheDelete,
   cacheGet,
   cachePut,
   canReplayItem,
   isCacheablePath,
+  isDueForReplay,
+  isParked,
   isPublicRoute,
   isQueueableMutation,
   memoryBackend,
   queueAdd,
   queueAll,
   queueCount,
+  queueDropParked,
+  queueFailurePatch,
+  queueOrderingKey,
   queuePruneExpired,
   queueRemove,
+  queueUnpark,
+  queueUpdate,
   replayDecision,
+  retryAfterMs,
+  retryDelayMs,
+  runQueueReplay,
   shouldEvictCachedResponse,
   wipeOfflineCache,
   type QueuedMutation,
@@ -201,15 +213,21 @@ describe('cache eviction on revalidate (finding 10)', () => {
   })
 })
 
-describe('replay decision (finding 2)', () => {
-  it('keeps transient/auth/conflict, drops only permanent 4xx', () => {
+describe('replay decision (finding 2, review 17)', () => {
+  it('drops only permanent 4xx, parks refusal, retries transient', () => {
     for (const status of [200, 201, 204])
       expect(replayDecision(status)).toBe('done')
     for (const status of [400, 404, 410, 422])
       expect(replayDecision(status)).toBe('drop')
-    // A queued send hitting any of these must stay queued.
-    for (const status of [401, 403, 409, 408, 429, 500, 502, 503, 418, 413])
-      expect(replayDecision(status)).toBe('keep')
+    // Refusals park the one item instead of blocking the queue.
+    for (const status of [403, 409, 418, 413, 302])
+      expect(replayDecision(status)).toBe('park')
+    for (const status of [0, 408, 429, 500, 502, 503])
+      expect(replayDecision(status)).toBe('retry')
+    // Session failures stop the run rather than parking everything.
+    expect(replayDecision(401)).toBe('stop')
+    expect(replayDecision(403, 'csrf_failed')).toBe('stop')
+    expect(replayDecision(403, 'forbidden')).toBe('park')
   })
 })
 
@@ -325,5 +343,257 @@ describe('queue expiry, idempotency, bodyless DELETE (finding 13)', () => {
     expect(await queuePruneExpired(b, 100 + QUEUE_TTL_MS + 1)).toBe(2)
     expect(await queueCount(b)).toBe(1)
     expect(await queuePruneExpired(b, 100 + QUEUE_TTL_MS + 2)).toBe(0)
+  })
+})
+
+describe('parked and retrying queue items (review 17)', () => {
+  const item = (over: Partial<QueuedMutation> = {}): QueuedMutation => ({
+    id: 1,
+    method: 'POST',
+    path: '/api/v1/mailboxes/m1/send',
+    body: '{}',
+    at: 1000,
+    owner: 'a@example.com',
+    ...over,
+  })
+  const hooks = (store: Map<number, QueuedMutation>) => ({
+    remove: async (id: number) => void store.delete(id),
+    update: async (q: QueuedMutation) => void store.set(q.id, q),
+  })
+  const storeOf = (items: QueuedMutation[]) =>
+    new Map(items.map((q) => [q.id, q]))
+
+  it('backoff grows, caps, and honours Retry-After', () => {
+    expect(retryDelayMs(1)).toBe(5_000)
+    expect(retryDelayMs(2)).toBe(10_000)
+    expect(retryDelayMs(3)).toBe(20_000)
+    expect(retryDelayMs(99)).toBe(QUEUE_RETRY_MAX_MS)
+    expect(retryAfterMs('30', 1000)).toBe(30_000)
+    expect(retryAfterMs('99999', 1000)).toBe(15 * 60_000)
+    expect(retryAfterMs('nonsense', 1000)).toBeNull()
+    expect(retryAfterMs(null, 1000)).toBeNull()
+    const patch = queueFailurePatch(item(), 429, 1000, '60')
+    expect(patch.nextRetryAt).toBe(1000 + 60_000)
+    expect(patch.blockedStatus).toBe(429)
+  })
+
+  it('transient failures park at the attempt cap', () => {
+    const almost = item({ attempts: QUEUE_MAX_ATTEMPTS - 2 })
+    expect(queueFailurePatch(almost, 500, 1000).nextRetryAt).not.toBeNull()
+    const capped = queueFailurePatch(
+      item({ attempts: QUEUE_MAX_ATTEMPTS - 1 }),
+      500,
+      1000,
+    )
+    expect(capped.nextRetryAt).toBeNull()
+    expect(isParked(item(capped))).toBe(true)
+    expect(isDueForReplay(item(capped), 999_999)).toBe(false)
+  })
+
+  it('ordering keys group same-message and draft sequences only', () => {
+    const move = item({ path: '/api/v1/mailboxes/m1/messages/a/move' })
+    const del = item({
+      id: 2,
+      method: 'DELETE',
+      path: '/api/v1/mailboxes/m1/messages/a',
+    })
+    const other = item({ id: 3, path: '/api/v1/mailboxes/m1/messages/b/move' })
+    expect(queueOrderingKey(move)).toBe(queueOrderingKey(del))
+    expect(queueOrderingKey(move)).not.toBe(queueOrderingKey(other))
+    const draftSave = item({
+      id: 4,
+      path: '/api/v1/mailboxes/m1/drafts',
+      body: JSON.stringify({ draft_id: 'a' }),
+    })
+    const sendDraft = item({
+      id: 5,
+      body: JSON.stringify({ draft_id: 'a' }),
+    })
+    expect(queueOrderingKey(draftSave)).toBe(queueOrderingKey(move))
+    expect(queueOrderingKey(sendDraft)).toBe(queueOrderingKey(move))
+    // Sends without a draft id are independent of each other.
+    expect(queueOrderingKey(item({ id: 6 }))).not.toBe(
+      queueOrderingKey(item({ id: 7 })),
+    )
+    const sig1 = item({
+      id: 8,
+      method: 'PUT',
+      path: '/api/v1/mailboxes/m1/signature',
+    })
+    const sig2 = item({
+      id: 9,
+      method: 'PUT',
+      path: '/api/v1/mailboxes/m1/signature',
+    })
+    expect(queueOrderingKey(sig1)).toBe(queueOrderingKey(sig2))
+  })
+
+  it('a 403/409 parks and later independent items still replay', async () => {
+    const items = [
+      item({ id: 1, path: '/api/v1/mailboxes/m1/messages/a/move' }),
+      item({ id: 2, path: '/api/v1/mailboxes/m1/messages/a/star' }),
+      item({ id: 3, path: '/api/v1/mailboxes/m1/messages/b/star' }),
+      item({ id: 4 }),
+    ]
+    const store = storeOf(items)
+    const attempted: number[] = []
+    const summary = await runQueueReplay(
+      items,
+      async (q) => {
+        attempted.push(q.id)
+        return { status: q.id === 1 ? 409 : 200 }
+      },
+      hooks(store),
+      { now: 5000 },
+    )
+    // Item 2 shares item 1's message and keeps its place behind it;
+    // items 3 and 4 proceed past the parked item.
+    expect(attempted).toEqual([1, 3, 4])
+    expect(summary).toMatchObject({ done: 2, parked: 1, stopped: null })
+    expect(isParked(store.get(1)!)).toBe(true)
+    expect(store.get(1)!.blockedStatus).toBe(409)
+    expect(store.has(2)).toBe(true)
+    expect(store.has(3)).toBe(false)
+  })
+
+  it('a transient failure waits out backoff and does not block others', async () => {
+    const items = [
+      item({ id: 1 }),
+      item({ id: 2, path: '/api/v1/mailboxes/m1/messages/b/star' }),
+    ]
+    const store = storeOf(items)
+    const summary = await runQueueReplay(
+      items,
+      async (q) => ({ status: q.id === 1 ? 503 : 200 }),
+      hooks(store),
+      { now: 5000 },
+    )
+    expect(summary).toMatchObject({ done: 1, retrying: 1, parked: 0 })
+    expect(store.get(1)!.nextRetryAt).toBe(5000 + retryDelayMs(1))
+    expect(summary.earliestRetryAt).toBe(5000 + retryDelayMs(1))
+    // Not due before the backoff ends, due after.
+    expect(isDueForReplay(store.get(1)!, 5000)).toBe(false)
+    expect(isDueForReplay(store.get(1)!, 5000 + retryDelayMs(1))).toBe(true)
+  })
+
+  it('a waiting item holds only its ordering key', async () => {
+    const waiting = item({
+      id: 1,
+      path: '/api/v1/mailboxes/m1/messages/a/move',
+      attempts: 1,
+      blockedStatus: 500,
+      nextRetryAt: 999_999,
+    })
+    const items = [
+      waiting,
+      item({ id: 2, path: '/api/v1/mailboxes/m1/messages/a/star' }),
+      item({ id: 3, path: '/api/v1/mailboxes/m1/messages/b/star' }),
+    ]
+    const store = storeOf(items)
+    const attempted: number[] = []
+    const summary = await runQueueReplay(
+      items,
+      async (q) => {
+        attempted.push(q.id)
+        return { status: 200 }
+      },
+      hooks(store),
+      { now: 5000 },
+    )
+    expect(attempted).toEqual([3])
+    expect(summary.earliestRetryAt).toBe(999_999)
+  })
+
+  it('online force retries network-blocked but not server backoff', async () => {
+    const net = item({
+      id: 1,
+      attempts: 1,
+      blockedStatus: 0,
+      nextRetryAt: 999_999,
+    })
+    const srv = item({
+      id: 2,
+      attempts: 1,
+      blockedStatus: 503,
+      nextRetryAt: 999_999,
+    })
+    expect(isDueForReplay(net, 5000, true)).toBe(true)
+    expect(isDueForReplay(srv, 5000, true)).toBe(false)
+    const store = storeOf([net, srv])
+    const attempted: number[] = []
+    await runQueueReplay(
+      [net, srv],
+      async (q) => {
+        attempted.push(q.id)
+        return { status: 200 }
+      },
+      hooks(store),
+      { now: 5000, forceNetworkRetry: true },
+    )
+    expect(attempted).toEqual([1])
+  })
+
+  it('401 stops the run and leaves items untouched', async () => {
+    const items = [item({ id: 1 }), item({ id: 2 })]
+    const store = storeOf(items)
+    const attempted: number[] = []
+    const summary = await runQueueReplay(
+      items,
+      async (q) => {
+        attempted.push(q.id)
+        return { status: 401 }
+      },
+      hooks(store),
+      { now: 5000 },
+    )
+    expect(attempted).toEqual([1])
+    expect(summary.stopped).toBe('auth')
+    expect(store.get(1)!.blockedStatus).toBeUndefined()
+    expect(store.size).toBe(2)
+  })
+
+  it('network failure stops the run and schedules a retry', async () => {
+    const items = [item({ id: 1 }), item({ id: 2 })]
+    const store = storeOf(items)
+    const summary = await runQueueReplay(
+      items,
+      async () => {
+        throw new Error('offline')
+      },
+      hooks(store),
+      { now: 5000 },
+    )
+    expect(summary).toMatchObject({ stopped: 'network', retrying: 1 })
+    expect(store.get(1)!.blockedStatus).toBe(0)
+    expect(store.get(1)!.nextRetryAt).toBe(5000 + retryDelayMs(1))
+    expect(store.has(2)).toBe(true)
+  })
+
+  it('drop-parked and unpark touch only this account parked items', async () => {
+    const b = memoryBackend()
+    const parkedMine = item({ id: 1, attempts: 1, blockedStatus: 403 })
+    const waitingMine = item({
+      id: 2,
+      attempts: 1,
+      blockedStatus: 500,
+      nextRetryAt: 999_999,
+    })
+    const parkedOther = item({
+      id: 3,
+      owner: 'b@example.com',
+      attempts: 1,
+      blockedStatus: 409,
+    })
+    for (const q of [parkedMine, waitingMine, parkedOther])
+      await queueUpdate(q, b)
+    expect(await queueUnpark('a@example.com', b)).toBe(1)
+    let all = await queueAll(b)
+    expect(isParked(all.find((q) => q.id === 1)!)).toBe(false)
+    expect(all.find((q) => q.id === 1)!.attempts).toBe(0)
+    // Park it again, then drop: waiting and other-account items stay.
+    await queueUpdate(parkedMine, b)
+    expect(await queueDropParked('a@example.com', b)).toBe(1)
+    all = await queueAll(b)
+    expect(all.map((q) => q.id)).toEqual([2, 3])
   })
 })

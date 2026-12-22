@@ -66,6 +66,9 @@ export type Booking = {
   end_utc: string
   status: string
   created_at: string
+  event_id?: string | null
+  cancel_reason?: string | null
+  cleanup_event_id?: string | null
 }
 
 export const BOOKING_DURATIONS = [15, 30, 45, 60]
