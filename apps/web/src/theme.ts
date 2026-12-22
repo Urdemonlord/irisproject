@@ -53,6 +53,32 @@ export const applyTheme = (
   return resolved
 }
 
+/** Build a mail frame for the theme current at build start, then
+ * re-check: a theme flip during the async mint would otherwise
+ * register a stale-theme frame under the new theme, and no later
+ * refresh would fire. Rebuild until the theme holds still across
+ * the build, so the returned frame and dark flag always agree. */
+export const buildFrameForCurrentTheme = async <T>(
+  build: (dark: boolean) => Promise<T>,
+  isDark: () => boolean,
+): Promise<{ frame: T; dark: boolean }> => {
+  for (;;) {
+    const dark = isDark()
+    const frame = await build(dark)
+    if (isDark() === dark) return { frame, dark }
+  }
+}
+
+/** A frame build (Load-images click, theme refresh) may replace
+ * the open body only if no newer build started while it minted
+ * and the body is still on the page. Otherwise the newer build
+ * owns the frame and the stale one must not overwrite it. */
+export const isStaleFrameBuild = (
+  generation: number,
+  currentGeneration: number,
+  bodyConnected: boolean,
+): boolean => generation !== currentGeneration || !bodyConnected
+
 /** Tracks the one open mail body so a theme change can rebuild its
  * frame in place: the dark stylesheet (srcdoc) or dark flag (minted
  * separate-origin URL) is baked in at render time and CSS tokens

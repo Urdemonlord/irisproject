@@ -149,5 +149,7 @@
   <symbol id="i-filter" viewBox="0 0 20 20"><path d="M2.75 3.75h14.5l-5.5 6.5v6l-3.5-1.75v-4.25z" fill="none" stroke="currentColor" stroke-width="1.5"/></symbol>
   <symbol id="i-plus" viewBox="0 0 20 20"><path d="M10 3.75v12.5M3.75 10h12.5" fill="none" stroke="currentColor" stroke-width="1.5"/></symbol>
   <symbol id="i-calendar" viewBox="0 0 20 20"><path d="M3 5.25h14v11.5H3z" fill="none" stroke="currentColor" stroke-width="1.5"/><path d="M3 8.75h14M6.5 3.25v3.5M13.5 3.25v3.5" fill="none" stroke="currentColor" stroke-width="1.5"/><path d="M6 12h2v2H6z" fill="currentColor"/></symbol>
+  <symbol id="i-sun" viewBox="0 0 20 20"><circle cx="10" cy="10" r="3.5" fill="none" stroke="currentColor" stroke-width="1.5"/><path d="M10 2.5v2.25M10 15.25v2.25M2.5 10h2.25M15.25 10h2.25M4.7 4.7l1.6 1.6M13.7 13.7l1.6 1.6M15.3 4.7l-1.6 1.6M6.3 13.7l-1.6 1.6" fill="none" stroke="currentColor" stroke-width="1.5"/></symbol>
+  <symbol id="i-moon" viewBox="0 0 20 20"><path d="M16.5 12.75A7.25 7.25 0 1 1 7.25 3.5a5.75 5.75 0 0 0 9.25 9.25Z" fill="none" stroke="currentColor" stroke-width="1.5"/></symbol>
   </g>
 </svg>

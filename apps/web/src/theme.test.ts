@@ -3,6 +3,8 @@ import css from './styles.css?raw'
 import {
   MailBodyThemeRefresh,
   applyTheme,
+  buildFrameForCurrentTheme,
+  isStaleFrameBuild,
   loadThemeSetting,
   parseThemeSetting,
   resolveTheme,
@@ -115,6 +117,47 @@ describe('open mail body theme refresh', () => {
     clearSecond()
     registry.themeChanged(false)
     expect(second).toBe(1)
+  })
+
+  it('initial build rebuilds when the theme flips during the mint', async () => {
+    let dark = false
+    const builds: boolean[] = []
+    const built = await buildFrameForCurrentTheme(
+      async (d) => {
+        builds.push(d)
+        // Theme flips while the first mint is in flight.
+        if (builds.length === 1) dark = true
+        return `frame-${d ? 'dark' : 'light'}`
+      },
+      () => dark,
+    )
+    expect(builds).toEqual([false, true])
+    expect(built).toEqual({ frame: 'frame-dark', dark: true })
+  })
+
+  it('initial build runs once when the theme holds still', async () => {
+    let builds = 0
+    const built = await buildFrameForCurrentTheme(
+      async (d) => {
+        builds++
+        return d
+      },
+      () => true,
+    )
+    expect(builds).toBe(1)
+    expect(built).toEqual({ frame: true, dark: true })
+  })
+
+  it('a build superseded during its mint is stale, the newest is not', () => {
+    // Load-images click captures generation 1; a theme refresh
+    // starting during its mint bumps to 2 and owns the frame.
+    let generation = 0
+    const loadGen = ++generation
+    const refreshGen = ++generation
+    expect(isStaleFrameBuild(loadGen, generation, true)).toBe(true)
+    expect(isStaleFrameBuild(refreshGen, generation, true)).toBe(false)
+    // A disconnected body is stale even with the newest generation.
+    expect(isStaleFrameBuild(refreshGen, generation, false)).toBe(true)
   })
 })
 
