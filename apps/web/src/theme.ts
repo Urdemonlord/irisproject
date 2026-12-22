@@ -52,3 +52,38 @@ export const applyTheme = (
   if (scheme) scheme.setAttribute('content', resolved)
   return resolved
 }
+
+/** Tracks the one open mail body so a theme change can rebuild its
+ * frame in place: the dark stylesheet (srcdoc) or dark flag (minted
+ * separate-origin URL) is baked in at render time and CSS tokens
+ * cannot reach inside the frame. Refresh runs only on an effective
+ * light/dark change and only while that body is still connected, so
+ * toggling System to Dark under a dark OS, or a stale registration
+ * from a closed message, rebuilds nothing. Registering a new body
+ * replaces the old one. */
+export class MailBodyThemeRefresh {
+  private current: {
+    dark: boolean
+    refresh: () => void
+    isConnected: () => boolean
+  } | null = null
+
+  register(
+    dark: boolean,
+    refresh: () => void,
+    isConnected: () => boolean,
+  ): () => void {
+    const entry = { dark, refresh, isConnected }
+    this.current = entry
+    return () => {
+      if (this.current === entry) this.current = null
+    }
+  }
+
+  themeChanged(dark: boolean): void {
+    const entry = this.current
+    if (!entry || entry.dark === dark || !entry.isConnected()) return
+    entry.dark = dark
+    entry.refresh()
+  }
+}

@@ -32,6 +32,7 @@ import {
   mailFrameCsp,
 } from './reader-helpers'
 import {
+  MailBodyThemeRefresh,
   applyTheme,
   loadThemeSetting,
   saveThemeSetting,
@@ -1300,18 +1301,25 @@ let themeSetting: ThemeSetting = loadThemeSetting(localStorage)
 const systemDark = () =>
   window.matchMedia('(prefers-color-scheme: dark)').matches
 const isDarkTheme = () => document.documentElement.dataset.theme === 'dark'
+// The open mail frame bakes its dark style/flag in at render time;
+// rebuild just that frame on an effective theme change. No route
+// re-render, so composer state and reader scroll stay put.
+const mailBodyTheme = new MailBodyThemeRefresh()
+const applyThemeLive = (setting: ThemeSetting) => {
+  const resolved = applyTheme(document, setting, systemDark())
+  mailBodyTheme.themeChanged(resolved === 'dark')
+}
 const setThemeSetting = (setting: ThemeSetting) => {
   themeSetting = setting
   saveThemeSetting(localStorage, setting)
-  applyTheme(document, setting, systemDark())
+  applyThemeLive(setting)
 }
 const initTheme = () => {
   applyTheme(document, themeSetting, systemDark())
   window
     .matchMedia('(prefers-color-scheme: dark)')
     .addEventListener('change', () => {
-      if (themeSetting === 'system')
-        applyTheme(document, themeSetting, systemDark())
+      if (themeSetting === 'system') applyThemeLive(themeSetting)
     })
 }
 const setLoadRemoteImages = (on: boolean) =>
@@ -1416,10 +1424,40 @@ async function messageBody(
     f.setAttribute('referrerpolicy', 'no-referrer')
     return f
   }
-  const remoteByDefault = loadRemoteImages()
+  let remoteAllowed = loadRemoteImages()
   let body: HTMLElement =
-    (await srcFrame(remoteByDefault)) ?? frame(remoteByDefault)
-  if (remoteByDefault || !REMOTE_IMG.test(m.html_body)) return [body]
+    (await srcFrame(remoteAllowed)) ?? frame(remoteAllowed)
+  // Theme refresh rebuilds only this frame, keeping the current
+  // remote-image choice (a Load-images-once stays loaded) and the
+  // reader scroll position. Generation guards a slow mint against a
+  // newer refresh or a Load-images click landing first.
+  let generation = 0
+  const refreshForTheme = async () => {
+    const gen = ++generation
+    const scroller = body.closest('.reader')
+    const scrollTop = scroller?.scrollTop
+    const scrollY = window.scrollY
+    const next = (await srcFrame(remoteAllowed)) ?? frame(remoteAllowed)
+    if (gen !== generation || !body.isConnected) return
+    if (body.style.height) next.style.height = body.style.height
+    const restoreScroll = () => {
+      if (scroller && scrollTop !== undefined)
+        scroller.scrollTop = scrollTop
+      if (window.scrollY !== scrollY) window.scrollTo(0, scrollY)
+    }
+    const prevOnload = next.onload
+    next.onload = (event) => {
+      prevOnload?.call(next, event)
+      restoreScroll()
+    }
+    body.replaceWith(next)
+    body = next
+    restoreScroll()
+  }
+  mailBodyTheme.register(isDarkTheme(), refreshForTheme, () =>
+    body.isConnected,
+  )
+  if (remoteAllowed || !REMOTE_IMG.test(m.html_body)) return [body]
   const load = btn('btn btn-secondary btn-sm', 'Load images once')
   const bar = h(
     'div',
@@ -1434,6 +1472,8 @@ async function messageBody(
     load,
   )
   load.onclick = async () => {
+    remoteAllowed = true
+    generation++
     const next = (await srcFrame(true)) ?? frame(true)
     body.replaceWith(next)
     body = next

@@ -100,8 +100,9 @@
 /* Dark theme: same warm ink identity, primitives flipped so every
    semantic alias and plate pairing follows. Accent lightens so it
    reads as text on dark; on-accent is the dark bg color, which
-   clears 4.5:1 on the accent button. Mail bodies stay light inside
-   their frame: sender colors assume a light canvas. */
+   clears 4.5:1 on the accent button. Mail bodies go dark too,
+   Gmail-style: mailDarkStyle forces a dark surface inside the frame
+   (reader-helpers.ts, mirrored in the separate-origin backend). */
 :root[data-theme='dark'] {
   color-scheme: dark;
   --iris-vermilion: #d84f45;

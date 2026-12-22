@@ -1,6 +1,7 @@
 import { describe, expect, it } from 'vitest'
 import css from './styles.css?raw'
 import {
+  MailBodyThemeRefresh,
   applyTheme,
   loadThemeSetting,
   parseThemeSetting,
@@ -64,6 +65,56 @@ describe('theme setting', () => {
     ).toBe('dark')
     expect(applyTheme(document, 'light', true)).toBe('light')
     expect(document.documentElement.dataset.theme).toBe('light')
+  })
+})
+
+describe('open mail body theme refresh', () => {
+  it('refreshes only on an effective change while connected', () => {
+    const registry = new MailBodyThemeRefresh()
+    let refreshes = 0
+    let connected = true
+    registry.register(
+      false,
+      () => refreshes++,
+      () => connected,
+    )
+    registry.themeChanged(false)
+    expect(refreshes).toBe(0)
+    registry.themeChanged(true)
+    expect(refreshes).toBe(1)
+    registry.themeChanged(true)
+    expect(refreshes).toBe(1)
+    connected = false
+    registry.themeChanged(false)
+    expect(refreshes).toBe(1)
+    // The skipped change is not recorded: reconnecting the same
+    // body and re-reporting the theme still refreshes it.
+    connected = true
+    registry.themeChanged(false)
+    expect(refreshes).toBe(2)
+  })
+
+  it('a new registration replaces the old, cleanup only clears its own', () => {
+    const registry = new MailBodyThemeRefresh()
+    let first = 0
+    let second = 0
+    const clearFirst = registry.register(
+      false,
+      () => first++,
+      () => true,
+    )
+    const clearSecond = registry.register(
+      false,
+      () => second++,
+      () => true,
+    )
+    clearFirst()
+    registry.themeChanged(true)
+    expect(first).toBe(0)
+    expect(second).toBe(1)
+    clearSecond()
+    registry.themeChanged(false)
+    expect(second).toBe(1)
   })
 })
 
