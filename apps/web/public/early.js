@@ -10,6 +10,20 @@
 // the CSP) this turns it into a stylesheet. A link that already finished
 // loading applies from cache.
 (function () {
+  // Theme before first paint, on every route: stored setting wins,
+  // System follows the OS. Same key and values as src/theme.ts.
+  try {
+    var setting = localStorage.getItem('iris.theme');
+    var dark =
+      setting === 'dark' ||
+      (setting !== 'light' &&
+        window.matchMedia('(prefers-color-scheme: dark)').matches);
+    document.documentElement.dataset.theme = dark ? 'dark' : 'light';
+    var meta = document.querySelector('meta[name="theme-color"]');
+    if (meta) meta.setAttribute('content', dark ? '#171310' : '#B83232');
+    var scheme = document.querySelector('meta[name="color-scheme"]');
+    if (scheme) scheme.setAttribute('content', dark ? 'dark' : 'light');
+  } catch { /* storage or matchMedia unavailable; app applies theme */ }
   var h = location.hash;
   if (h && h !== '#/' && h !== '#') return;
   var get = function (u) {

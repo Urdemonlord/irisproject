@@ -1,6 +1,7 @@
 import { describe, expect, it, vi } from 'vitest'
 import {
   MessageGoneRegistry,
+  mailDarkStyle,
   mailFrameCsp,
   mailFrameImgSrc,
 } from './reader-helpers'
@@ -130,5 +131,21 @@ describe('gone listener registry (review 27)', () => {
     reg.register('/m/2', reader(), () => {})
     reg.clearAll()
     expect(reg.size).toBe(0)
+  })
+})
+
+describe('mail dark style', () => {
+  it('injects nothing in light theme', () => {
+    expect(mailDarkStyle(false)).toBe('')
+  })
+  it('forces dark surface and light text in dark theme', () => {
+    const css = mailDarkStyle(true)
+    expect(css).toContain('background:#171310!important')
+    expect(css).toContain('color:#f2ede4!important')
+    expect(css).toContain('background-color:transparent!important')
+    expect(css).toContain('a,a *{color:#e8786d!important}')
+    // Images are never inverted or filtered.
+    expect(css).not.toContain('img')
+    expect(css).not.toContain('filter')
   })
 })

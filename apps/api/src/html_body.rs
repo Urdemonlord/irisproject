@@ -36,6 +36,13 @@ pub fn mail_body_csp(allow_remote: bool) -> String {
     )
 }
 
+/// Dark stylesheet prepended to a stored body minted with the dark
+/// flag, Gmail-style: dark surface and light text forced over sender
+/// light backgrounds, container backgrounds transparent, link
+/// backgrounds kept so brand buttons survive, images untouched.
+/// Keep in step with mailDarkStyle in apps/web/src/reader-helpers.ts.
+pub const DARK_MAIL_STYLE: &str = "<style>html,body{background:#171310!important;color:#f2ede4!important}body,table,tbody,thead,tfoot,tr,td,th,div,p,section,article,header,footer,main,center,ul,ol,li,span{border-color:#3a332b!important}table,tbody,thead,tfoot,tr,td,th,div,p,section,article,header,footer,main,center{background-color:transparent!important}*{color:#f2ede4!important}a,a *{color:#e8786d!important}blockquote{border-left:3px solid #3a332b!important;color:#bdb4a5!important}pre,code{background:#100d0a!important}hr{border-color:#3a332b!important}</style>";
+
 /// Absolute render URL on the content origin for one stored body.
 /// Callers must pass already-validated ids (mailbox from the DB lookup,
 /// message through `valid_message_id`); this only interpolates them.
@@ -54,6 +61,7 @@ struct PendingBody {
     mailbox_id: String,
     message_id: String,
     allow_remote: bool,
+    dark: bool,
     html: String,
     expires: Instant,
 }
@@ -82,6 +90,7 @@ impl HtmlBodyStore {
         mailbox_id: &str,
         message_id: &str,
         allow_remote: bool,
+        dark: bool,
         html: String,
     ) -> Option<String> {
         let mut map = self.inner.lock().expect("html-body store lock");
@@ -96,6 +105,7 @@ impl HtmlBodyStore {
                 mailbox_id: mailbox_id.to_string(),
                 message_id: message_id.to_string(),
                 allow_remote,
+                dark,
                 html,
                 expires: Instant::now() + Duration::from_secs(HTML_BODY_TOKEN_TTL_SECS),
             },
@@ -105,8 +115,14 @@ impl HtmlBodyStore {
 
     /// Claim a stored body once. The token is deleted whether or not the
     /// ids match, so a wrong guess cannot be retried against another
-    /// message. Returns the HTML and its allow-remote flag.
-    pub fn claim(&self, token: &str, mailbox_id: &str, message_id: &str) -> Option<(String, bool)> {
+    /// message. Returns the HTML, its allow-remote flag, and its
+    /// dark-theme flag.
+    pub fn claim(
+        &self,
+        token: &str,
+        mailbox_id: &str,
+        message_id: &str,
+    ) -> Option<(String, bool, bool)> {
         let mut map = self.inner.lock().expect("html-body store lock");
         let body = map.remove(token)?;
         if body.expires <= Instant::now() {
@@ -115,7 +131,7 @@ impl HtmlBodyStore {
         if body.mailbox_id != mailbox_id || body.message_id != message_id {
             return None;
         }
-        Some((body.html, body.allow_remote))
+        Some((body.html, body.allow_remote, body.dark))
     }
 
     #[cfg(test)]
@@ -138,11 +154,11 @@ mod tests {
     fn mint_then_claim_once() {
         let store = HtmlBodyStore::new();
         let token = store
-            .mint("mb1", "msg1", false, "<p>hi</p>".into())
+            .mint("mb1", "msg1", false, true, "<p>hi</p>".into())
             .unwrap();
         assert_eq!(
             store.claim(&token, "mb1", "msg1"),
-            Some(("<p>hi</p>".to_string(), false))
+            Some(("<p>hi</p>".to_string(), false, true))
         );
         assert_eq!(store.claim(&token, "mb1", "msg1"), None);
     }
@@ -150,10 +166,10 @@ mod tests {
     #[test]
     fn claim_rejects_wrong_message_and_wrong_mailbox() {
         let store = HtmlBodyStore::new();
-        let token = store.mint("mb1", "msg1", true, "x".into()).unwrap();
+        let token = store.mint("mb1", "msg1", true, false, "x".into()).unwrap();
         assert_eq!(store.claim(&token, "mb1", "msg2"), None);
         assert_eq!(store.len(), 0, "a wrong claim still burns the token");
-        let token = store.mint("mb1", "msg1", true, "x".into()).unwrap();
+        let token = store.mint("mb1", "msg1", true, false, "x".into()).unwrap();
         assert_eq!(store.claim(&token, "mb2", "msg1"), None);
     }
 
