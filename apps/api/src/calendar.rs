@@ -809,7 +809,6 @@ fn dst_transition(tz: &str, dt: chrono::NaiveDateTime) -> Option<&'static str> {
             | "Europe/Vilnius"
             | "Europe/Zaporozhye"
             | "Asia/Nicosia"
-            | "Asia/Famagusta"
             | "EET"
     );
     let eu_central = !uk
@@ -1843,6 +1842,15 @@ mod tests {
             b.start = format!("{date}T02:30:00");
             b.end = format!("{date}T03:30:00");
             assert!(validate(b).is_ok(), "Simferopol {date}");
+        }
+        // Famagusta is permanent UTC+3 since 2016, no DST:
+        // 03:xx on EU transition Sundays is a valid wall time.
+        for date in ["2026-03-29", "2026-10-25"] {
+            let mut b = body();
+            b.timezone = "Asia/Famagusta".into();
+            b.start = format!("{date}T03:30:00");
+            b.end = format!("{date}T04:30:00");
+            assert!(validate(b).is_ok(), "Famagusta {date}");
         }
         // Indianapolis/Louisville follow US rules.
         for tz in [
