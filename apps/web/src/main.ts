@@ -1,10 +1,12 @@
 import { SITE, footerLinks, initSite, setPage } from './site'
 import { rewriteRemoteImages } from './remote-images'
 import {
+  QUEUE_RETRY_MAX_MS,
   cacheDelete,
   cacheGet,
   cachePut,
   canReplayItem,
+  earliestActionableRetryAt,
   isCacheablePath,
   isOwnedBy,
   isParked,
@@ -18,7 +20,9 @@ import {
   queueRemove,
   queueUnpark,
   queueUpdate,
+  replayRetryDelayMs,
   runQueueReplay,
+  sameAccountEmail,
   shouldEvictCachedResponse,
   wipeOfflineCache,
 } from './offline-cache'
@@ -264,6 +268,13 @@ async function updateOfflineBanner() {
   const mine = email
     ? (await queueAll()).filter((i) => isOwnedBy(i, email))
     : []
+  // The account changed while the queue was read: this banner
+  // would show the old account's counts and actions in the new
+  // session. Render again for whoever is signed in now.
+  if (!sameAccountEmail(account?.email, email)) {
+    void updateOfflineBanner()
+    return
+  }
   const parked = mine.filter(isParked).length
   const waiting = mine.length - parked
   const offline = !navigator.onLine
@@ -303,8 +314,24 @@ async function updateOfflineBanner() {
           type: 'button',
           className: 'offline-banner-btn',
           onclick: async () => {
-            await queueUnpark(email)
+            // The banner can outlive the session that rendered
+            // it. Never unpark the old account's items from a
+            // new session; render the current account's banner.
+            if (!sameAccountEmail(account?.email, email)) {
+              void updateOfflineBanner()
+              return
+            }
+            try {
+              await queueUnpark(email)
+            } catch {
+              if (sameAccountEmail(account?.email, email))
+                toast(
+                  'Blocked offline actions could not be updated in local storage. They are still blocked below.',
+                )
+            }
             void updateOfflineBanner()
+            // During a replay this queues a follow-up run, so
+            // items unparked now still sync in this session.
             void replayQueue()
           },
         },
@@ -316,20 +343,39 @@ async function updateOfflineBanner() {
           type: 'button',
           className: 'offline-banner-btn',
           onclick: async () => {
+            if (!sameAccountEmail(account?.email, email)) {
+              void updateOfflineBanner()
+              return
+            }
             const ok = await confirmDialog(
               'Drop blocked actions?',
               `${parked} blocked offline action${parked > 1 ? 's' : ''} will be discarded and will not sync. This cannot be undone.`,
               'Drop blocked',
             )
             if (!ok) return
-            const dropped = await queueDropParked(email)
-            if (dropped)
-              toast(
-                `${dropped} blocked offline action${dropped > 1 ? 's' : ''} dropped.`,
-              )
+            // The account can change while the confirm is open.
+            // Dropping now would discard the old account's items
+            // from the new session, so recheck before executing.
+            if (!sameAccountEmail(account?.email, email)) {
+              void updateOfflineBanner()
+              return
+            }
+            try {
+              const dropped = await queueDropParked(email)
+              if (dropped && sameAccountEmail(account?.email, email))
+                toast(
+                  `${dropped} blocked offline action${dropped > 1 ? 's' : ''} dropped.`,
+                )
+            } catch {
+              if (sameAccountEmail(account?.email, email))
+                toast(
+                  'Blocked offline actions could not be dropped from local storage. They are still blocked below.',
+                )
+            }
             void updateOfflineBanner()
             // Dropping can unblock later actions held behind a
-            // parked item with the same ordering key.
+            // parked item with the same ordering key. During a
+            // replay this queues a follow-up run.
             void replayQueue()
           },
         },
@@ -341,19 +387,33 @@ async function updateOfflineBanner() {
 }
 
 let replaying = false
+// A replay asked for during a run (banner Retry or Drop, the
+// online event) is queued here and runs right after, instead of
+// being dropped: the current run works from a snapshot taken
+// before those items were unparked or unblocked.
+let replayRerun: { forceNetworkRetry: boolean } | null = null
 let replayTimer: number | undefined
 function scheduleReplayRetry(at: number | null) {
   window.clearTimeout(replayTimer)
   replayTimer = undefined
   if (at == null) return
+  // Minimum delay: a past-due actionable item retries after the
+  // base backoff, never in a 0ms timer loop.
   replayTimer = window.setTimeout(
     () => void replayQueue(),
-    Math.max(0, at - Date.now()),
+    replayRetryDelayMs(at),
   )
 }
 
 async function replayQueue(opts: { forceNetworkRetry?: boolean } = {}) {
-  if (replaying || !navigator.onLine) return
+  if (replaying) {
+    replayRerun = {
+      forceNetworkRetry:
+        (replayRerun?.forceNetworkRetry ?? false) || !!opts.forceNetworkRetry,
+    }
+    return
+  }
+  if (!navigator.onLine) return
   // Never replay before auth is known or on a public route: the
   // session cookie alone does not prove these items belong to the
   // account now signed in. ensureAccount() re-triggers replay once
@@ -450,19 +510,39 @@ async function replayQueue(opts: { forceNetworkRetry?: boolean } = {}) {
         )
     }
     // Transient failures retry on a timer, not only on the next
-    // online event or sign-in.
-    const nextRetry = (await queueAll())
-      .filter((i) => isOwnedBy(i, email) && i.nextRetryAt != null)
-      .reduce<number | null>(
-        (min, i) =>
-          min == null || i.nextRetryAt! < min ? i.nextRetryAt! : min,
-        null,
+    // online event or sign-in. Only an actionable item schedules
+    // one: a past-due item held behind a parked item cannot run,
+    // and timing it would spin. An auth stop or an account change
+    // waits for sign-in to re-trigger replay instead of polling.
+    if (
+      summary.stopped !== 'auth' &&
+      !summary.aborted &&
+      sameAccountEmail(account?.email, email)
+    ) {
+      const remaining = (await queueAll()).filter((i) =>
+        canReplayItem(i, email, location.hash),
       )
-    scheduleReplayRetry(nextRetry)
+      scheduleReplayRetry(earliestActionableRetryAt(remaining))
+    } else scheduleReplayRetry(null)
+  } catch {
+    // Persisting a replay outcome failed (queueUpdate or
+    // queueRemove now propagate storage errors). Surface it and
+    // retry at the maximum backoff: the item is still queued in
+    // its old state, and a short timer would replay and fail to
+    // persist in a loop, toasting every pass.
+    notes.push(
+      'offline actions could not be updated in local storage and will retry later',
+    )
+    scheduleReplayRetry(Date.now() + QUEUE_RETRY_MAX_MS)
   } finally {
     replaying = false
     void updateOfflineBanner()
     if (notes.length) toast(notes.join('. ') + '.')
+  }
+  if (replayRerun) {
+    const rerun = replayRerun
+    replayRerun = null
+    void replayQueue(rerun)
   }
 }
 

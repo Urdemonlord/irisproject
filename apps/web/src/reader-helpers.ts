@@ -1,5 +1,6 @@
 // Pure helpers for the message reader: the srcdoc frame CSP and
 // the registry that tells a reader its cache-first message is gone.
+import { IMG_PROXY_PATH } from './remote-images'
 
 // The frame's only same-origin images are the inline cid: parts of
 // the message being read, rewritten to that message's attachment
@@ -31,7 +32,7 @@ export function mailFrameImgSrc(
   )
     parts.push(`${origin}${attachmentBase}/attachments/`)
   if (allowRemote && ORIGIN.test(origin))
-    parts.push(`${origin}/api/v1/img-proxy`)
+    parts.push(`${origin}${IMG_PROXY_PATH}`)
   return parts.join(' ')
 }
 

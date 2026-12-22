@@ -9,6 +9,7 @@ import {
   cacheGet,
   cachePut,
   canReplayItem,
+  earliestActionableRetryAt,
   isCacheablePath,
   isDueForReplay,
   isParked,
@@ -26,9 +27,11 @@ import {
   queueUnpark,
   queueUpdate,
   replayDecision,
+  replayRetryDelayMs,
   retryAfterMs,
   retryDelayMs,
   runQueueReplay,
+  sameAccountEmail,
   shouldEvictCachedResponse,
   wipeOfflineCache,
   type QueuedMutation,
@@ -595,5 +598,152 @@ describe('parked and retrying queue items (review 17)', () => {
     expect(await queueDropParked('a@example.com', b)).toBe(1)
     all = await queueAll(b)
     expect(all.map((q) => q.id)).toEqual([2, 3])
+  })
+})
+
+describe('retry timer, banner account, storage errors (trust fix)', () => {
+  const item = (over: Partial<QueuedMutation> = {}): QueuedMutation => ({
+    id: 1,
+    method: 'POST',
+    path: '/api/v1/mailboxes/m1/messages/a/move',
+    body: '{}',
+    at: 1000,
+    owner: 'a@example.com',
+    ...over,
+  })
+  const parked = (over: Partial<QueuedMutation> = {}) =>
+    item({ attempts: 1, blockedStatus: 409, nextRetryAt: null, ...over })
+
+  it('timer delay never drops below the base backoff', () => {
+    expect(replayRetryDelayMs(1000, 5000)).toBe(5_000)
+    expect(replayRetryDelayMs(5000, 5000)).toBe(5_000)
+    expect(replayRetryDelayMs(6000, 5000)).toBe(5_000)
+    expect(replayRetryDelayMs(65_000, 5000)).toBe(60_000)
+  })
+
+  it('a past-due item behind a parked item schedules no timer', () => {
+    const behind = item({
+      id: 2,
+      path: '/api/v1/mailboxes/m1/messages/a/star',
+      attempts: 1,
+      blockedStatus: 500,
+      nextRetryAt: 2000,
+    })
+    // Parked alone, and parked holding a past-due item: neither
+    // can run, so no timer may fire for them.
+    expect(earliestActionableRetryAt([parked()], 5000)).toBeNull()
+    expect(earliestActionableRetryAt([parked(), behind], 5000)).toBeNull()
+    // Queue order decides, not input order.
+    expect(earliestActionableRetryAt([behind, parked()], 5000)).toBeNull()
+  })
+
+  it('a past-due item behind a waiting item waits for the blocker', () => {
+    const waiting = item({
+      attempts: 1,
+      blockedStatus: 500,
+      nextRetryAt: 999_999,
+    })
+    const behind = item({
+      id: 2,
+      path: '/api/v1/mailboxes/m1/messages/a/star',
+      attempts: 1,
+      blockedStatus: 500,
+      nextRetryAt: 2000,
+    })
+    expect(earliestActionableRetryAt([waiting, behind], 5000)).toBe(999_999)
+  })
+
+  it('independent waiting and due items are actionable', () => {
+    const waiting = item({
+      id: 2,
+      path: '/api/v1/mailboxes/m1/messages/b/star',
+      attempts: 1,
+      blockedStatus: 500,
+      nextRetryAt: 60_000,
+    })
+    expect(earliestActionableRetryAt([parked(), waiting], 5000)).toBe(60_000)
+    // Due and not held: actionable now, delay clamped by caller.
+    const due = item({ id: 3, path: '/api/v1/mailboxes/m1/messages/b/star' })
+    expect(earliestActionableRetryAt([parked(), due], 5000)).toBe(5000)
+    const pastDue = item({
+      id: 4,
+      path: '/api/v1/mailboxes/m1/messages/b/star',
+      attempts: 1,
+      blockedStatus: 500,
+      nextRetryAt: 2000,
+    })
+    expect(earliestActionableRetryAt([pastDue], 5000)).toBe(2000)
+    expect(earliestActionableRetryAt([], 5000)).toBeNull()
+  })
+
+  it('sameAccountEmail gates banner actions to the same session', () => {
+    expect(sameAccountEmail('a@example.com', 'A@Example.com')).toBe(true)
+    expect(sameAccountEmail(' a@example.com ', 'a@example.com')).toBe(true)
+    expect(sameAccountEmail('b@example.com', 'a@example.com')).toBe(false)
+    expect(sameAccountEmail(null, 'a@example.com')).toBe(false)
+    expect(sameAccountEmail(undefined, 'a@example.com')).toBe(false)
+    expect(sameAccountEmail(null, undefined)).toBe(true)
+  })
+
+  it('queueUpdate and queueRemove propagate storage errors', async () => {
+    const b = memoryBackend()
+    b.queue.put = async () => {
+      throw new Error('idb put failed')
+    }
+    await expect(queueUpdate(item(), b)).rejects.toThrow('idb put failed')
+    b.queue.delete = async () => {
+      throw new Error('idb delete failed')
+    }
+    await expect(queueRemove(1, b)).rejects.toThrow('idb delete failed')
+  })
+
+  it('banner unpark and drop propagate storage errors', async () => {
+    const b = memoryBackend()
+    await queueUpdate(parked(), b)
+    b.queue.put = async () => {
+      throw new Error('idb put failed')
+    }
+    await expect(queueUnpark('a@example.com', b)).rejects.toThrow(
+      'idb put failed',
+    )
+    b.queue.delete = async () => {
+      throw new Error('idb delete failed')
+    }
+    await expect(queueDropParked('a@example.com', b)).rejects.toThrow(
+      'idb delete failed',
+    )
+    // Nothing was silently unparked or dropped.
+    const all = await queueAll(b)
+    expect(all).toHaveLength(1)
+    expect(isParked(all[0])).toBe(true)
+  })
+
+  it('replay propagates a failed outcome write instead of hiding it', async () => {
+    await expect(
+      runQueueReplay(
+        [item()],
+        async () => ({ status: 409 }),
+        {
+          remove: async () => {},
+          update: async () => {
+            throw new Error('idb put failed')
+          },
+        },
+        { now: 5000 },
+      ),
+    ).rejects.toThrow('idb put failed')
+    await expect(
+      runQueueReplay(
+        [item()],
+        async () => ({ status: 200 }),
+        {
+          remove: async () => {
+            throw new Error('idb delete failed')
+          },
+          update: async () => {},
+        },
+        { now: 5000 },
+      ),
+    ).rejects.toThrow('idb delete failed')
   })
 })

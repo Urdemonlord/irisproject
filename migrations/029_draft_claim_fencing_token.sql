@@ -1,0 +1,15 @@
+-- Draft claim fencing token (review finding: draft claim
+-- takeover had no fencing).
+--
+-- A draft-create claim left unfilled for two minutes may be
+-- taken over, but the old owner can still be running: its
+-- mail-server save may finish after the takeover, and its
+-- fill or release then landed on the new owner's claim
+-- (wrong draft id replayed, or the live claim deleted).
+-- `claim_token` is minted per claim and per takeover;
+-- fill and release only apply WHERE the token matches, so a
+-- stale owner cannot touch a claim it no longer holds.
+-- Rows written before this migration have a NULL token:
+-- filled rows still replay, and an unfilled row gains a
+-- token when it is taken over.
+ALTER TABLE compose_draft_keys ADD COLUMN claim_token TEXT;

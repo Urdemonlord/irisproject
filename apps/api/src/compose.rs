@@ -112,7 +112,7 @@ pub(crate) async fn set_seen(
     Ok(StatusCode::NO_CONTENT.into_response())
 }
 
-/// Permanent delete — only for messages already in Trash, or drafts.
+/// Permanent delete, only for messages already in Trash, or drafts.
 pub(crate) async fn delete_message(
     State(s): S,
     Extension(u): Extension<CurrentUser>,
@@ -404,8 +404,11 @@ pub(crate) async fn record_send_key(
 /// What claiming a draft-create key found (finding 28).
 pub(crate) enum DraftClaim {
     /// This request owns the key and must create the draft,
-    /// then fill (or release) the claim.
-    Claimed,
+    /// then fill (or release) the claim. The token fences
+    /// those writes: if the claim is taken over while this
+    /// request is still saving, its fill and release no
+    /// longer match and cannot touch the new owner's claim.
+    Claimed(String),
     /// A previous create with this key and payload finished;
     /// answer its draft id without creating a duplicate.
     Replay(String),
@@ -423,7 +426,10 @@ pub(crate) enum DraftClaim {
 /// and fill, or before either) may be taken over: that narrow
 /// crash window can still duplicate, which no client key can
 /// prevent without mail-server idempotency, but a merely lost
-/// response cannot.
+/// response cannot. Each claim and takeover mints a fencing
+/// token (migration 029); fill and release check it, so a
+/// slow old owner that finishes after a takeover cannot
+/// fill or delete the new owner's claim.
 #[allow(clippy::too_many_arguments)]
 pub(crate) async fn claim_draft_key(
     pool: &sqlx::SqlitePool,
@@ -436,10 +442,18 @@ pub(crate) async fn claim_draft_key(
     takeover_before: &str,
 ) -> Result<DraftClaim, ApiError> {
     let mut tx = pool.begin_with("BEGIN IMMEDIATE").await?;
-    sqlx::query("DELETE FROM compose_draft_keys WHERE created_at < ?")
-        .bind(prune_before)
-        .execute(&mut *tx)
-        .await?;
+    // Prune by creation age, but never an unfilled claim that
+    // was recently claimed or taken over: its created_at can
+    // be old while a save is in flight right now, and
+    // deleting it would let a second claim in beside it.
+    sqlx::query(
+        "DELETE FROM compose_draft_keys WHERE created_at < ? \
+         AND (draft_id IS NOT NULL OR updated_at < ?)",
+    )
+    .bind(prune_before)
+    .bind(prune_before)
+    .execute(&mut *tx)
+    .await?;
     let prior: Option<(String, Option<String>, String, String)> = sqlx::query_as(
         "SELECT mailbox_id, draft_id, payload_hash, updated_at FROM compose_draft_keys \
          WHERE user_id = ? AND idempotency_key = ?",
@@ -448,13 +462,14 @@ pub(crate) async fn claim_draft_key(
     .bind(key)
     .fetch_optional(&mut *tx)
     .await?;
+    let claim_token = uuid::Uuid::new_v4().to_string();
     let claim = match prior {
         None => {
             sqlx::query(
                 "INSERT INTO compose_draft_keys \
                  (user_id, idempotency_key, mailbox_id, draft_id, payload_hash, \
-                  created_at, updated_at) \
-                 VALUES (?, ?, ?, NULL, ?, ?, ?)",
+                  created_at, updated_at, claim_token) \
+                 VALUES (?, ?, ?, NULL, ?, ?, ?, ?)",
             )
             .bind(user_id)
             .bind(key)
@@ -462,9 +477,10 @@ pub(crate) async fn claim_draft_key(
             .bind(hash)
             .bind(now)
             .bind(now)
+            .bind(&claim_token)
             .execute(&mut *tx)
             .await?;
-            DraftClaim::Claimed
+            DraftClaim::Claimed(claim_token)
         }
         Some((stored_mailbox, _, stored_hash, _))
             if stored_mailbox != mailbox_id || stored_hash != hash =>
@@ -477,20 +493,24 @@ pub(crate) async fn claim_draft_key(
             DraftClaim::InProgress
         }
         Some((_, None, _, updated_at)) => {
-            // Stale unfilled claim: take it over atomically.
+            // Stale unfilled claim: take it over atomically
+            // and rotate the fencing token, so the old owner's
+            // late fill or release stops matching here.
             let taken = sqlx::query(
-                "UPDATE compose_draft_keys SET updated_at = ? \
+                "UPDATE compose_draft_keys \
+                 SET updated_at = ?, claim_token = ? \
                  WHERE user_id = ? AND idempotency_key = ? \
                    AND draft_id IS NULL AND updated_at = ?",
             )
             .bind(now)
+            .bind(&claim_token)
             .bind(user_id)
             .bind(key)
             .bind(&updated_at)
             .execute(&mut *tx)
             .await?;
             if taken.rows_affected() == 1 {
-                DraftClaim::Claimed
+                DraftClaim::Claimed(claim_token)
             } else {
                 DraftClaim::InProgress
             }
@@ -500,45 +520,57 @@ pub(crate) async fn claim_draft_key(
     Ok(claim)
 }
 
-/// Store the created draft id on its claim. `false` when the
-/// claim vanished (pruned/taken over): the draft exists, a
-/// replay may duplicate it, and the caller logs that.
+/// Store the created draft id on its claim, fenced by the
+/// claim token. `false` when the claim vanished or was taken
+/// over (the token no longer matches): the draft exists, a
+/// replay answers the new owner's draft instead, and the
+/// caller logs that. A stale owner can never overwrite the
+/// new claim with its own draft id.
 pub(crate) async fn fill_draft_key(
     pool: &sqlx::SqlitePool,
     user_id: &str,
     key: &str,
+    claim_token: &str,
     draft_id: &str,
     now: &str,
 ) -> Result<bool, ApiError> {
     let done = sqlx::query(
         "UPDATE compose_draft_keys SET draft_id = ?, updated_at = ? \
-         WHERE user_id = ? AND idempotency_key = ? AND draft_id IS NULL",
+         WHERE user_id = ? AND idempotency_key = ? \
+           AND draft_id IS NULL AND claim_token = ?",
     )
     .bind(draft_id)
     .bind(now)
     .bind(user_id)
     .bind(key)
+    .bind(claim_token)
     .execute(pool)
     .await?;
     Ok(done.rows_affected() == 1)
 }
 
 /// Release an unfilled claim after a failed draft save, so an
-/// immediate retry with the same key can proceed.
+/// immediate retry with the same key can proceed. Fenced by
+/// the claim token: a stale owner whose save failed late
+/// cannot delete the new owner's live claim. `false` when
+/// the claim was no longer this owner's to release.
 pub(crate) async fn release_draft_key(
     pool: &sqlx::SqlitePool,
     user_id: &str,
     key: &str,
-) -> Result<(), ApiError> {
-    sqlx::query(
+    claim_token: &str,
+) -> Result<bool, ApiError> {
+    let done = sqlx::query(
         "DELETE FROM compose_draft_keys \
-         WHERE user_id = ? AND idempotency_key = ? AND draft_id IS NULL",
+         WHERE user_id = ? AND idempotency_key = ? \
+           AND draft_id IS NULL AND claim_token = ?",
     )
     .bind(user_id)
     .bind(key)
+    .bind(claim_token)
     .execute(pool)
     .await?;
-    Ok(())
+    Ok(done.rows_affected() == 1)
 }
 
 pub(crate) async fn save_draft(
@@ -559,6 +591,7 @@ pub(crate) async fn save_draft(
         None => None,
     };
     let (c, replace) = build(&mb.email, b)?;
+    let mut claim_token: Option<String> = None;
     if let (Some(key), Some(hash)) = (&key, &hash) {
         let now = chrono::Utc::now();
         match claim_draft_key(
@@ -573,7 +606,7 @@ pub(crate) async fn save_draft(
         )
         .await?
         {
-            DraftClaim::Claimed => {}
+            DraftClaim::Claimed(token) => claim_token = Some(token),
             DraftClaim::Replay(id) => {
                 return Ok(Json(json!({ "id": id })).into_response());
             }
@@ -595,19 +628,20 @@ pub(crate) async fn save_draft(
     let id = match saved {
         Ok(id) => id,
         Err(e) => {
-            if let Some(key) = &key {
-                if let Err(e) = release_draft_key(&s.pool, &u.user_id, key).await {
+            if let (Some(key), Some(token)) = (&key, &claim_token) {
+                if let Err(e) = release_draft_key(&s.pool, &u.user_id, key, token).await {
                     tracing::warn!("draft idempotency claim release failed: {}", e.1);
                 }
             }
             return Err(e.into());
         }
     };
-    if let Some(key) = &key {
+    if let (Some(key), Some(token)) = (&key, &claim_token) {
         match fill_draft_key(
             &s.pool,
             &u.user_id,
             key,
+            token,
             &id,
             &crate::temp::ts(chrono::Utc::now()),
         )
@@ -616,7 +650,7 @@ pub(crate) async fn save_draft(
             Ok(true) => {}
             Ok(false) => {
                 tracing::warn!(
-                    "draft idempotency claim for draft {id} vanished before fill; a replay may duplicate it"
+                    "draft idempotency claim for draft {id} was taken over before fill; a replay answers the new owner's draft"
                 );
             }
             Err(e) => {
@@ -1022,12 +1056,13 @@ mod tests {
                 .await
             }
         };
-        assert!(matches!(
-            claim("hash-a", "2026-10-01T00:00:00Z", "2026-09-30T23:58:00Z")
-                .await
-                .unwrap(),
-            DraftClaim::Claimed
-        ));
+        let dk1_token = match claim("hash-a", "2026-10-01T00:00:00Z", "2026-09-30T23:58:00Z")
+            .await
+            .unwrap()
+        {
+            DraftClaim::Claimed(token) => token,
+            _ => panic!("first claim must win"),
+        };
         assert!(matches!(
             claim("hash-a", "2026-10-01T00:00:30Z", "2026-09-30T23:58:30Z")
                 .await
@@ -1040,11 +1075,16 @@ mod tests {
             .expect("different payload must conflict");
         assert_eq!(err.0, StatusCode::CONFLICT);
         // Lost response after fill: replay answers the same id.
-        assert!(
-            fill_draft_key(&pool, "u1", "dk1", "draft-1", "2026-10-01T00:01:00Z")
-                .await
-                .unwrap()
-        );
+        assert!(fill_draft_key(
+            &pool,
+            "u1",
+            "dk1",
+            &dk1_token,
+            "draft-1",
+            "2026-10-01T00:01:00Z"
+        )
+        .await
+        .unwrap());
         match claim("hash-a", "2026-10-01T01:00:00Z", "2026-10-01T00:58:00Z")
             .await
             .unwrap()
@@ -1053,7 +1093,9 @@ mod tests {
             _ => panic!("filled claim must replay"),
         }
         // Release never deletes a filled claim.
-        release_draft_key(&pool, "u1", "dk1").await.unwrap();
+        assert!(!release_draft_key(&pool, "u1", "dk1", &dk1_token)
+            .await
+            .unwrap());
         assert!(matches!(
             claim("hash-a", "2026-10-01T02:00:00Z", "2026-10-01T01:58:00Z")
                 .await
@@ -1061,7 +1103,7 @@ mod tests {
             DraftClaim::Replay(_)
         ));
         // Failed save releases the claim for an immediate retry.
-        claim_draft_key(
+        let dk2_token = match claim_draft_key(
             &pool,
             "u1",
             "mb1",
@@ -1072,8 +1114,14 @@ mod tests {
             "2026-09-30T23:58:00Z",
         )
         .await
-        .unwrap();
-        release_draft_key(&pool, "u1", "dk2").await.unwrap();
+        .unwrap()
+        {
+            DraftClaim::Claimed(token) => token,
+            _ => panic!("dk2 claim must win"),
+        };
+        assert!(release_draft_key(&pool, "u1", "dk2", &dk2_token)
+            .await
+            .unwrap());
         assert!(matches!(
             claim_draft_key(
                 &pool,
@@ -1087,7 +1135,7 @@ mod tests {
             )
             .await
             .unwrap(),
-            DraftClaim::Claimed
+            DraftClaim::Claimed(_)
         ));
         // Stale unfilled claim (creator crashed) is taken over.
         assert!(matches!(
@@ -1103,8 +1151,75 @@ mod tests {
             )
             .await
             .unwrap(),
-            DraftClaim::Claimed
+            DraftClaim::Claimed(_)
         ));
+    }
+
+    /// Fencing: a slow owner whose claim was taken over after
+    /// two minutes can neither fill nor release the new
+    /// owner's claim; only the new token settles it.
+    #[tokio::test]
+    async fn draft_claim_takeover_fences_old_owner() {
+        let pool = iris_database::init_pool("sqlite::memory:").await.unwrap();
+        let claim_at = |now: &'static str, takeover: &'static str| {
+            let pool = pool.clone();
+            async move {
+                claim_draft_key(
+                    &pool,
+                    "u1",
+                    "mb1",
+                    "dk-fence",
+                    "hash-a",
+                    now,
+                    "2026-09-24T00:00:00Z",
+                    takeover,
+                )
+                .await
+                .unwrap()
+            }
+        };
+        let old_token = match claim_at("2026-10-01T00:00:00Z", "2026-09-30T23:58:00Z").await {
+            DraftClaim::Claimed(token) => token,
+            _ => panic!("first claim must win"),
+        };
+        // Old owner is still saving at 00:03; the stale claim
+        // is taken over and the token rotates.
+        let new_token = match claim_at("2026-10-01T00:03:00Z", "2026-10-01T00:01:00Z").await {
+            DraftClaim::Claimed(token) => token,
+            _ => panic!("stale claim must be taken over"),
+        };
+        assert_ne!(old_token, new_token);
+        // Old owner finishes late: its fill and release must
+        // not touch the new claim.
+        assert!(!fill_draft_key(
+            &pool,
+            "u1",
+            "dk-fence",
+            &old_token,
+            "draft-old",
+            "2026-10-01T00:03:30Z",
+        )
+        .await
+        .unwrap());
+        assert!(!release_draft_key(&pool, "u1", "dk-fence", &old_token)
+            .await
+            .unwrap());
+        // New owner fills; replay answers its draft, not the
+        // old owner's.
+        assert!(fill_draft_key(
+            &pool,
+            "u1",
+            "dk-fence",
+            &new_token,
+            "draft-new",
+            "2026-10-01T00:04:00Z",
+        )
+        .await
+        .unwrap());
+        match claim_at("2026-10-01T00:05:00Z", "2026-10-01T00:03:00Z").await {
+            DraftClaim::Replay(id) => assert_eq!(id, "draft-new"),
+            _ => panic!("filled claim must replay the new owner's draft"),
+        }
     }
 
     #[test]
