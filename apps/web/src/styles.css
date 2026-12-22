@@ -15,6 +15,12 @@
   --iris-success: #2f6b3b;
   --iris-warning: #8a4a14;
   --iris-danger: #9e2f2f;
+  --iris-danger-hover: #7f2525;
+  --iris-focus-ring: rgb(22 19 15 / 0.12);
+  --iris-danger-ring: rgb(158 47 47 / 0.15);
+  --iris-backdrop: rgb(22 19 15 / 0.45);
+  --iris-on-ink-accent: #f2b8b8;
+  --iris-on-ink-muted: #c9c9c0;
 
   --iris-bg: var(--iris-cream);
   --iris-surface: var(--iris-cream-raised);
@@ -90,6 +96,37 @@
   --iris-dur-base: 180ms;
   --iris-dur-slow: 320ms;
 }
+
+/* Dark theme: same warm ink identity, primitives flipped so every
+   semantic alias and plate pairing follows. Accent lightens so it
+   reads as text on dark; on-accent is the dark bg color, which
+   clears 4.5:1 on the accent button. Mail bodies go dark too,
+   Gmail-style: mailDarkStyle forces a dark surface inside the frame
+   (reader-helpers.ts, mirrored in the separate-origin backend). */
+:root[data-theme='dark'] {
+  color-scheme: dark;
+  --iris-vermilion: #d84f45;
+  --iris-vermilion-hover: #e0655a;
+  --iris-vermilion-wash: #3a2320;
+  --iris-ink: #f2ede4;
+  --iris-ink-raised: #ddd3c2;
+  --iris-graphite: #bdb4a5;
+  --iris-stone: #9a9184;
+  --iris-rule: #3a332b;
+  --iris-cream: #171310;
+  --iris-cream-raised: #221c17;
+  --iris-cream-sunk: #100d0a;
+  --iris-success: #7fb98a;
+  --iris-warning: #e0a35c;
+  --iris-danger: #ef8a80;
+  --iris-danger-hover: #f2a49c;
+  --iris-focus-ring: rgb(242 237 228 / 0.18);
+  --iris-danger-ring: rgb(239 138 128 / 0.2);
+  --iris-backdrop: rgb(0 0 0 / 0.62);
+  --iris-on-ink-accent: #b83232;
+  --iris-on-ink-muted: #5e564a;
+  --iris-texture-paper: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' width='240' height='240'%3E%3Cfilter id='g'%3E%3CfeTurbulence type='fractalNoise' baseFrequency='.85' numOctaves='3' stitchTiles='stitch'/%3E%3CfeColorMatrix values='0 0 0 0 .95 0 0 0 0 .93 0 0 0 0 .89 0 0 0 .55 -.18'/%3E%3C/filter%3E%3Crect width='240' height='240' filter='url(%23g)' opacity='.1'/%3E%3C/svg%3E");
+}
 @media (prefers-reduced-motion: reduce) {
   :root {
     --iris-dur-fast: 0ms;
@@ -105,7 +142,7 @@
   box-sizing: border-box;
 }
 html {
-  color-scheme: light;
+  color-scheme: light dark;
   background: var(--iris-bg);
   color: var(--iris-text);
   font-family: var(--iris-font-ui);
@@ -126,6 +163,13 @@ h2,
 h3,
 p {
   margin: 0;
+}
+::selection {
+  background: var(--iris-vermilion);
+  color: var(--iris-on-accent);
+}
+* {
+  scrollbar-color: var(--iris-stone) var(--iris-surface-sunk);
 }
 img,
 svg {
@@ -506,7 +550,7 @@ button:disabled {
 }
 .topbar-search:focus-within {
   border-color: var(--iris-ink);
-  box-shadow: 0 0 0 3px rgb(22 19 15 / 0.12);
+  box-shadow: 0 0 0 3px var(--iris-focus-ring);
 }
 .topbar-search input {
   flex: 1;
@@ -629,7 +673,7 @@ button.account-chip:hover {
 .mailbox-dialog input:focus {
   outline: none;
   border-color: var(--iris-ink);
-  box-shadow: 0 0 0 3px rgb(22 19 15 / 0.12);
+  box-shadow: 0 0 0 3px var(--iris-focus-ring);
 }
 .mailbox-dialog input[aria-invalid='true'] {
   border-color: var(--iris-danger);
@@ -942,6 +986,28 @@ button.account-chip:hover {
 .thread-expand.is-open .thread-chevron {
   transform: rotate(45deg);
 }
+.theme-seg {
+  display: inline-flex;
+  border: 1px solid var(--iris-border-strong);
+}
+.theme-seg button {
+  min-height: 44px;
+  padding: 0 var(--iris-space-4);
+  background: transparent;
+  border: 0;
+  color: var(--iris-text-secondary);
+  font-family: var(--iris-font-mono);
+  font-size: var(--iris-text-xs);
+  letter-spacing: var(--iris-tracking-label);
+  text-transform: uppercase;
+}
+.theme-seg button + button {
+  border-left: 1px solid var(--iris-border);
+}
+.theme-seg button[aria-pressed='true'] {
+  background: var(--iris-ink);
+  color: var(--iris-on-ink);
+}
 .privacy-toggle {
   display: flex;
   align-items: center;
@@ -1104,12 +1170,18 @@ button.account-chip:hover {
   margin: 0;
   max-width: var(--iris-reading-max);
 }
+/* Mail canvas: light in light theme. In dark theme the frame gets
+   the dark canvas and mailDarkStyle (reader-helpers.ts) forces
+   sender HTML dark, Gmail-style; images are never inverted. */
 .mail-frame {
   min-height: 240px;
   width: 100%;
   display: block;
   border: var(--iris-rule-hair);
   background: #fff;
+}
+:root[data-theme='dark'] .mail-frame {
+  background: #171310;
 }
 /* Separate-origin frame cannot be measured cross-origin, so it
    keeps a tall fixed height instead of the fitted srcdoc height. */
@@ -1186,7 +1258,7 @@ button.account-chip:hover {
   overflow-wrap: anywhere;
   font-family: var(--iris-font-mono);
   font-size: var(--iris-text-sm);
-  background: #fff;
+  background: var(--iris-surface);
   border: var(--iris-rule-hair);
   padding: var(--iris-space-3);
   margin: 0;
@@ -1416,14 +1488,14 @@ button.account-chip:hover {
 .input-wrap input:focus {
   outline: none;
   border-color: var(--iris-ink);
-  box-shadow: 0 0 0 3px rgb(22 19 15 / 0.12);
+  box-shadow: 0 0 0 3px var(--iris-focus-ring);
 }
 .input-wrap input[aria-invalid='true'] {
   border-color: var(--iris-danger);
-  background: #fffbfb;
+  background: var(--iris-vermilion-wash);
 }
 .input-wrap input[aria-invalid='true']:focus {
-  box-shadow: 0 0 0 3px rgb(158 47 47 / 0.15);
+  box-shadow: 0 0 0 3px var(--iris-danger-ring);
 }
 .show-pw {
   position: absolute;
@@ -1489,7 +1561,7 @@ button.account-chip:hover {
   background: var(--iris-danger);
 }
 .pw-meter[data-score='2'] .pw-meter-seg[data-on='true'] {
-  background: #b26a00;
+  background: var(--iris-warning);
 }
 .pw-meter[data-score='3'] .pw-meter-seg[data-on='true'],
 .pw-meter[data-score='4'] .pw-meter-seg[data-on='true'] {
@@ -1893,7 +1965,7 @@ div.form-error:not(:empty) {
   background: linear-gradient(
       90deg,
       var(--iris-cream-sunk) 0%,
-      #f6f6f0 40%,
+      var(--iris-surface) 40%,
       var(--iris-cream-sunk) 80%
     )
     0 0 / 300% 100%;
@@ -2001,7 +2073,7 @@ div.form-error:not(:empty) {
   font-family: var(--iris-font-mono);
   font-size: var(--iris-text-sm);
   line-height: 1.5;
-  background: #fff;
+  background: var(--iris-surface);
   border: var(--iris-rule-hair);
   padding: var(--iris-space-3);
   margin: var(--iris-space-3) 0;
@@ -2444,8 +2516,8 @@ div.form-error:not(:empty) {
   border-color: var(--iris-danger);
 }
 .btn-danger:hover:not(:disabled) {
-  background: #7f2525;
-  border-color: #7f2525;
+  background: var(--iris-danger-hover);
+  border-color: var(--iris-danger-hover);
 }
 
 .reader-toolbar {
@@ -2531,7 +2603,7 @@ div.form-error:not(:empty) {
   background: none;
   border: 0;
   padding: 0;
-  color: #f2b8b8;
+  color: var(--iris-on-ink-accent);
   font-weight: 600;
   font-family: var(--iris-font-mono);
   font-size: var(--iris-text-xs);
@@ -2577,7 +2649,7 @@ dialog.confirm {
   color: var(--iris-text);
 }
 dialog.confirm::backdrop {
-  background: rgb(22 19 15 / 0.45);
+  background: var(--iris-backdrop);
 }
 dialog.confirm h2 {
   font-family: var(--iris-font-display);
@@ -2651,7 +2723,7 @@ dialog.confirm h2 {
   font-size: var(--iris-text-label);
   letter-spacing: var(--iris-tracking-label);
   text-transform: uppercase;
-  color: #c9c9c0;
+  color: var(--iris-on-ink-muted);
 }
 .composer-fields {
   display: flex;
@@ -3009,7 +3081,7 @@ dialog.confirm h2 {
     font-weight: 600;
   }
   .folder-tab[aria-current='page'] .tab-count {
-    color: #f2b8b8;
+    color: var(--iris-on-ink-accent);
   }
   .tab-count:empty {
     display: none;
@@ -3402,7 +3474,7 @@ dialog.confirm h2 {
 .org-select:focus {
   outline: none;
   border-color: var(--iris-ink);
-  box-shadow: 0 0 0 3px rgb(22 19 15 / 0.12);
+  box-shadow: 0 0 0 3px var(--iris-focus-ring);
 }
 .prompt-form input[aria-invalid='true'],
 .org-form input[aria-invalid='true'] {
@@ -3475,7 +3547,7 @@ dialog.confirm h2 {
 .admin-app-form textarea:focus {
   outline: none;
   border-color: var(--iris-ink);
-  box-shadow: 0 0 0 3px rgb(22 19 15 / 0.12);
+  box-shadow: 0 0 0 3px var(--iris-focus-ring);
 }
 .admin-app-form input:disabled {
   opacity: 0.6;
@@ -4122,7 +4194,7 @@ dialog.calendar-dialog {
 .cal-input:focus {
   outline: none;
   border-color: var(--iris-ink);
-  box-shadow: 0 0 0 3px rgb(22 19 15 / 0.12);
+  box-shadow: 0 0 0 3px var(--iris-focus-ring);
 }
 .cal-check {
   display: flex;

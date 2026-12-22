@@ -1862,6 +1862,8 @@ async fn get_message_raw(
 struct HtmlBodyTokenBody {
     #[serde(default)]
     allow_remote: bool,
+    #[serde(default)]
+    dark: bool,
 }
 
 /// Query for claiming a one-time HTML render URL.
@@ -1908,7 +1910,7 @@ async fn mint_html_body_token(
     }
     let token = s
         .html_bodies
-        .mint(&mailbox_id, &message_id, body.allow_remote, html)
+        .mint(&mailbox_id, &message_id, body.allow_remote, body.dark, html)
         .ok_or(ApiError(
             StatusCode::TOO_MANY_REQUESTS,
             "too_many_pending_bodies",
@@ -1933,10 +1935,15 @@ async fn get_html_body(
     if token.is_empty() || !valid_message_id(&message_id) {
         return Err(ApiError(StatusCode::NOT_FOUND, "not_found"));
     }
-    let (html, allow_remote) = s
+    let (html, allow_remote, dark) = s
         .html_bodies
         .claim(token, &mailbox_id, &message_id)
         .ok_or(ApiError(StatusCode::NOT_FOUND, "not_found"))?;
+    let html = if dark {
+        format!("{}{html}", html_body::DARK_MAIL_STYLE)
+    } else {
+        html
+    };
     let csp = html_body::mail_body_csp(allow_remote);
     Ok((
         [

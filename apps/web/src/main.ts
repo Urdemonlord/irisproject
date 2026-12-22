@@ -26,7 +26,18 @@ import {
   shouldEvictCachedResponse,
   wipeOfflineCache,
 } from './offline-cache'
-import { MessageGoneRegistry, mailFrameCsp } from './reader-helpers'
+import {
+  MessageGoneRegistry,
+  mailDarkStyle,
+  mailFrameCsp,
+} from './reader-helpers'
+import {
+  MailBodyThemeRefresh,
+  applyTheme,
+  loadThemeSetting,
+  saveThemeSetting,
+  type ThemeSetting,
+} from './theme'
 import {
   createPasswordToggle,
   passwordLengthState,
@@ -690,18 +701,18 @@ const brand = (sub: string) =>
 // ---------- cat with trackable eyes ----------
 const CAT_BODY = `
   <defs><filter id="ink" x="-5%" y="-5%" width="110%" height="110%"><feTurbulence type="fractalNoise" baseFrequency=".045" numOctaves="2" seed="7" result="n"/><feDisplacementMap in="SourceGraphic" in2="n" scale="3.2" xChannelSelector="R" yChannelSelector="G"/></filter></defs>
-  <g filter="url(#ink)" fill="#16130F">
+  <g filter="url(#ink)" fill="currentColor">
     <path d="M58 244C34 214 38 160 66 132C55 116 52 98 56 82L50 34L82 60C93 56 109 56 120 60L152 34L146 82C150 98 147 116 136 132C160 158 166 212 142 244Z"/>
-    <path class="cat-tail" d="M140 238C178 240 196 214 186 184C180 166 162 168 166 184" fill="none" stroke="#16130F" stroke-width="13" stroke-linecap="round"/>
+    <path class="cat-tail" d="M140 238C178 240 196 214 186 184C180 166 162 168 166 184" fill="none" stroke="currentColor" stroke-width="13" stroke-linecap="round"/>
   </g>
-  <path d="M96 112l4 3 4-3" stroke="#F7F7F2" stroke-width="1.6" fill="none" stroke-linecap="round" opacity=".7"/>`
+  <path d="M96 112l4 3 4-3" style="stroke:var(--iris-bg)" stroke-width="1.6" fill="none" stroke-linecap="round" opacity=".7"/>`
 const CAT_EYES_OPEN = `
-  <path d="M84 216C86 228 84 238 80 244M116 216C114 228 116 238 120 244" stroke="#F7F7F2" stroke-width="2" fill="none" stroke-linecap="round" opacity=".55"/>
+  <path d="M84 216C86 228 84 238 80 244M116 216C114 228 116 238 120 244" style="stroke:var(--iris-bg)" stroke-width="2" fill="none" stroke-linecap="round" opacity=".55"/>
   <g class="cat-eyes">
   <path d="M70 92Q83 79 96 92Q83 103 70 92Z" fill="#B83232"/>
-  <path class="pupil" d="M83 82.5C81 87 81 97 83 101C85 97 85 87 83 82.5Z" fill="#16130F"/>
+  <path class="pupil" d="M83 82.5C81 87 81 97 83 101C85 97 85 87 83 82.5Z" style="fill:var(--iris-bg)"/>
   <path d="M104 92Q117 79 130 92Q117 103 104 92Z" fill="#B83232"/>
-  <path class="pupil" d="M117 82.5C115 87 115 97 117 101C119 97 119 87 117 82.5Z" fill="#16130F"/>
+  <path class="pupil" d="M117 82.5C115 87 115 97 117 101C119 97 119 87 117 82.5Z" style="fill:var(--iris-bg)"/>
   </g>`
 const CAT_EYES_SHUT = `<path d="M71 92Q83 99 95 92M105 92Q117 99 129 92" stroke="#B83232" stroke-width="3" fill="none" stroke-linecap="round"/>`
 
@@ -1234,7 +1245,10 @@ const previewable = (a: Attachment) =>
 /** Mint a one-time render URL for `src` mode, or null when the separate
  *  content origin is off / minting failed. Supplied by the caller
  *  (permanent mailboxes only); temp inboxes pass nothing and stay on srcdoc. */
-type HtmlBodyMinter = (allowRemote: boolean) => Promise<string | null>
+type HtmlBodyMinter = (
+  allowRemote: boolean,
+  dark: boolean,
+) => Promise<string | null>
 
 /** Build the minter for a permanent mailbox message, or `undefined` when
  *  the separate content origin is off — then messageBody stays on the
@@ -1242,13 +1256,13 @@ type HtmlBodyMinter = (allowRemote: boolean) => Promise<string | null>
  *  also falls back to srcdoc, so the user still sees the message. */
 const htmlBodyMinter = (messageUrl: string): HtmlBodyMinter | undefined =>
   SITE.mailContentOrigin
-    ? async (allowRemote) => {
+    ? async (allowRemote, dark) => {
         try {
           const { url } = await api<{ url: string }>(
             `${messageUrl}/html-body-token`,
             {
               method: 'POST',
-              body: JSON.stringify({ allow_remote: allowRemote }),
+              body: JSON.stringify({ allow_remote: allowRemote, dark }),
             },
           )
           return url
@@ -1280,6 +1294,34 @@ function inlineCidImages(m: Detail, attachmentBase?: string): string {
 // can block them; senders can then not see opens via tracking pixels.
 const loadRemoteImages = () =>
   localStorage.getItem('iris.loadRemoteImages') !== '0'
+
+// Theme: System/Light/Dark per browser. early.js applied the first
+// paint; this keeps it live, including OS changes under System.
+let themeSetting: ThemeSetting = loadThemeSetting(localStorage)
+const systemDark = () =>
+  window.matchMedia('(prefers-color-scheme: dark)').matches
+const isDarkTheme = () => document.documentElement.dataset.theme === 'dark'
+// The open mail frame bakes its dark style/flag in at render time;
+// rebuild just that frame on an effective theme change. No route
+// re-render, so composer state and reader scroll stay put.
+const mailBodyTheme = new MailBodyThemeRefresh()
+const applyThemeLive = (setting: ThemeSetting) => {
+  const resolved = applyTheme(document, setting, systemDark())
+  mailBodyTheme.themeChanged(resolved === 'dark')
+}
+const setThemeSetting = (setting: ThemeSetting) => {
+  themeSetting = setting
+  saveThemeSetting(localStorage, setting)
+  applyThemeLive(setting)
+}
+const initTheme = () => {
+  applyTheme(document, themeSetting, systemDark())
+  window
+    .matchMedia('(prefers-color-scheme: dark)')
+    .addEventListener('change', () => {
+      if (themeSetting === 'system') applyThemeLive(themeSetting)
+    })
+}
 const setLoadRemoteImages = (on: boolean) =>
   localStorage.setItem('iris.loadRemoteImages', on ? '1' : '0')
 
@@ -1323,6 +1365,7 @@ async function messageBody(
       srcdoc:
         csp +
         fit +
+        mailDarkStyle(isDarkTheme()) +
         (allowRemote
           ? rewriteRemoteImages(inlineCidImages(m, attachmentBase))
           : inlineCidImages(m, attachmentBase)),
@@ -1367,7 +1410,7 @@ async function messageBody(
     allowRemote: boolean,
   ): Promise<HTMLElement | null> => {
     if (!mintUrl) return null
-    const src = await mintUrl(allowRemote).catch(() => null)
+    const src = await mintUrl(allowRemote, isDarkTheme()).catch(() => null)
     if (!src) return null
     // sandbox without allow-same-origin / allow-scripts: the frame stays
     // an opaque origin even if the content origin is ever misconfigured.
@@ -1381,10 +1424,40 @@ async function messageBody(
     f.setAttribute('referrerpolicy', 'no-referrer')
     return f
   }
-  const remoteByDefault = loadRemoteImages()
+  let remoteAllowed = loadRemoteImages()
   let body: HTMLElement =
-    (await srcFrame(remoteByDefault)) ?? frame(remoteByDefault)
-  if (remoteByDefault || !REMOTE_IMG.test(m.html_body)) return [body]
+    (await srcFrame(remoteAllowed)) ?? frame(remoteAllowed)
+  // Theme refresh rebuilds only this frame, keeping the current
+  // remote-image choice (a Load-images-once stays loaded) and the
+  // reader scroll position. Generation guards a slow mint against a
+  // newer refresh or a Load-images click landing first.
+  let generation = 0
+  const refreshForTheme = async () => {
+    const gen = ++generation
+    const scroller = body.closest('.reader')
+    const scrollTop = scroller?.scrollTop
+    const scrollY = window.scrollY
+    const next = (await srcFrame(remoteAllowed)) ?? frame(remoteAllowed)
+    if (gen !== generation || !body.isConnected) return
+    if (body.style.height) next.style.height = body.style.height
+    const restoreScroll = () => {
+      if (scroller && scrollTop !== undefined)
+        scroller.scrollTop = scrollTop
+      if (window.scrollY !== scrollY) window.scrollTo(0, scrollY)
+    }
+    const prevOnload = next.onload
+    next.onload = (event) => {
+      prevOnload?.call(next, event)
+      restoreScroll()
+    }
+    body.replaceWith(next)
+    body = next
+    restoreScroll()
+  }
+  mailBodyTheme.register(isDarkTheme(), refreshForTheme, () =>
+    body.isConnected,
+  )
+  if (remoteAllowed || !REMOTE_IMG.test(m.html_body)) return [body]
   const load = btn('btn btn-secondary btn-sm', 'Load images once')
   const bar = h(
     'div',
@@ -1399,6 +1472,8 @@ async function messageBody(
     load,
   )
   load.onclick = async () => {
+    remoteAllowed = true
+    generation++
     const next = (await srcFrame(true)) ?? frame(true)
     body.replaceWith(next)
     body = next
@@ -6725,6 +6800,35 @@ async function renderOrganize() {
   }) as HTMLInputElement
   remoteImagesToggle.onchange = () =>
     setLoadRemoteImages(remoteImagesToggle.checked)
+  const themeSeg = h('div', {
+    className: 'theme-seg',
+    role: 'group',
+    ariaLabel: 'Theme',
+  })
+  const drawThemeSeg = () => {
+    themeSeg.replaceChildren(
+      ...(['system', 'light', 'dark'] as ThemeSetting[]).map((t) =>
+        h(
+          'button',
+          {
+            type: 'button',
+            'aria-pressed': String(themeSetting === t),
+            onclick: () => {
+              setThemeSetting(t)
+              drawThemeSeg()
+            },
+          },
+          t,
+        ),
+      ),
+    )
+  }
+  drawThemeSeg()
+  const appearanceSection = section(
+    'Appearance',
+    'System follows your device. Dark also darkens message bodies, like Gmail.',
+    themeSeg,
+  )
   const privacySection = section(
     'Privacy',
     'Images in mail load automatically. Senders can see when you open a message and the IP address you open it from. Turn this off to block remote images until you load them per message.',
@@ -6784,6 +6888,7 @@ async function renderOrganize() {
         aliasSection,
         catchAllSection,
         sigSection,
+        appearanceSection,
         privacySection,
         securitySection,
         importSection,
@@ -12192,6 +12297,7 @@ function route() {
   })
 }
 window.addEventListener('hashchange', route)
+initTheme()
 initSite()
 initOffline()
 route()

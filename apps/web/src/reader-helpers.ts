@@ -55,6 +55,29 @@ export function mailFrameCsp(
   )
 }
 
+/** Dark stylesheet injected into the mail frame when the app theme
+ * is dark, Gmail-style: force a dark surface and light text over
+ * sender light backgrounds and near-black text. Container
+ * backgrounds go transparent so the dark canvas shows through;
+ * link backgrounds are left alone so brand buttons keep their
+ * color, and images are never inverted. Some sender designs will
+ * look off; that is the accepted Gmail-like tradeoff. Light theme
+ * injects nothing. Keep in step with DARK_MAIL_STYLE in
+ * apps/api/src/html_body.rs (separate-origin mode). */
+export function mailDarkStyle(dark: boolean): string {
+  if (!dark) return ''
+  return (
+    '<style>html,body{background:#171310!important;color:#f2ede4!important}' +
+    'body,table,tbody,thead,tfoot,tr,td,th,div,p,section,article,header,footer,main,center,ul,ol,li,span{border-color:#3a332b!important}' +
+    'table,tbody,thead,tfoot,tr,td,th,div,p,section,article,header,footer,main,center{background-color:transparent!important}' +
+    '*{color:#f2ede4!important}' +
+    'a,a *{color:#e8786d!important}' +
+    'blockquote{border-left:3px solid #3a332b!important;color:#bdb4a5!important}' +
+    'pre,code{background:#100d0a!important}' +
+    'hr{border-color:#3a332b!important}</style>'
+  )
+}
+
 type GoneEntry = {
   reader: HTMLElement
   fn: () => void
