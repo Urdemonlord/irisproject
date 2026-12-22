@@ -8,7 +8,10 @@ Basis: main `fa9f44d` (19 Desember 2026), sesudah pilot company mail live. Layar
 | Login (401 / belum masuk) | Sign in, `renderLogin` | `apps/web/src/main.ts` |
 | `#/` Inbox, `#/sent`, `#/drafts`, `#/archive`, `#/trash` | Daftar/thread pesan, cari, reader, toolbar (star/move/label), composer New message/reply/forward, `renderMailbox` | `apps/web/src/main.ts` |
 | `#/starred`, `#/folder/:id`, `#/label/:name` | View starred/folder kustom/label, `renderMailbox` | `apps/web/src/main.ts` |
-| `#/organize` Organize | Aliases, Catch-all, Signature, Folders, Labels, Filters, Contacts, Security (two-factor), Import IMAP/Gmail, `renderOrganize` | `apps/web/src/main.ts` |
+| `#/calendar` Calendar | Month grid, agenda hari terpilih, sheet buat/edit event, picker kalender personal/shared, `renderCalendar`; matematika tanggal `apps/web/src/calendar-dates.ts` | `apps/web/src/main.ts`, `apps/web/src/calendar-dates.ts` |
+| `#/calendar` Booking pages | Seksi di bawah agenda: daftar halaman booking, form buat/edit (slug + pratinjau link, durasi, timezone, buffer, notice, working hours), copy link, daftar booking masuk + cancel, `bookingPagesSection` | `apps/web/src/main.ts`, `apps/web/src/booking-slots.ts` |
+| `#/book/:slug` Booking publik | Tanpa login: slot dikelompokkan per hari di timezone tamu, form nama/email/note + Turnstile action `booking`, `renderBook`; pengelompokan slot `apps/web/src/booking-slots.ts` | `apps/web/src/main.ts`, `apps/web/src/booking-slots.ts` |
+| `#/organize` Organize | Aliases, Catch-all, Signature, Folders, Labels, Filters, Contacts, Privacy (remote images), Security (two-factor), Import IMAP/Gmail, `renderOrganize` | `apps/web/src/main.ts` |
 | `#/dmarc` DMARC reports | Totals, By domain, Worst offenders, `renderDmarc` | `apps/web/src/main.ts` |
 | `#/temp` Temporary inbox | Get a disposable address, daftar/reader pesan temp, expired/deleted, `renderTempStart`/`renderTempInbox` | `apps/web/src/main.ts` |
 | `#/admin` Admin | People (buat user, invite, reset, quota, disable), Shared mailboxes, Domains (records dan DNS check), Backup, Users, Quotas, Delivery, Temp inboxes, Audit trail, integration apps/keys, `renderAdmin` | `apps/web/src/main.ts` |
@@ -19,7 +22,7 @@ Basis: main `fa9f44d` (19 Desember 2026), sesudah pilot company mail live. Layar
 | `/privacy/` | Halaman privasi statis | `apps/web/privacy/index.html` |
 | `/terms/` | Halaman syarat statis | `apps/web/terms/index.html` |
 
-Gaya: `apps/web/src/styles.css`. Entrypoint web: `apps/web/index.html`.
+Gaya: `apps/web/src/styles.css`. Entrypoint web: `apps/web/index.html`. Offline/cepat-buka: service worker app-shell `apps/web/public/sw.js`, cache pesan persisten + antrean mutasi offline `apps/web/src/offline-cache.ts` (banner dan replay di `main.ts`).
 
 ## Backend/API (ringkas; daftar route lengkap di `apps/api/src/main.rs`)
 
@@ -30,6 +33,8 @@ Gaya: `apps/web/src/styles.css`. Entrypoint web: `apps/web/index.html`.
 | Folders/labels/star/label pesan, `/api/v1/mailboxes/:id/folders*`, `labels*` | `apps/api/src/organize.rs` |
 | `/api/v1/mailboxes/:id/filters*` | `apps/api/src/filters.rs` |
 | `/api/v1/contacts*`, `/api/v1/directory` | `apps/api/src/contacts.rs` |
+| `/api/v1/calendars*` (JMAP Calendars ke Stalwart, personal + shared group) | `apps/api/src/calendar.rs`, `crates/mail/src/calendar.rs` |
+| `/api/v1/booking/pages*` (CRUD halaman booking owner + daftar/cancel booking), `/api/v1/book/:slug` (publik: slot + buat booking) | `apps/api/src/booking.rs` |
 | `/api/v1/aliases*`, `/api/v1/domains*`, catch-all | `apps/api/src/aliases.rs` |
 | `/api/v1/mailboxes/link`, unlock, unlink | `apps/api/src/linked_mailboxes.rs` |
 | `/api/v1/mailboxes/:id/dmarc/*` | `apps/api/src/dmarc.rs` |

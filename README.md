@@ -344,6 +344,26 @@ against Gmail, a real IMAP server and a real Stalwart
 server over an in-memory pipe and a fake JMAP server, with no
 real network.
 
+## Calendar
+
+The Calendar tab is a month view with an agenda for the selected
+day. Events live on the mail server through JMAP Calendars
+(`urn:ietf:params:jmap:calendars`), not in IRIS's database, so
+CalDAV clients connected to the same Stalwart account see the
+same events. Personal calendars and shared-group calendars both
+appear; a shared calendar opens with the member's own login, the
+same grant as the shared mailbox. Events carry title, time zone,
+all-day, location, description, attendees, daily/weekly/monthly
+recurrence, and a reminder. Creating an event with attendees
+sends them an invite mail from the mailbox address.
+
+Booking pages sit under the agenda: an owner creates a page (slug,
+duration, time zone, buffer, minimum notice, working hours) on one
+calendar and shares its `#/book/:slug` link. Guests book without an
+account, see slots grouped by day in their own time zone, and get a
+confirmation mail when the server sends one. Upcoming bookings are
+listed on the page card and can be cancelled there.
+
 ## Shared mailboxes
 
 Team addresses (`hello@`, `support@`, `billing@`) with no shared

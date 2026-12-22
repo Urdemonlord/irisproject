@@ -32,6 +32,8 @@ mod aliases;
 mod apply;
 mod audit;
 mod backup;
+mod booking;
+mod calendar;
 mod cleanup;
 mod company;
 mod compose;
@@ -569,6 +571,31 @@ async fn main() {
             get(contacts::list).post(contacts::create),
         )
         .route("/api/v1/directory", get(contacts::directory))
+        .route("/api/v1/calendars", get(calendar::list_calendars))
+        .route(
+            "/api/v1/calendars/:mailbox_id/:calendar_id/events",
+            get(calendar::list_events).post(calendar::create_event),
+        )
+        .route(
+            "/api/v1/calendars/:mailbox_id/:calendar_id/events/:event_id",
+            axum::routing::patch(calendar::update_event).delete(calendar::delete_event),
+        )
+        .route(
+            "/api/v1/booking/pages",
+            get(booking::list_pages).post(booking::create_page),
+        )
+        .route(
+            "/api/v1/booking/pages/:id",
+            axum::routing::patch(booking::update_page).delete(booking::delete_page),
+        )
+        .route(
+            "/api/v1/booking/pages/:id/bookings",
+            get(booking::list_bookings),
+        )
+        .route(
+            "/api/v1/booking/pages/:id/bookings/:booking_id/cancel",
+            post(booking::cancel_booking),
+        )
         .route(
             "/api/v1/contacts/:contact_id",
             axum::routing::patch(contacts::update).delete(contacts::delete),
@@ -640,6 +667,10 @@ async fn main() {
         .route(
             "/api/v1/integrations/email-requests/:request_id",
             get(transactional_email::status),
+        )
+        .route(
+            "/api/v1/book/:slug",
+            get(booking::public_get).post(booking::public_book),
         )
         .route("/api/v1/temp-inboxes", post(temp::create))
         .route("/api/v1/temp-inboxes/:id", get(temp::status))
@@ -3289,6 +3320,10 @@ mod handler_integration_tests {
         sieve_existing: Option<(&'static str, bool)>,
         /// Whether the destroy in a script-removal request succeeds.
         sieve_destroy_ok: bool,
+        /// Start of the one CalendarEvent/get event (UTC, 1h).
+        /// Default is the fixed 2026-10-01 Standup in Europe/Rome;
+        /// booking tests point it at tomorrow so it blocks a slot.
+        calendar_event_start: Option<String>,
     }
 
     impl Default for JmapScript {
@@ -3306,6 +3341,7 @@ mod handler_integration_tests {
                 sieve_ok: true,
                 sieve_existing: None,
                 sieve_destroy_ok: true,
+                calendar_event_start: None,
             }
         }
     }
@@ -3428,6 +3464,43 @@ mod handler_integration_tests {
                     json!(["Email/set", {"created": {}, "notCreated": {"n": {"type": "forbidden", "description": "mock refuses the Sent copy"}}}, "s"]),
                 ],
             },
+            "Calendar/get" => vec![
+                json!(["Calendar/get", {"list": [{"id": "cal-1", "name": "Personal", "isDefault": true}]}, "c"]),
+            ],
+            "CalendarEvent/query" => {
+                vec![json!(["CalendarEvent/query", {"ids": ["ev-1"], "total": 1}, "q"])]
+            }
+            "CalendarEvent/get" => vec![json!(["CalendarEvent/get", {"list": [{
+                    "id": "ev-1", "@type": "Event",
+                    "calendarIds": {"cal-1": true},
+                    "title": "Standup",
+                    "start": script.calendar_event_start.clone()
+                        .unwrap_or_else(|| "2026-10-01T12:00:00".to_string()),
+                    "timeZone": if script.calendar_event_start.is_some() {
+                        "UTC"
+                    } else {
+                        "Europe/Rome"
+                    },
+                    "duration": "PT1H",
+                    "showWithoutTime": false,
+                }]}, "g"])],
+            "CalendarEvent/set" if calls[0][1].get("create").is_some() => vec![
+                json!(["CalendarEvent/set", {"created": {"n": {"id": "ev-new"}}, "notCreated": {}}, "s"]),
+            ],
+            "CalendarEvent/set" if calls[0][1].get("destroy").is_some() => vec![
+                json!(["CalendarEvent/set", {"destroyed": calls[0][1]["destroy"], "notDestroyed": {}}, "s"]),
+            ],
+            "CalendarEvent/set" => vec![
+                json!(["CalendarEvent/set", {"updated": {"ev-1": null}, "notUpdated": {}}, "s"]),
+            ],
+            "x:AppPassword/set" if calls[0][1].get("create").is_some() => {
+                vec![json!(["x:AppPassword/set", {"created": {"n": {
+                    "id": "cred-booking", "secret": (["booking-", "secret"].concat()),
+                }}, "notCreated": {}}, "c"])]
+            }
+            "x:AppPassword/set" => vec![json!(["x:AppPassword/set", {
+                    "destroyed": calls[0][1]["destroy"], "notDestroyed": {},
+                }, "c"])],
             _ => vec![json!(["error", {"type": "unknownMethod"}, "e"])],
         };
         serde_json::to_string(&json!({"methodResponses": responses})).unwrap()
@@ -5112,5 +5185,508 @@ mod handler_integration_tests {
             "mail_server_unavailable",
         );
         assert_eq!(jmap.session_calls.load(Ordering::SeqCst), 1);
+    }
+
+    fn calendar_body() -> Json<calendar::EventBody> {
+        Json(
+            serde_json::from_value(json!({
+                "title": "Standup",
+                "start": "2026-10-01T12:00:00",
+                "end": "2026-10-01T13:00:00",
+                "all_day": false,
+                "timezone": "Europe/Rome",
+                "attendees": ["bob@example.com"],
+                "recurrence": "weekly",
+                "reminder_minutes": 15,
+            }))
+            .unwrap(),
+        )
+    }
+
+    /// Calendar handlers run the same owned_mailbox gate as mail:
+    /// a mailbox the user does not own (and holds no grant for) is
+    /// a 404 before any JMAP call, for reads and writes alike.
+    #[tokio::test]
+    async fn calendar_nonmember_mailbox_is_404() {
+        let jmap = fake_jmap(JmapScript::default()).await;
+        let s = test_state(&jmap, None).await;
+        let err = calendar::list_events(
+            State(s.clone()),
+            Extension(user()),
+            Path(("mbx-other".into(), "cal-1".into())),
+            Query(calendar::EventsQuery {
+                after: None,
+                before: None,
+            }),
+        )
+        .await
+        .expect_err("nonmember list must fail");
+        assert_eq!(err.0, StatusCode::NOT_FOUND);
+        let err = calendar::create_event(
+            State(s.clone()),
+            Extension(user()),
+            Path(("mbx-other".into(), "cal-1".into())),
+            calendar_body(),
+        )
+        .await
+        .expect_err("nonmember create must fail");
+        assert_eq!(err.0, StatusCode::NOT_FOUND);
+        let err = calendar::delete_event(
+            State(s.clone()),
+            Extension(user()),
+            Path(("mbx-other".into(), "cal-1".into(), "ev-1".into())),
+        )
+        .await
+        .expect_err("nonmember delete must fail");
+        assert_eq!(err.0, StatusCode::NOT_FOUND);
+        assert!(jmap.requests.lock().unwrap().is_empty());
+    }
+
+    /// Happy path over the fake JMAP: list calendars, list events,
+    /// create with a local attendee (invite goes out through the
+    /// JMAP send path), update, delete.
+    #[tokio::test]
+    async fn calendar_handlers_happy_path() {
+        let jmap = fake_jmap(JmapScript::default()).await;
+        let s = test_state(&jmap, None).await;
+
+        let resp = calendar::list_calendars(State(s.clone()), Extension(user()))
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), StatusCode::OK);
+        let v = body_json(resp).await;
+        assert_eq!(v["calendars"][0]["mailbox_id"], "mbx-1");
+        assert_eq!(v["calendars"][0]["email"], "alice@example.com");
+        assert_eq!(v["calendars"][0]["kind"], "personal");
+        assert_eq!(v["calendars"][0]["calendar_id"], "cal-1");
+        assert_eq!(v["calendars"][0]["is_default"], true);
+
+        let resp = calendar::list_events(
+            State(s.clone()),
+            Extension(user()),
+            Path(("mbx-1".into(), "cal-1".into())),
+            Query(calendar::EventsQuery {
+                after: Some("2026-10-01T00:00:00".into()),
+                before: Some("2026-10-31T23:59:59".into()),
+            }),
+        )
+        .await
+        .unwrap();
+        let v = body_json(resp).await;
+        assert_eq!(v["events"][0]["id"], "ev-1");
+        assert_eq!(v["events"][0]["end"], "2026-10-01T13:00:00");
+        assert_eq!(v["events"][0]["recurrence"], "none");
+
+        let resp = calendar::create_event(
+            State(s.clone()),
+            Extension(user()),
+            Path(("mbx-1".into(), "cal-1".into())),
+            calendar_body(),
+        )
+        .await
+        .unwrap();
+        assert_eq!(resp.status(), StatusCode::CREATED);
+        let v = body_json(resp).await;
+        assert_eq!(v["event"]["id"], "ev-1");
+        assert_eq!(v["invite_sent"], true);
+
+        let resp = calendar::update_event(
+            State(s.clone()),
+            Extension(user()),
+            Path(("mbx-1".into(), "cal-1".into(), "ev-1".into())),
+            calendar_body(),
+        )
+        .await
+        .unwrap();
+        assert_eq!(resp.status(), StatusCode::OK);
+
+        let resp = calendar::delete_event(
+            State(s.clone()),
+            Extension(user()),
+            Path(("mbx-1".into(), "cal-1".into(), "ev-1".into())),
+        )
+        .await
+        .unwrap();
+        assert_eq!(resp.status(), StatusCode::NO_CONTENT);
+
+        // The invite was a real JMAP submission from the mailbox.
+        {
+            let reqs = jmap.requests.lock().unwrap();
+            assert!(reqs.iter().any(|r| r["methodCalls"][0][0] == "Email/set"
+                && r["methodCalls"].as_array().is_some_and(|c| c.len() == 2)));
+        }
+        // Writes were audited.
+        let actions: Vec<String> = sqlx::query_scalar(
+            "SELECT action FROM audit_events WHERE action LIKE 'calendar.%' ORDER BY created_at, rowid",
+        )
+        .fetch_all(&s.pool)
+        .await
+        .unwrap();
+        assert_eq!(
+            actions,
+            vec![
+                "calendar.event_create",
+                "calendar.event_update",
+                "calendar.event_delete"
+            ]
+        );
+    }
+    fn booking_page_body(slug: &str) -> Json<booking::CreatePageBody> {
+        let day = json!(["00:00", "23:00"]);
+        Json(
+            serde_json::from_value(json!({
+                "mailbox_id": "mbx-1",
+                "calendar_id": "cal-1",
+                "slug": slug,
+                "title": "Intro call",
+                "duration_minutes": 60,
+                "timezone": "UTC",
+                "buffer_minutes": 0,
+                "min_notice_hours": 0,
+                "max_days_ahead": 7,
+                "enabled": true,
+                "working_hours": {
+                    "mon": day, "tue": day, "wed": day, "thu": day,
+                    "fri": day, "sat": day, "sun": day
+                },
+            }))
+            .unwrap(),
+        )
+    }
+
+    fn book_body(start_utc: &str) -> Json<booking::BookBody> {
+        Json(
+            serde_json::from_value(json!({
+                "name": "Bob Guest",
+                "email": "bob@example.com",
+                "note": "See you then",
+                "start_utc": start_utc,
+            }))
+            .unwrap(),
+        )
+    }
+
+    fn peer() -> axum::extract::ConnectInfo<std::net::SocketAddr> {
+        axum::extract::ConnectInfo("127.0.0.1:40000".parse().unwrap())
+    }
+
+    /// Full booking flow over the fake JMAP: create mints and
+    /// seals an app password, the public page hides the busy
+    /// event's title while removing its slot, a guest books,
+    /// the same slot then conflicts, cancel frees it, patch and
+    /// delete work, and disabling hides the public page.
+    #[tokio::test]
+    async fn booking_page_and_public_flow() {
+        let tomorrow = (chrono::Utc::now() + chrono::Duration::days(1))
+            .format("%Y-%m-%d")
+            .to_string();
+        let jmap = fake_jmap(JmapScript {
+            calendar_event_start: Some(format!("{tomorrow}T10:00:00")),
+            ..Default::default()
+        })
+        .await;
+        let s = test_state(&jmap, None).await;
+
+        let resp = booking::create_page(
+            State(s.clone()),
+            Extension(user()),
+            booking_page_body("alice-intro"),
+        )
+        .await
+        .unwrap();
+        assert_eq!(resp.status(), StatusCode::CREATED);
+        let v = body_json(resp).await;
+        let page_id = v["page"]["id"].as_str().unwrap().to_string();
+        assert_eq!(v["page"]["slug"], "alice-intro");
+        assert_eq!(v["page"]["owner_name"], "Alice");
+        assert_eq!(v["page"]["working_hours"]["mon"], json!(["00:00", "23:00"]));
+
+        // The minted credential is stored sealed, never plain.
+        let (auth_email, account_id, credential_id, sealed): (String, String, String, String) =
+            sqlx::query_as(
+                "SELECT auth_email, account_id, credential_id, credential_sealed \
+                 FROM booking_pages WHERE id = ?",
+            )
+            .bind(&page_id)
+            .fetch_one(&s.pool)
+            .await
+            .unwrap();
+        assert_eq!(auth_email, "alice@example.com");
+        assert_eq!(account_id, "acct-1");
+        assert_eq!(credential_id, "cred-booking");
+        assert_eq!(
+            auth::open_server("test-secret", &sealed).as_deref(),
+            Some(["booking-", "secret"].concat().as_str())
+        );
+
+        let resp = booking::list_pages(State(s.clone()), Extension(user()))
+            .await
+            .unwrap();
+        let v = body_json(resp).await;
+        assert_eq!(v["pages"].as_array().unwrap().len(), 1);
+
+        // Public page: busy 10:00 slot gone, neighbours present,
+        // and the busy event's title nowhere in the response.
+        let resp = booking::public_get(
+            State(s.clone()),
+            peer(),
+            HeaderMap::new(),
+            Path("alice-intro".into()),
+        )
+        .await
+        .unwrap();
+        assert_eq!(resp.status(), StatusCode::OK);
+        let v = body_json(resp).await;
+        assert!(!v.to_string().contains("Standup"), "public page leaks: {v}");
+        assert_eq!(v["page"]["owner_name"], "Alice");
+        let slots: Vec<&str> = v["slots"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter_map(Value::as_str)
+            .collect();
+        let slot9 = format!("{tomorrow}T09:00:00Z");
+        let slot10 = format!("{tomorrow}T10:00:00Z");
+        let slot11 = format!("{tomorrow}T11:00:00Z");
+        assert!(slots.contains(&slot9.as_str()), "{slots:?}");
+        assert!(!slots.contains(&slot10.as_str()), "{slots:?}");
+        assert!(slots.contains(&slot11.as_str()), "{slots:?}");
+
+        // Book 09:00, then the same slot conflicts.
+        let resp = booking::public_book(
+            State(s.clone()),
+            peer(),
+            HeaderMap::new(),
+            Path("alice-intro".into()),
+            book_body(&slot9),
+        )
+        .await
+        .unwrap();
+        assert_eq!(resp.status(), StatusCode::CREATED);
+        let v = body_json(resp).await;
+        assert_eq!(v["booking"]["start_utc"], slot9);
+        assert_eq!(v["confirmation_sent"], true);
+
+        let err = booking::public_book(
+            State(s.clone()),
+            peer(),
+            HeaderMap::new(),
+            Path("alice-intro".into()),
+            book_body(&slot9),
+        )
+        .await
+        .expect_err("double booking must conflict");
+        assert_eq!(err.0, StatusCode::CONFLICT);
+        assert_eq!(err.1, "slot_taken");
+
+        // Owner sees the booking; cancel frees the slot.
+        let resp =
+            booking::list_bookings(State(s.clone()), Extension(user()), Path(page_id.clone()))
+                .await
+                .unwrap();
+        let v = body_json(resp).await;
+        assert_eq!(v["bookings"].as_array().unwrap().len(), 1);
+        assert_eq!(v["bookings"][0]["guest_email"], "bob@example.com");
+        assert_eq!(v["bookings"][0]["status"], "confirmed");
+        let booking_id = v["bookings"][0]["id"].as_str().unwrap().to_string();
+
+        let resp = booking::cancel_booking(
+            State(s.clone()),
+            Extension(user()),
+            Path((page_id.clone(), booking_id.clone())),
+        )
+        .await
+        .unwrap();
+        let v = body_json(resp).await;
+        assert_eq!(v["booking"]["status"], "cancelled");
+
+        let resp = booking::public_book(
+            State(s.clone()),
+            peer(),
+            HeaderMap::new(),
+            Path("alice-intro".into()),
+            book_body(&slot9),
+        )
+        .await
+        .unwrap();
+        assert_eq!(resp.status(), StatusCode::CREATED);
+
+        // Patch, slug conflict, delete (destroys the credential),
+        // disable hides the public page.
+        let resp = booking::create_page(
+            State(s.clone()),
+            Extension(user()),
+            booking_page_body("other-page"),
+        )
+        .await
+        .unwrap();
+        let v = body_json(resp).await;
+        let other_id = v["page"]["id"].as_str().unwrap().to_string();
+
+        let err = booking::update_page(
+            State(s.clone()),
+            Extension(user()),
+            Path(page_id.clone()),
+            Json(serde_json::from_value(json!({ "slug": "other-page" })).unwrap()),
+        )
+        .await
+        .expect_err("taken slug must conflict");
+        assert_eq!(err.0, StatusCode::CONFLICT);
+        assert_eq!(err.1, "slug_taken");
+
+        let resp = booking::delete_page(State(s.clone()), Extension(user()), Path(other_id))
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), StatusCode::NO_CONTENT);
+        {
+            let reqs = jmap.requests.lock().unwrap();
+            assert!(reqs.iter().any(|r| {
+                r["methodCalls"][0][0] == "x:AppPassword/set"
+                    && r["methodCalls"][0][1].get("destroy").is_some()
+            }));
+            // The booking event carried the guest as attendee.
+            assert!(reqs.iter().any(|r| {
+                r["methodCalls"][0][0] == "CalendarEvent/set"
+                    && r["methodCalls"][0][1]["create"]["n"]["title"] == "Booking: Bob Guest"
+            }));
+        }
+
+        let resp = booking::update_page(
+            State(s.clone()),
+            Extension(user()),
+            Path(page_id.clone()),
+            Json(serde_json::from_value(json!({ "enabled": false })).unwrap()),
+        )
+        .await
+        .unwrap();
+        assert_eq!(resp.status(), StatusCode::OK);
+        let err = booking::public_get(
+            State(s.clone()),
+            peer(),
+            HeaderMap::new(),
+            Path("alice-intro".into()),
+        )
+        .await
+        .expect_err("disabled page must 404");
+        assert_eq!(err.0, StatusCode::NOT_FOUND);
+        let err = booking::public_get(
+            State(s.clone()),
+            peer(),
+            HeaderMap::new(),
+            Path("no-such-page".into()),
+        )
+        .await
+        .expect_err("unknown slug must 404");
+        assert_eq!(err.0, StatusCode::NOT_FOUND);
+
+        // Audit: ids only, no guest email anywhere in detail.
+        let rows: Vec<(String, String)> = sqlx::query_as(
+            "SELECT action, detail FROM audit_events WHERE action LIKE 'booking.%' \
+             ORDER BY created_at, rowid",
+        )
+        .fetch_all(&s.pool)
+        .await
+        .unwrap();
+        let actions: Vec<&str> = rows.iter().map(|(a, _)| a.as_str()).collect();
+        for expected in [
+            "booking.page_create",
+            "booking.create",
+            "booking.cancel",
+            "booking.page_update",
+            "booking.page_delete",
+        ] {
+            assert!(actions.contains(&expected), "{actions:?}");
+        }
+        assert!(rows.iter().all(|(_, d)| !d.contains("bob@example.com")));
+    }
+
+    /// A nonmember gets 404 everywhere and an empty list; a
+    /// locked personal mailbox cannot create a page (403).
+    #[tokio::test]
+    async fn booking_nonmember_is_404() {
+        let jmap = fake_jmap(JmapScript::default()).await;
+        let s = test_state(&jmap, None).await;
+        let resp = booking::create_page(
+            State(s.clone()),
+            Extension(user()),
+            booking_page_body("alice-intro"),
+        )
+        .await
+        .unwrap();
+        let v = body_json(resp).await;
+        let page_id = v["page"]["id"].as_str().unwrap().to_string();
+
+        let bob = CurrentUser {
+            user_id: "u-bob".into(),
+            email: "bob@example.com".into(),
+            role: "member".into(),
+            creds: Creds {
+                user: "bob@example.com".into(),
+                pass: ["sec", "ret"].concat(),
+            },
+            session_id: "sess-2".into(),
+            session_token: ["tok", "en"].concat(),
+            ip: "127.0.0.1".into(),
+            mailbox_creds: vec![],
+        };
+        let resp = booking::list_pages(State(s.clone()), Extension(bob.clone()))
+            .await
+            .unwrap();
+        let v = body_json(resp).await;
+        assert_eq!(v["pages"].as_array().unwrap().len(), 0);
+
+        let err = booking::create_page(
+            State(s.clone()),
+            Extension(bob.clone()),
+            booking_page_body("bob-intro"),
+        )
+        .await
+        .expect_err("nonmember create must fail");
+        assert_eq!(err.0, StatusCode::NOT_FOUND);
+        let err = booking::update_page(
+            State(s.clone()),
+            Extension(bob.clone()),
+            Path(page_id.clone()),
+            Json(serde_json::from_value(json!({ "title": "Hijack" })).unwrap()),
+        )
+        .await
+        .expect_err("nonmember patch must fail");
+        assert_eq!(err.0, StatusCode::NOT_FOUND);
+        let err = booking::delete_page(
+            State(s.clone()),
+            Extension(bob.clone()),
+            Path(page_id.clone()),
+        )
+        .await
+        .expect_err("nonmember delete must fail");
+        assert_eq!(err.0, StatusCode::NOT_FOUND);
+        let err = booking::list_bookings(
+            State(s.clone()),
+            Extension(bob.clone()),
+            Path(page_id.clone()),
+        )
+        .await
+        .expect_err("nonmember bookings must fail");
+        assert_eq!(err.0, StatusCode::NOT_FOUND);
+        let err = booking::cancel_booking(
+            State(s.clone()),
+            Extension(bob),
+            Path((page_id, "booking-1".into())),
+        )
+        .await
+        .expect_err("nonmember cancel must fail");
+        assert_eq!(err.0, StatusCode::NOT_FOUND);
+
+        let mut locked = user();
+        locked.mailbox_creds.clear();
+        let err = booking::create_page(
+            State(s.clone()),
+            Extension(locked),
+            booking_page_body("locked-page"),
+        )
+        .await
+        .expect_err("locked mailbox create must fail");
+        assert_eq!(err.0, StatusCode::FORBIDDEN);
+        assert_eq!(err.1, "mailbox_locked");
     }
 }

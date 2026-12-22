@@ -1,0 +1,398 @@
+// Pure calendar date math: month grid, recurrence expansion, agenda
+// grouping, and event-draft validation. No DOM, no fetch, so it unit
+// tests directly. All instants are naive local ISO strings
+// ("2026-12-22T09:00:00") in the event's own timezone; arithmetic
+// treats them as wall-clock values (via UTC internally) and never
+// converts between zones.
+
+export type Recurrence = 'none' | 'daily' | 'weekly' | 'monthly'
+
+export type CalendarInfo = {
+  mailbox_id: string
+  email: string
+  kind: 'personal' | 'shared'
+  calendar_id: string
+  name: string
+  is_default: boolean
+}
+
+export type CalendarEvent = {
+  id: string
+  calendar_id: string
+  title: string
+  start: string
+  end: string
+  all_day: boolean
+  timezone: string
+  location: string
+  description: string
+  attendees: string[]
+  recurrence: Recurrence
+  reminder_minutes: number | null
+}
+
+/** One concrete occurrence of an event inside a queried range. */
+export type Occurrence = {
+  event: CalendarEvent
+  start: string
+  end: string
+}
+
+export const WEEKDAYS_ID = ['Sen', 'Sel', 'Rab', 'Kam', 'Jum', 'Sab', 'Min']
+const WEEKDAYS_ID_FULL = [
+  'Senin',
+  'Selasa',
+  'Rabu',
+  'Kamis',
+  'Jumat',
+  'Sabtu',
+  'Minggu',
+]
+export const MONTHS_ID = [
+  'Januari',
+  'Februari',
+  'Maret',
+  'April',
+  'Mei',
+  'Juni',
+  'Juli',
+  'Agustus',
+  'September',
+  'Oktober',
+  'November',
+  'Desember',
+]
+export const REMINDER_OPTIONS: (number | null)[] = [null, 0, 10, 30, 60, 1440]
+
+const pad = (n: number) => String(n).padStart(2, '0')
+export const dateKey = (y: number, m: number, d: number) =>
+  `${y}-${pad(m + 1)}-${pad(d)}`
+
+const KEY_RE = /^(\d{4})-(\d{2})-(\d{2})$/
+export function parseDateKey(
+  key: string,
+): { y: number; m: number; d: number } | null {
+  const hit = KEY_RE.exec(key)
+  if (!hit) return null
+  const y = Number(hit[1])
+  const m = Number(hit[2]) - 1
+  const d = Number(hit[3])
+  if (m < 0 || m > 11 || d < 1 || d > daysInMonth(y, m)) return null
+  return { y, m, d }
+}
+export const isValidDateKey = (key: string) => parseDateKey(key) !== null
+export const daysInMonth = (y: number, m: number) =>
+  new Date(Date.UTC(y, m + 1, 0)).getUTCDate()
+
+/** Local today as a date key. */
+export function todayKey(now = new Date()): string {
+  return dateKey(now.getFullYear(), now.getMonth(), now.getDate())
+}
+
+const keyToMs = (key: string) => {
+  const p = parseDateKey(key)!
+  return Date.UTC(p.y, p.m, p.d)
+}
+const msToKey = (ms: number) => {
+  const d = new Date(ms)
+  return dateKey(d.getUTCFullYear(), d.getUTCMonth(), d.getUTCDate())
+}
+const DAY_MS = 86_400_000
+
+export const addDaysKey = (key: string, n: number) =>
+  msToKey(keyToMs(key) + n * DAY_MS)
+
+/** 0 = Monday .. 6 = Sunday. */
+export function weekdayMon0(key: string): number {
+  return (new Date(keyToMs(key)).getUTCDay() + 6) % 7
+}
+
+export function addMonths(
+  year: number,
+  month: number,
+  delta: number,
+): { year: number; month: number } {
+  const total = year * 12 + month + delta
+  return { year: Math.floor(total / 12), month: ((total % 12) + 12) % 12 }
+}
+
+export type GridCell = { key: string; day: number; inMonth: boolean }
+
+/** Six Monday-first weeks covering the month, spill days included. */
+export function monthGrid(year: number, month: number): GridCell[] {
+  const first = dateKey(year, month, 1)
+  const startKey = addDaysKey(first, -weekdayMon0(first))
+  return Array.from({ length: 42 }, (_, i) => {
+    const key = addDaysKey(startKey, i)
+    const p = parseDateKey(key)!
+    return { key, day: p.d, inMonth: p.y === year && p.m === month }
+  })
+}
+
+/** Local-ISO [after, before) covering the whole grid, spill included. */
+export function gridRange(
+  year: number,
+  month: number,
+): { after: string; before: string } {
+  const cells = monthGrid(year, month)
+  return {
+    after: `${cells[0].key}T00:00:00`,
+    before: `${addDaysKey(cells[41].key, 1)}T00:00:00`,
+  }
+}
+
+export const monthLabel = (year: number, month: number) =>
+  `${MONTHS_ID[month]} ${year}`
+
+/** "Senin, 22 Desember 2026" */
+export function dayHeading(key: string): string {
+  const p = parseDateKey(key)
+  if (!p) return key
+  return `${WEEKDAYS_ID_FULL[weekdayMon0(key)]}, ${p.d} ${MONTHS_ID[p.m]} ${p.y}`
+}
+
+const ISO_RE = /^(\d{4}-\d{2}-\d{2})T(\d{2}):(\d{2})(?::(\d{2}))?$/
+export function parseLocalISO(
+  iso: string,
+): { key: string; time: string; ms: number } | null {
+  const hit = ISO_RE.exec(iso)
+  if (!hit || !isValidDateKey(hit[1])) return null
+  const hh = Number(hit[2])
+  const mm = Number(hit[3])
+  const ss = Number(hit[4] ?? 0)
+  if (hh > 23 || mm > 59 || ss > 59) return null
+  return {
+    key: hit[1],
+    time: `${hit[2]}:${hit[3]}`,
+    ms: keyToMs(hit[1]) + ((hh * 60 + mm) * 60 + ss) * 1000,
+  }
+}
+const msToISO = (ms: number) => {
+  const d = new Date(ms)
+  return `${msToKey(ms)}T${pad(d.getUTCHours())}:${pad(d.getUTCMinutes())}:${pad(d.getUTCSeconds())}`
+}
+
+/**
+ * Expand events into occurrences overlapping [after, before).
+ * Works whether the server returns series masters only or already
+ * expanded occurrences: expanding an expanded occurrence yields the
+ * same later occurrences, and duplicates collapse on (id, start).
+ * Monthly series keep their day of month and skip months without it
+ * (a 31st series has no February occurrence).
+ */
+export function expandEvents(
+  events: CalendarEvent[],
+  after: string,
+  before: string,
+): Occurrence[] {
+  const afterMs = parseLocalISO(after)?.ms
+  const beforeMs = parseLocalISO(before)?.ms
+  if (afterMs == null || beforeMs == null || beforeMs <= afterMs) return []
+  const seen = new Set<string>()
+  const out: Occurrence[] = []
+  const push = (event: CalendarEvent, startMs: number, durMs: number) => {
+    if (startMs >= beforeMs || startMs + durMs <= afterMs) return
+    const start = msToISO(startMs)
+    const dedupe = `${event.id}|${start}`
+    if (seen.has(dedupe)) return
+    seen.add(dedupe)
+    out.push({ event, start, end: msToISO(startMs + durMs) })
+  }
+  for (const event of events) {
+    const s = parseLocalISO(event.start)
+    const e = parseLocalISO(event.end)
+    if (!s || !e) continue
+    // All-day end is exclusive; a same-day end means one day.
+    let durMs = e.ms - s.ms
+    if (event.all_day && durMs <= 0) durMs = DAY_MS
+    if (durMs <= 0) continue
+    if (event.recurrence === 'daily' || event.recurrence === 'weekly') {
+      const step = (event.recurrence === 'daily' ? 1 : 7) * DAY_MS
+      const kMin = Math.max(0, Math.floor((afterMs - durMs - s.ms) / step) + 1)
+      const kMax = Math.ceil((beforeMs - s.ms) / step) - 1
+      for (let k = kMin; k <= kMax && k - kMin < 500; k++)
+        push(event, s.ms + k * step, durMs)
+    } else if (event.recurrence === 'monthly') {
+      const sp = parseDateKey(s.key)!
+      const ap = parseDateKey(msToKey(afterMs))!
+      // Start one month early so a long event overlapping the range
+      // from the previous month is not missed.
+      let k = Math.max(0, (ap.y - sp.y) * 12 + (ap.m - sp.m) - 1)
+      for (; k < 1200; k++) {
+        const { year, month } = addMonths(sp.y, sp.m, k)
+        if (sp.d > daysInMonth(year, month)) {
+          if (Date.UTC(year, month, 1) >= beforeMs) break
+          continue
+        }
+        const startMs = Date.UTC(year, month, sp.d) + (s.ms - keyToMs(s.key))
+        if (startMs >= beforeMs) break
+        push(event, startMs, durMs)
+      }
+    } else {
+      push(event, s.ms, durMs)
+    }
+  }
+  return out.sort(
+    (a, b) =>
+      a.start.localeCompare(b.start) ||
+      a.event.title.localeCompare(b.event.title),
+  )
+}
+
+/**
+ * Group occurrences by every day they touch inside
+ * [fromKey, toKeyExclusive). An end exactly at midnight does not
+ * claim that day. Each day sorts all-day first, then by start.
+ */
+export function groupByDay(
+  occurrences: Occurrence[],
+  fromKey: string,
+  toKeyExclusive: string,
+): Map<string, Occurrence[]> {
+  const byDay = new Map<string, Occurrence[]>()
+  for (const occ of occurrences) {
+    const s = parseLocalISO(occ.start)
+    const e = parseLocalISO(occ.end)
+    if (!s || !e) continue
+    let lastKey =
+      e.time === '00:00' && e.key > s.key ? addDaysKey(e.key, -1) : e.key
+    if (lastKey < s.key) lastKey = s.key
+    let key = s.key < fromKey ? fromKey : s.key
+    const stop =
+      lastKey >= toKeyExclusive ? addDaysKey(toKeyExclusive, -1) : lastKey
+    for (let i = 0; key <= stop && i < 366; i++, key = addDaysKey(key, 1)) {
+      const list = byDay.get(key) ?? []
+      list.push(occ)
+      byDay.set(key, list)
+    }
+  }
+  for (const list of byDay.values())
+    list.sort(
+      (a, b) =>
+        Number(b.event.all_day) - Number(a.event.all_day) ||
+        a.start.localeCompare(b.start) ||
+        a.event.title.localeCompare(b.event.title),
+    )
+  return byDay
+}
+
+/** Default calendar: explicit default, else personal, else first. */
+export function pickDefaultCalendar(
+  calendars: CalendarInfo[],
+): CalendarInfo | null {
+  return (
+    calendars.find((c) => c.is_default) ??
+    calendars.find((c) => c.kind === 'personal') ??
+    calendars[0] ??
+    null
+  )
+}
+
+// ---------- Event draft (create/edit sheet) ----------
+
+export type EventDraft = {
+  title: string
+  /** Inclusive first day, YYYY-MM-DD. */
+  startKey: string
+  /** Inclusive last day, YYYY-MM-DD. */
+  endKey: string
+  startTime: string
+  endTime: string
+  allDay: boolean
+  timezone: string
+  location: string
+  description: string
+  attendees: string[]
+  recurrence: Recurrence
+  reminderMinutes: number | null
+}
+
+export function parseAttendees(input: string): string[] {
+  const seen = new Set<string>()
+  for (const part of input.split(/[,;\n]/)) {
+    const email = part.trim().toLowerCase()
+    if (email) seen.add(email)
+  }
+  return [...seen]
+}
+
+const EMAIL_RE = /^[^\s@]+@[^\s@]+\.[^\s@]+$/
+const TIME_RE = /^([01]\d|2[0-3]):[0-5]\d$/
+
+/** Client-side mirror of the server rules. Returns an error or null. */
+export function validateEventDraft(d: EventDraft): string | null {
+  const title = d.title.trim()
+  if (!title) return 'Give the event a title.'
+  if (title.length > 200) return 'Title is too long (200 characters max).'
+  if (!isValidDateKey(d.startKey) || !isValidDateKey(d.endKey))
+    return 'Pick a valid date.'
+  if (d.endKey < d.startKey) return 'End date is before the start date.'
+  if (!d.allDay) {
+    if (!TIME_RE.test(d.startTime) || !TIME_RE.test(d.endTime))
+      return 'Pick a valid start and end time.'
+    if (`${d.endKey}T${d.endTime}` <= `${d.startKey}T${d.startTime}`)
+      return 'End must be after the start.'
+  }
+  if (d.location.trim().length > 200)
+    return 'Location is too long (200 characters max).'
+  if (d.description.trim().length > 5000)
+    return 'Description is too long (5000 characters max).'
+  if (d.attendees.length > 50) return 'At most 50 attendees.'
+  const bad = d.attendees.find((a) => !EMAIL_RE.test(a))
+  if (bad) return `“${bad}” is not a valid email address.`
+  if (!['none', 'daily', 'weekly', 'monthly'].includes(d.recurrence))
+    return 'Pick a valid repeat option.'
+  if (!REMINDER_OPTIONS.includes(d.reminderMinutes))
+    return 'Pick a valid reminder.'
+  if (!d.timezone.trim()) return 'Pick a timezone.'
+  try {
+    new Intl.DateTimeFormat(undefined, { timeZone: d.timezone.trim() })
+  } catch {
+    return `“${d.timezone.trim()}” is not a known timezone.`
+  }
+  return null
+}
+
+/** Wire payload for POST/PATCH. All-day end goes out exclusive. */
+export function eventPayload(d: EventDraft) {
+  return {
+    title: d.title.trim(),
+    start: d.allDay
+      ? `${d.startKey}T00:00:00`
+      : `${d.startKey}T${d.startTime}:00`,
+    end: d.allDay
+      ? `${addDaysKey(d.endKey, 1)}T00:00:00`
+      : `${d.endKey}T${d.endTime}:00`,
+    all_day: d.allDay,
+    timezone: d.timezone.trim(),
+    location: d.location.trim(),
+    description: d.description.trim(),
+    attendees: d.attendees,
+    recurrence: d.recurrence,
+    reminder_minutes: d.reminderMinutes,
+  }
+}
+
+/** Draft for the edit sheet, from the series master event. */
+export function draftFromEvent(event: CalendarEvent): EventDraft {
+  const s = parseLocalISO(event.start)
+  const e = parseLocalISO(event.end)
+  const startKey = s?.key ?? todayKey()
+  let endKey = e?.key ?? startKey
+  if (event.all_day)
+    endKey = endKey > startKey ? addDaysKey(endKey, -1) : startKey
+  return {
+    title: event.title,
+    startKey,
+    endKey,
+    startTime: s?.time ?? '09:00',
+    endTime: e?.time ?? '10:00',
+    allDay: event.all_day,
+    timezone: event.timezone,
+    location: event.location ?? '',
+    description: event.description ?? '',
+    attendees: event.attendees ?? [],
+    recurrence: event.recurrence ?? 'none',
+    reminderMinutes: event.reminder_minutes ?? null,
+  }
+}

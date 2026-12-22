@@ -25,6 +25,14 @@ commitment to ship it.
   server's JMAP thread ids; the list shows one row per thread
   (subject, participants, count, latest snippet) and expanding a
   thread shows its messages oldest first.
+- **Calendar** — month view and agenda over JMAP Calendars
+  (`urn:ietf:params:jmap:calendars`) on the mail server: personal
+  and shared-group calendars, create/edit/delete events with
+  recurrence, reminders, attendees and invite mail. Events live
+  on Stalwart, so CalDAV clients see the same data.
+- **Booking pages**: owner pages under the Calendar agenda with a
+  public `#/book/:slug` link; guests book a slot in their own time
+  zone without an account, owners see and cancel upcoming bookings.
 - **Contacts** — address book with autocomplete in compose; managed on
   the Organize page (add, edit, delete; one list per user, shared across
   their mailboxes).

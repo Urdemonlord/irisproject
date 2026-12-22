@@ -38,6 +38,26 @@ pub(crate) const LOGIN_FAILURE: &str = "login.failure";
 pub(crate) const LOGOUT: &str = "logout";
 /// A compose send was queued for the undo window.
 pub(crate) const MAIL_SEND: &str = "mail.send";
+/// A calendar event was created. Detail holds mailbox, calendar
+/// and event ids plus the attendee count, never title or addresses.
+pub(crate) const CALENDAR_EVENT_CREATE: &str = "calendar.event_create";
+/// A calendar event was updated (full-field replace).
+pub(crate) const CALENDAR_EVENT_UPDATE: &str = "calendar.event_update";
+/// A calendar event was deleted.
+pub(crate) const CALENDAR_EVENT_DELETE: &str = "calendar.event_delete";
+/// A booking page was created. Detail holds page, mailbox and
+/// calendar ids only.
+pub(crate) const BOOKING_PAGE_CREATE: &str = "booking.page_create";
+/// A booking page was updated.
+pub(crate) const BOOKING_PAGE_UPDATE: &str = "booking.page_update";
+/// A booking page was deleted.
+pub(crate) const BOOKING_PAGE_DELETE: &str = "booking.page_delete";
+/// A guest booked a slot through a public page. Actor is empty
+/// (a guest has no account); detail holds ids only, never the
+/// guest name, email, or note.
+pub(crate) const BOOKING_CREATE: &str = "booking.create";
+/// A booking was cancelled by a mailbox member.
+pub(crate) const BOOKING_CANCEL: &str = "booking.cancel";
 /// An integration key was created from the dashboard.
 pub(crate) const KEY_CREATE: &str = "integration_key.create";
 /// An integration key was revoked.

@@ -1,5 +1,16 @@
 import { SITE, footerLinks, initSite, setPage } from './site'
 import {
+  cacheGet,
+  cachePut,
+  isCacheablePath,
+  isQueueableMutation,
+  queueAdd,
+  queueAll,
+  queueCount,
+  queueRemove,
+  wipeOfflineCache,
+} from './offline-cache'
+import {
   createPasswordToggle,
   passwordLengthState,
   passwordMatchState,
@@ -19,6 +30,30 @@ import {
   type RestoreReport,
 } from './backup'
 import {
+  MONTHS_ID,
+  WEEKDAYS_ID,
+  addDaysKey,
+  addMonths,
+  dayHeading,
+  draftFromEvent,
+  eventPayload,
+  expandEvents,
+  gridRange,
+  groupByDay,
+  monthGrid,
+  monthLabel,
+  parseAttendees,
+  parseDateKey,
+  pickDefaultCalendar,
+  todayKey,
+  validateEventDraft,
+  type CalendarEvent,
+  type CalendarInfo,
+  type EventDraft,
+  type Occurrence,
+  type Recurrence,
+} from './calendar-dates'
+import {
   GMAIL_PRESET,
   importErrorText,
   importJobActive,
@@ -26,6 +61,25 @@ import {
   importStatusLine,
   type ImportJob,
 } from './import-imap'
+import {
+  BOOKING_DURATIONS,
+  BOOKING_TIMEZONES,
+  WEEKDAY_KEYS,
+  WEEKDAY_LABELS,
+  defaultWorkingHours,
+  formatBookingWhen,
+  groupSlotsByDay,
+  guestTimeZoneOptions,
+  normalizeWorkingHours,
+  slugify,
+  upcomingBookings,
+  validateBookingPageDraft,
+  type Booking,
+  type BookingPage,
+  type BookingPageDraft,
+  type PublicBookingPage,
+  type WorkingHours,
+} from './booking-slots'
 
 type Summary = {
   id: string
@@ -48,6 +102,7 @@ type Attachment = {
   content_type: string
   size: number
   disposition?: string | null
+  cid?: string | null
 }
 type MimePart = {
   part_id: string
@@ -121,6 +176,20 @@ async function api<T>(path: string, init: RequestInit = {}): Promise<T> {
     res = await (early ??
       fetch(path, { credentials: 'same-origin', ...init, headers }))
   } catch {
+    // Offline: serve the persistent cache for mailbox reads, queue
+    // mailbox mutations for replay. Everything else fails as before.
+    if (method === 'GET' && isCacheablePath(path)) {
+      const hit = await cacheGet(path)
+      if (hit != null) return hit as T
+    }
+    if (
+      isQueueableMutation(method, path) &&
+      typeof init.body === 'string' &&
+      (await queueAdd(method, path, init.body))
+    ) {
+      void updateOfflineBanner()
+      return { queued: true } as T
+    }
     throw new HttpError(0, 'network')
   }
   if (!res.ok) {
@@ -134,7 +203,83 @@ async function api<T>(path: string, init: RequestInit = {}): Promise<T> {
       typeof body.message === 'string' ? body.message : '',
     )
   }
-  return res.status === 204 ? (undefined as T) : res.json()
+  if (res.status === 204) return undefined as T
+  const data = (await res.json()) as T
+  if (method === 'GET' && isCacheablePath(path)) void cachePut(path, data)
+  return data
+}
+
+// ---------- Offline: banner, queue replay, service worker ----------
+let offlineBanner: HTMLElement | null = null
+async function updateOfflineBanner() {
+  const pending = await queueCount()
+  const offline = !navigator.onLine
+  if (!offline && !pending) {
+    offlineBanner?.remove()
+    offlineBanner = null
+    return
+  }
+  if (!offlineBanner) {
+    offlineBanner = h('div', {
+      className: 'offline-banner',
+      role: 'status',
+      'aria-live': 'polite',
+    })
+    document.body.append(offlineBanner)
+  }
+  offlineBanner.textContent = offline
+    ? pending
+      ? `Offline · ${pending} action${pending > 1 ? 's' : ''} waiting to sync`
+      : 'Offline · showing saved mail'
+    : `Syncing ${pending} waiting action${pending > 1 ? 's' : ''}…`
+}
+
+let replaying = false
+async function replayQueue() {
+  if (replaying || !navigator.onLine) return
+  replaying = true
+  try {
+    for (const item of await queueAll()) {
+      // Fresh CSRF at replay: the token from queue time may be stale.
+      if (!csrfCookie())
+        await fetch('/auth/csrf', { credentials: 'same-origin' }).catch(
+          () => {},
+        )
+      let res: Response
+      try {
+        res = await fetch(item.path, {
+          method: item.method,
+          credentials: 'same-origin',
+          headers: {
+            'content-type': 'application/json',
+            'x-csrf-token': csrfCookie() ?? '',
+          },
+          body: item.body ?? undefined,
+        })
+      } catch {
+        break // still offline; keep the rest queued
+      }
+      // Done, or permanently refused (gone/forbidden): drop either way
+      // so one bad item cannot block the queue forever.
+      await queueRemove(item.id)
+      if (!res.ok && res.status >= 500) break
+    }
+  } finally {
+    replaying = false
+    void updateOfflineBanner()
+  }
+}
+
+function initOffline() {
+  if ('serviceWorker' in navigator)
+    navigator.serviceWorker.register('/sw.js').catch(() => {})
+  window.addEventListener('online', () => {
+    void updateOfflineBanner()
+    void replayQueue()
+  })
+  window.addEventListener('offline', () => void updateOfflineBanner())
+  void updateOfflineBanner()
+  void replayQueue()
 }
 
 // ---------- DOM helpers ----------
@@ -350,6 +495,68 @@ function loadTurnstileScript(): Promise<void> {
   return turnstileScript
 }
 
+/** Mount a Turnstile widget for one form. The token is single-use and
+ * expires after 5 minutes: reset() clears it (and the widget) after
+ * every completed request and on expiry, so the next attempt always
+ * mints a fresh token. The server checks the action matches the form
+ * ("login", "booking"). Without a site key this is inert and the form
+ * works as before. */
+function mountTurnstile(action: string, onError?: (message: string) => void) {
+  let token: string | null = null
+  let widgetId: string | null = null
+  let failed = false
+  const box = h('div', { className: 'turnstile-box' })
+  const reset = () => {
+    token = null
+    if (widgetId && window.turnstile) window.turnstile.reset(widgetId)
+  }
+  if (SITE.turnstileSiteKey) {
+    loadTurnstileScript()
+      .then(() => {
+        if (!window.turnstile) return
+        widgetId = window.turnstile.render(box, {
+          sitekey: SITE.turnstileSiteKey,
+          action,
+          theme: 'light',
+          callback: (t) => {
+            token = t
+            failed = false
+          },
+          'expired-callback': reset,
+          'error-callback': () => {
+            token = null
+            // Mark the failure so a submit shows the actionable
+            // refresh message instead of "wait for verification".
+            failed = true
+            onError?.(
+              'Verification failed to load. Refresh the page and try again.',
+            )
+          },
+        })
+      })
+      .catch(() => {
+        failed = true
+        box.replaceChildren(
+          h(
+            'p',
+            { className: 'field-error' },
+            'Verification could not load. Check your connection and refresh.',
+          ),
+        )
+      })
+  }
+  return {
+    box,
+    reset,
+    get token() {
+      return token
+    },
+    get failed() {
+      return failed
+    },
+  }
+}
+
 // ---------- Login ----------
 function field(
   id: string,
@@ -441,61 +648,10 @@ function renderLogin() {
   trackEyes(email, catWrap)
 
   // Turnstile widget, only when a site key is baked into the build.
-  // Explicit rendering: the login form mounts after page load (SPA),
-  // so implicit rendering could miss it. The token is single-use and
-  // expires after 5 minutes: it is cleared (and the widget reset)
-  // after every completed login request and when it expires, so the
-  // next attempt always mints a fresh token. The widget mints tokens
-  // with action "login", which the server requires.
-  let turnstileToken: string | null = null
-  let turnstileWidgetId: string | null = null
-  let turnstileFailed = false
-  const turnstileBox = h('div', { className: 'turnstile-box' })
-  const resetTurnstile = () => {
-    turnstileToken = null
-    if (turnstileWidgetId && window.turnstile)
-      window.turnstile.reset(turnstileWidgetId)
-  }
-  if (SITE.turnstileSiteKey) {
-    loadTurnstileScript()
-      .then(() => {
-        if (!window.turnstile) return
-        turnstileWidgetId = window.turnstile.render(turnstileBox, {
-          sitekey: SITE.turnstileSiteKey,
-          action: 'login',
-          theme: 'light',
-          callback: (token) => {
-            turnstileToken = token
-            turnstileFailed = false
-          },
-          'expired-callback': resetTurnstile,
-          'error-callback': () => {
-            turnstileToken = null
-            // Mark the failure so a submit shows the actionable
-            // refresh message instead of "wait for verification".
-            turnstileFailed = true
-            status.replaceChildren(
-              icon('alert'),
-              h(
-                'span',
-                {},
-                'Verification failed to load. Refresh the page and try again.',
-              ),
-            )
-          },
-        })
-      })
-      .catch(() => {
-        turnstileFailed = true
-        turnstileBox.replaceChildren(
-          h(
-            'p',
-            { className: 'field-error' },
-            'Verification could not load. Check your connection and refresh.',
-          ),
-        )
-      })
-  }
+  const turnstile = mountTurnstile('login', (message) =>
+    status.replaceChildren(icon('alert'), h('span', {}, message)),
+  )
+  const turnstileBox = turnstile.box
 
   const left = h(
     'div',
@@ -608,13 +764,13 @@ function renderLogin() {
     // With the widget on, a submit without a token means the challenge
     // has not finished (or the script failed to load): say so instead
     // of spending a login attempt the server would reject.
-    if (SITE.turnstileSiteKey && !turnstileToken) {
+    if (SITE.turnstileSiteKey && !turnstile.token) {
       status.replaceChildren(
         icon('alert'),
         h(
           'span',
           {},
-          turnstileFailed
+          turnstile.failed
             ? 'Verification could not load. Check your connection and refresh.'
             : 'Please wait for the verification to finish.',
         ),
@@ -628,20 +784,20 @@ function renderLogin() {
         body: JSON.stringify({
           email: email.value.trim(),
           password: password.value,
-          turnstile_token: turnstileToken ?? undefined,
+          turnstile_token: turnstile.token ?? undefined,
           totp_code: totpRequired ? totpCode.value.trim() : undefined,
         }),
       })
       // The token was spent by the request: reset so the widget mints
       // a fresh one (single-use tokens cannot be replayed).
-      resetTurnstile()
+      turnstile.reset()
       await renderMailbox()
     } catch (err) {
       const code = (err as HttpError).code
       // The token was already spent on the failed attempt (or never
       // minted one): reset so the next attempt gets a fresh token.
       // No-op when the widget is off.
-      resetTurnstile()
+      turnstile.reset()
       if (code === 'invalid_credentials') {
         ;[email, password].forEach((i) =>
           i.setAttribute('aria-invalid', 'true'),
@@ -758,6 +914,7 @@ const mobileNav = (current: string, isAdmin: boolean) =>
     'nav',
     { className: 'mobile-nav', ariaLabel: 'Sections' },
     navItem('#/', 'inbox', 'Mail', current === 'mail'),
+    navItem('#/calendar', 'calendar', 'Calendar', current === 'calendar'),
     navItem('#/temp', 'timer', 'Temp', current === 'temp'),
     navItem('#/organize', 'filter', 'Organize', current === 'organize'),
     navItem('#/dmarc', 'shield', 'DMARC', current === 'dmarc'),
@@ -821,7 +978,36 @@ const htmlBodyMinter = (messageUrl: string): HtmlBodyMinter | undefined =>
       }
     : undefined
 
-async function messageBody(m: Detail, mintUrl?: HtmlBodyMinter) {
+// Inline cid: images point at MIME parts of the same message. Browsers
+// cannot load the cid: scheme, so rewrite each reference to the
+// attachment endpoint of that part. Only when a same-origin attachment
+// base is known; temp inboxes need a bearer header an <img> cannot send.
+function inlineCidImages(m: Detail, attachmentBase?: string): string {
+  const html = m.html_body ?? ''
+  if (!attachmentBase || !html.includes('cid:')) return html
+  let out = html
+  for (const a of m.attachments ?? []) {
+    if (!a.cid) continue
+    const cid = a.cid.replace(/^<|>$/g, '')
+    const url = `${attachmentBase}/attachments/${encodeURIComponent(a.part_id)}`
+    out = out.split(`cid:${cid}`).join(url)
+    out = out.split(`cid:<${cid}>`).join(url)
+  }
+  return out
+}
+
+// Remote images load by default, like Gmail. The per-browser setting
+// can block them; senders can then not see opens via tracking pixels.
+const loadRemoteImages = () =>
+  localStorage.getItem('iris.loadRemoteImages') !== '0'
+const setLoadRemoteImages = (on: boolean) =>
+  localStorage.setItem('iris.loadRemoteImages', on ? '1' : '0')
+
+async function messageBody(
+  m: Detail,
+  mintUrl?: HtmlBodyMinter,
+  attachmentBase?: string,
+) {
   if (!m.html_body)
     return m.text_body
       ? [h('pre', { className: 'mail-text' }, m.text_body)]
@@ -838,7 +1024,7 @@ async function messageBody(m: Detail, mintUrl?: HtmlBodyMinter) {
     // style-src 'unsafe-inline' must stay: real HTML mail relies on
     // inline styles, and dropping it would break rendering of most HTML
     // messages. frame-ancestors/sandbox cannot be set via <meta>.
-    const csp = `<meta http-equiv="Content-Security-Policy" content="default-src 'none'; script-src 'none'; object-src 'none'; media-src 'none'; font-src 'none'; connect-src 'none'; worker-src 'none'; manifest-src 'none'; frame-src 'none'; base-uri 'none'; form-action 'none'; style-src 'unsafe-inline'; img-src data: cid:${allowRemote ? ' https:' : ''}">`
+    const csp = `<meta http-equiv="Content-Security-Policy" content="default-src 'none'; script-src 'none'; object-src 'none'; media-src 'none'; font-src 'none'; connect-src 'none'; worker-src 'none'; manifest-src 'none'; frame-src 'none'; base-uri 'none'; form-action 'none'; style-src 'unsafe-inline'; img-src data: cid: 'self'${allowRemote ? ' https:' : ''}">`
     // Email HTML is authored for a 600px desktop column. Without a
     // viewport it renders at that width inside a phone frame: huge
     // type, right edge cut off, sideways scroll. Inject a viewport
@@ -854,7 +1040,7 @@ async function messageBody(m: Detail, mintUrl?: HtmlBodyMinter) {
     const f = h('iframe', {
       className: 'mail-frame',
       title: 'Message body',
-      srcdoc: csp + fit + m.html_body,
+      srcdoc: csp + fit + inlineCidImages(m, attachmentBase),
       loading: 'lazy',
     })
     // allow-same-origin without allow-scripts lets the parent measure
@@ -910,8 +1096,10 @@ async function messageBody(m: Detail, mintUrl?: HtmlBodyMinter) {
     f.setAttribute('referrerpolicy', 'no-referrer')
     return f
   }
-  let body: HTMLElement = (await srcFrame(false)) ?? frame(false)
-  if (!REMOTE_IMG.test(m.html_body)) return [body]
+  const remoteByDefault = loadRemoteImages()
+  let body: HTMLElement =
+    (await srcFrame(remoteByDefault)) ?? frame(remoteByDefault)
+  if (remoteByDefault || !REMOTE_IMG.test(m.html_body)) return [body]
   const load = btn('btn btn-secondary btn-sm', 'Load images once')
   const bar = h(
     'div',
@@ -1136,7 +1324,18 @@ function prefetchMessage(url: string, init?: RequestInit) {
     if (Date.now() - hit.at < MESSAGE_CACHE_TTL_MS) return hit.p
     messageCache.delete(url) // expired: refetch below
   }
-  const p = api<{ message: Detail }>(url, init)
+  // Persistent cache first: a previously opened message paints
+  // instantly, online or off. Bodies are immutable, so the cached
+  // copy is served and revalidated in the background only.
+  const p = (async (): Promise<{ message: Detail }> => {
+    const cached = (await cacheGet(url)) as { message: Detail } | null
+    if (cached?.message) {
+      if (navigator.onLine)
+        api<{ message: Detail }>(url, init).catch(() => {})
+      return cached
+    }
+    return api<{ message: Detail }>(url, init)
+  })()
   p.catch(() => {
     if (messageCache.get(url)?.p === p) messageCache.delete(url)
   })
@@ -1204,8 +1403,9 @@ function writeListCache(
     /* storage full or blocked */
   }
 }
-function clearMailCache() {
+function clearMailCache(wipePersistent = false) {
   messageCache.clear()
+  if (wipePersistent) void wipeOfflineCache()
   try {
     sessionStorage.removeItem(LIST_KEY)
   } catch {
@@ -1254,7 +1454,7 @@ async function openMessageAt(
           ),
         ),
       ),
-      ...(await messageBody(m, htmlBodyToken)),
+      ...(await messageBody(m, htmlBodyToken, init ? undefined : url)),
       ...messageExtras(url, init, m),
     )
     reader.focus({ preventScroll: true })
@@ -1566,7 +1766,7 @@ function fillThreadList(
     h(
       'ul',
       { className: 'message-list thread-list', ariaLabel: 'Conversations' },
-      ...groups.map((g) => {
+      ...groups.map((g, index) => {
         const isOpen = o.expanded.has(g.id)
         const countLabel = g.count === 1 ? '1 message' : `${g.count} messages`
         const row = h(
@@ -1574,7 +1774,6 @@ function fillThreadList(
           {
             type: 'button',
             className: `thread-row${g.unread ? ' unread' : ''}`,
-            'aria-expanded': String(isOpen),
             title: countLabel,
           },
           h(
@@ -1612,8 +1811,35 @@ function fillThreadList(
             ? [h('span', { className: 'msg-preview' }, g.latest.preview)]
             : []),
         )
-        row.onclick = () => o.onToggle(g)
+        // One tap opens the latest message, like Gmail. Expanding the
+        // conversation is the chevron button below, not the row.
+        row.onclick = () =>
+          o.onOpen(g.latest, index, !g.latest.is_read, groups.length)
+        if (o.onIntent) {
+          const intent = () => o.onIntent!(g.latest)
+          row.addEventListener('pointerenter', intent)
+          row.addEventListener('focus', intent)
+        }
         const head = h('div', { className: 'thread-head' }, row)
+        if (g.count > 1) {
+          head.append(
+            h(
+              'button',
+              {
+                type: 'button',
+                className: `thread-expand${isOpen ? ' is-open' : ''}`,
+                'aria-expanded': String(isOpen),
+                ariaLabel: `${isOpen ? 'Hide' : 'Show'} ${countLabel} in this conversation`,
+                title: countLabel,
+                onclick: (e: Event) => {
+                  e.stopPropagation()
+                  o.onToggle(g)
+                },
+              },
+              h('span', { className: 'thread-chevron', 'aria-hidden': 'true' }),
+            ),
+          )
+        }
         if (o.onStar) {
           const latest = g.latest
           head.append(
@@ -2910,7 +3136,12 @@ async function openComposer(
     if (saving) await saving
     const restore = busy(send, 'Sending…')
     try {
-      const r = await api<{ pending: boolean; id: string; send_at: string }>(
+      const r = await api<{
+        pending: boolean
+        id: string
+        send_at: string
+        queued?: boolean
+      }>(
         `${base}/send`,
         {
           method: 'POST',
@@ -2922,6 +3153,11 @@ async function openComposer(
       document.removeEventListener('keydown', onKey)
       panel.classList.add('is-closing')
       setTimeout(() => panel.remove(), 160)
+      if (r.queued) {
+        toast('Offline · message will send when you are back online')
+        onChange()
+        return
+      }
       // The send waits out a 10 second undo window on the server; the
       // toast lives exactly that long. Undo cancels the queued send, and
       // the draft stays in Drafts. Past the window the message is already
@@ -3484,7 +3720,7 @@ async function renderMailbox(view: MailView = { kind: 'role', role: 'inbox' }) {
   const signOut = () => {
     mailStream?.close()
     mailStream = null
-    clearMailCache()
+    clearMailCache(true)
     account = null
     org = { folders: [], labels: [] }
     closeComposer?.()
@@ -3564,8 +3800,10 @@ async function renderMailbox(view: MailView = { kind: 'role', role: 'inbox' }) {
       'Choose a message from the list to read it here.',
     )
   // Phone bottom-bar items: the sidebar becomes a fixed bottom bar on
-  // phones, and these classes order it Mail, Temp, Organize, DMARC, Admin
-  // (same as mobileNav). The Organize item is phone-only.
+  // phones, and these classes order it Mail, Calendar, Temp, Organize,
+  // DMARC, Admin (same as mobileNav). The Organize item is phone-only.
+  const calNav = navItem('#/calendar', 'calendar', 'Calendar')
+  calNav.classList.add('nav-calendar')
   const dmarcNav = navItem('#/dmarc', 'shield', 'DMARC')
   dmarcNav.classList.add('nav-dmarc')
   const tempNav = navItem('#/temp', 'timer', 'Temp')
@@ -3592,6 +3830,7 @@ async function renderMailbox(view: MailView = { kind: 'role', role: 'inbox' }) {
       }),
       nav.starred,
       nav.sidebar,
+      calNav,
       dmarcNav,
       h(
         'a',
@@ -6133,6 +6372,24 @@ async function renderOrganize() {
     h('div', { className: 'org-submit' }, sigSave, sigStatus),
   )
 
+  const remoteImagesToggle = h('input', {
+    type: 'checkbox',
+    checked: loadRemoteImages(),
+    ariaLabel: 'Load remote images',
+  }) as HTMLInputElement
+  remoteImagesToggle.onchange = () =>
+    setLoadRemoteImages(remoteImagesToggle.checked)
+  const privacySection = section(
+    'Privacy',
+    'Images in mail load automatically. Senders can see when you open a message. Turn this off to block remote images until you load them per message.',
+    h(
+      'label',
+      { className: 'privacy-toggle' },
+      remoteImagesToggle,
+      h('span', {}, 'Load remote images'),
+    ),
+  )
+
   app.className = 'app-shell'
   app.replaceChildren(
     topbar,
@@ -6181,6 +6438,7 @@ async function renderOrganize() {
         aliasSection,
         catchAllSection,
         sigSection,
+        privacySection,
         securitySection,
         importSection,
       ),
@@ -6210,6 +6468,7 @@ async function renderOrganize() {
   } catch (err) {
     if ((err as HttpError).status === 401) {
       account = null
+      clearMailCache(true) // session loss: no cached mail survives
       return renderLogin()
     }
     folderList.replaceChildren(
@@ -6590,6 +6849,1537 @@ async function renderDmarc() {
   )
   stats.replaceChildren()
   await load()
+}
+
+// ---------- Calendar ----------
+// Month grid + agenda over /api/v1/calendars. Online only: calendar
+// paths are outside the offline cache/queue scope (offline-cache.ts
+// queues mailbox mutations only), so a failed request surfaces as an
+// error instead of queueing. Recurrence expansion lives in
+// calendar-dates.ts and tolerates both series masters and
+// server-expanded occurrences.
+
+const calendarErrors: Record<string, string> = {
+  invalid_request: 'Check the event details and try again.',
+  invalid_event: 'Check the event details and try again.',
+  not_found: 'That calendar or event no longer exists. Reload and try again.',
+  forbidden: 'You do not have access to that calendar.',
+  mail_server_unavailable: errorText.mail_server_unavailable,
+  mail_server_error: errorText.mail_server_error,
+  database_unavailable: errorText.database_unavailable,
+  network: errorText.network,
+}
+const calendarError = (err: unknown) =>
+  calendarErrors[(err as HttpError).code] ||
+  (err as HttpError).messageText ||
+  'Something went wrong. Try again.'
+const kindLabel = (c: CalendarInfo) =>
+  c.kind === 'shared' ? 'Shared' : 'Personal'
+const calendarLabel = (c: CalendarInfo) =>
+  `${c.name} · ${kindLabel(c)} · ${c.email}`
+
+async function renderCalendar() {
+  const { email } = await ensureAccount()
+  setPage({
+    title: 'Calendar',
+    description: 'Your IRIS calendar.',
+    path: '/#/calendar',
+    noindex: true,
+  })
+
+  let calendars: CalendarInfo[] = []
+  let selected: CalendarInfo | null = null
+  const now = new Date()
+  let view = { year: now.getFullYear(), month: now.getMonth() }
+  let selectedKey = todayKey()
+  let byDay = new Map<string, Occurrence[]>()
+  let loadSeq = 0
+
+  const back = h(
+    'a',
+    { href: '#/', className: 'btn btn-ghost btn-sm' },
+    icon('back'),
+    h('span', { className: 'btn-label' }, 'Back to mail'),
+  )
+  const topbar = h(
+    'header',
+    { className: 'topbar organize-top' },
+    brand(location.hostname),
+    back,
+    h('div', { className: 'topbar-right' }, accountChip(email)),
+  )
+
+  const pickerWrap = h('div', { className: 'cal-picker' })
+  const status = h('div', { className: 'cal-status' })
+  const monthTitle = h('h2', { className: 'cal-month' })
+  const grid = h('div', { className: 'cal-grid', role: 'group', ariaLabel: 'Month' })
+  const agenda = h('div', { className: 'cal-agenda' })
+
+  const newBtn = btn('btn btn-primary btn-sm cal-new', 'New event', 'plus', {
+    onclick: () => openEventSheet(null, selectedKey),
+  }) as HTMLButtonElement
+  const prevBtn = btn('btn btn-ghost btn-icon-sm', 'Previous month', 'back', {
+    onclick: () => moveMonth(-1),
+  })
+  const nextBtn = btn(
+    'btn btn-ghost btn-icon-sm cal-next',
+    'Next month',
+    'back',
+    { onclick: () => moveMonth(1) },
+  )
+  const todayBtn = btn('btn btn-secondary btn-sm', 'Today', undefined, {
+    onclick: () => {
+      const t = new Date()
+      view = { year: t.getFullYear(), month: t.getMonth() }
+      selectedKey = todayKey()
+      drawGrid()
+      void loadEvents()
+    },
+  })
+
+  function moveMonth(delta: number) {
+    view = addMonths(view.year, view.month, delta)
+    // Keep the selected day-of-month, clamped into the new month.
+    const day = parseDateKey(selectedKey)?.d ?? 1
+    const last = monthGrid(view.year, view.month).filter((c) => c.inMonth)
+    selectedKey = last[Math.min(day, last.length) - 1].key
+    drawGrid()
+    void loadEvents()
+  }
+
+  const drawPicker = () => {
+    newBtn.disabled = !selected
+    if (!calendars.length) {
+      pickerWrap.replaceChildren()
+      return
+    }
+    if (calendars.length === 1) {
+      pickerWrap.replaceChildren(
+        h('p', { className: 'muted cal-picker-label' }, calendarLabel(calendars[0])),
+      )
+      return
+    }
+    const sel = h(
+      'select',
+      { id: 'cal-picker', className: 'org-select', ariaLabel: 'Calendar' },
+      ...calendars.map((c, i) => h('option', { value: String(i) }, calendarLabel(c))),
+    ) as HTMLSelectElement
+    sel.value = String(Math.max(0, calendars.indexOf(selected!)))
+    sel.onchange = () => {
+      selected = calendars[Number(sel.value)] ?? null
+      void loadEvents()
+    }
+    pickerWrap.replaceChildren(
+      h('label', { htmlFor: 'cal-picker', className: 'cal-picker-label' }, 'Calendar'),
+      sel,
+    )
+  }
+
+  const drawGrid = () => {
+    monthTitle.textContent = monthLabel(view.year, view.month)
+    const today = todayKey()
+    grid.replaceChildren(
+      ...monthGrid(view.year, view.month).map((cell) => {
+        const count = byDay.get(cell.key)?.length ?? 0
+        const dots = h(
+          'span',
+          { className: 'cal-dots', 'aria-hidden': 'true' },
+          ...Array.from({ length: Math.min(count, 3) }, () =>
+            h('span', { className: 'cal-dot' }),
+          ),
+          ...(count > 3 ? [h('span', { className: 'cal-more' }, `+${count - 3}`)] : []),
+        )
+        return h(
+          'button',
+          {
+            type: 'button',
+            className:
+              'cal-day' +
+              (cell.inMonth ? '' : ' is-outside') +
+              (cell.key === today ? ' is-today' : '') +
+              (cell.key === selectedKey ? ' is-selected' : ''),
+            'aria-pressed': String(cell.key === selectedKey),
+            ariaLabel:
+              dayHeading(cell.key) +
+              (count ? `, ${count} event${count === 1 ? '' : 's'}` : ''),
+            onclick: () => {
+              selectedKey = cell.key
+              const p = parseDateKey(cell.key)!
+              if (p.y !== view.year || p.m !== view.month) {
+                view = { year: p.y, month: p.m }
+                drawGrid()
+                void loadEvents()
+              } else {
+                drawGrid()
+                drawAgenda()
+              }
+            },
+          },
+          h('span', { className: 'cal-day-num' }, String(cell.day)),
+          dots,
+        )
+      }),
+    )
+  }
+
+  const shortDay = (key: string) => {
+    const p = parseDateKey(key)
+    return p ? `${p.d} ${MONTHS_ID[p.m].slice(0, 3)}` : key
+  }
+  const eventRow = (occ: Occurrence) => {
+    const e = occ.event
+    const startKey = occ.start.slice(0, 10)
+    let endKey = occ.end.slice(0, 10)
+    if (occ.end.slice(11, 16) === '00:00' && endKey > startKey)
+      endKey = addDaysKey(endKey, -1)
+    const meta = [
+      ...(endKey > startKey ? [`${shortDay(startKey)} – ${shortDay(endKey)}`] : []),
+      ...(e.location ? [e.location] : []),
+      ...(e.recurrence !== 'none' ? [`Repeats ${e.recurrence}`] : []),
+      ...(e.attendees?.length ? [`${e.attendees.length} invited`] : []),
+    ].join(' · ')
+    return h(
+      'button',
+      {
+        type: 'button',
+        className: 'cal-event',
+        onclick: () => openEventSheet(e, startKey),
+      },
+      h(
+        'span',
+        { className: 'cal-event-time' },
+        e.all_day
+          ? 'All day'
+          : endKey > startKey
+            ? occ.start.slice(11, 16)
+            : `${occ.start.slice(11, 16)}–${occ.end.slice(11, 16)}`,
+      ),
+      h(
+        'span',
+        { className: 'cal-event-body' },
+        h('span', { className: 'cal-event-title' }, e.title),
+        ...(meta ? [h('span', { className: 'cal-event-meta' }, meta)] : []),
+      ),
+      icon('back', 'icon icon-sm cal-event-chevron'),
+    )
+  }
+
+  const drawAgenda = () => {
+    const list = byDay.get(selectedKey) ?? []
+    agenda.replaceChildren(
+      h('h3', { className: 'cal-agenda-title' }, dayHeading(selectedKey)),
+      ...(list.length
+        ? [h('div', { className: 'cal-event-list' }, ...list.map(eventRow))]
+        : [
+            h(
+              'div',
+              { className: 'cal-empty' },
+              emptyState('calendar', 'No events', 'Nothing scheduled for this day.'),
+            ),
+          ]),
+    )
+  }
+
+  const drawAll = () => {
+    drawGrid()
+    drawAgenda()
+  }
+
+  async function loadEvents(showSkeleton = true) {
+    if (!selected) {
+      byDay = new Map()
+      drawAll()
+      return
+    }
+    const seq = ++loadSeq
+    const cal = selected
+    grid.setAttribute('aria-busy', 'true')
+    if (showSkeleton) agenda.replaceChildren(skeleton(2))
+    try {
+      const { after, before } = gridRange(view.year, view.month)
+      const qs = new URLSearchParams({ after, before })
+      const { events } = await api<{ events: CalendarEvent[] }>(
+        `/api/v1/calendars/${encodeURIComponent(cal.mailbox_id)}/${encodeURIComponent(cal.calendar_id)}/events?${qs}`,
+      )
+      if (seq !== loadSeq) return
+      const cells = monthGrid(view.year, view.month)
+      byDay = groupByDay(
+        expandEvents(events ?? [], after, before),
+        cells[0].key,
+        addDaysKey(cells[41].key, 1),
+      )
+      status.replaceChildren()
+      drawAll()
+    } catch (err) {
+      if (seq !== loadSeq) return
+      if ((err as HttpError).status === 401) {
+        account = null
+        clearMailCache(true)
+        return renderLogin()
+      }
+      byDay = new Map()
+      status.replaceChildren(
+        errorState(calendarError(err), () => void loadEvents()),
+      )
+      drawAll()
+    } finally {
+      if (seq === loadSeq) grid.removeAttribute('aria-busy')
+    }
+  }
+
+  async function load() {
+    status.replaceChildren()
+    agenda.replaceChildren(skeleton(3))
+    try {
+      const { calendars: list } = await api<{ calendars: CalendarInfo[] }>(
+        '/api/v1/calendars',
+      )
+      calendars = list ?? []
+      selected =
+        calendars.find(
+          (c) =>
+            selected &&
+            c.mailbox_id === selected.mailbox_id &&
+            c.calendar_id === selected.calendar_id,
+        ) ?? pickDefaultCalendar(calendars)
+      drawPicker()
+      if (!selected) {
+        byDay = new Map()
+        status.replaceChildren(
+          emptyState(
+            'calendar',
+            'No calendar yet',
+            'No calendar is available for your mailboxes.',
+          ),
+        )
+        drawAll()
+        return
+      }
+      await loadEvents()
+    } catch (err) {
+      if ((err as HttpError).status === 401) {
+        account = null
+        clearMailCache(true)
+        return renderLogin()
+      }
+      drawPicker()
+      status.replaceChildren(errorState(calendarError(err), () => void load()))
+      drawAll()
+    }
+  }
+
+  // ----- create / edit sheet -----
+  function openEventSheet(existing: CalendarEvent | null, dateKey: string) {
+    if (!selected) return
+    const cal = selected
+    const resolvedTz =
+      Intl.DateTimeFormat().resolvedOptions().timeZone || 'Asia/Jakarta'
+    const nextHour = Math.min(new Date().getHours() + 1, 22)
+    const draft: EventDraft = existing
+      ? draftFromEvent(existing)
+      : {
+          title: '',
+          startKey: dateKey,
+          endKey: dateKey,
+          startTime:
+            dateKey === todayKey()
+              ? `${String(nextHour).padStart(2, '0')}:00`
+              : '09:00',
+          endTime:
+            dateKey === todayKey()
+              ? `${String(nextHour + 1).padStart(2, '0')}:00`
+              : '10:00',
+          allDay: false,
+          timezone: resolvedTz,
+          location: '',
+          description: '',
+          attendees: [],
+          recurrence: 'none',
+          reminderMinutes: null,
+        }
+
+    const input = (
+      id: string,
+      type: string,
+      value: string,
+      extra: Props = {},
+    ) =>
+      h('input', {
+        id,
+        type,
+        value,
+        className: 'cal-input',
+        autocomplete: 'off',
+        ...extra,
+      }) as HTMLInputElement
+    const select = (id: string, options: [string, string][], value: string) => {
+      // Keep an unknown server value selectable instead of silently
+      // rewriting it to the first option on save.
+      const opts = options.some(([v]) => v === value)
+        ? options
+        : [...options, [value, value] as [string, string]]
+      const sel = h(
+        'select',
+        { id, className: 'org-select' },
+        ...opts.map(([v, l]) => h('option', { value: v }, l)),
+      ) as HTMLSelectElement
+      sel.value = value
+      return sel
+    }
+    const field = (id: string, label: string, control: HTMLElement, hint?: string) =>
+      h(
+        'div',
+        { className: 'field' },
+        h('label', { htmlFor: id }, label),
+        control,
+        ...(hint ? [h('p', { className: 'field-hint' }, hint)] : []),
+      )
+
+    const title = input('cal-title', 'text', draft.title, {
+      placeholder: 'Event title',
+      maxlength: 200,
+    })
+    const startDate = input('cal-start-date', 'date', draft.startKey)
+    const endDate = input('cal-end-date', 'date', draft.endKey)
+    const startTime = input('cal-start-time', 'time', draft.startTime)
+    const endTime = input('cal-end-time', 'time', draft.endTime)
+    const allDay = h('input', {
+      id: 'cal-all-day',
+      type: 'checkbox',
+      checked: draft.allDay,
+    }) as HTMLInputElement
+    const tzOptions = [
+      ...new Set([
+        resolvedTz,
+        'Asia/Jakarta',
+        'Asia/Makassar',
+        'Asia/Jayapura',
+        draft.timezone,
+      ]),
+    ].filter(Boolean)
+    const timezone = select(
+      'cal-timezone',
+      tzOptions.map((z) => [z, z] as [string, string]),
+      draft.timezone || resolvedTz,
+    )
+    const location = input('cal-location', 'text', draft.location, {
+      placeholder: 'Place or link',
+      maxlength: 200,
+    })
+    const description = h('textarea', {
+      id: 'cal-description',
+      className: 'cal-input cal-textarea',
+      rows: 3,
+      maxlength: 5000,
+      placeholder: 'Notes',
+    }) as HTMLTextAreaElement
+    description.value = draft.description
+    const attendees = input(
+      'cal-attendees',
+      'text',
+      draft.attendees.join(', '),
+      { placeholder: 'name@example.com, other@example.com', spellcheck: false },
+    )
+    const recurrence = select(
+      'cal-recurrence',
+      [
+        ['none', 'Does not repeat'],
+        ['daily', 'Daily'],
+        ['weekly', 'Weekly'],
+        ['monthly', 'Monthly'],
+      ],
+      draft.recurrence,
+    )
+    const reminder = select(
+      'cal-reminder',
+      [
+        ['', 'No reminder'],
+        ['0', 'At start time'],
+        ['10', '10 minutes before'],
+        ['30', '30 minutes before'],
+        ['60', '1 hour before'],
+        ['1440', '1 day before'],
+      ],
+      draft.reminderMinutes == null ? '' : String(draft.reminderMinutes),
+    )
+    const err = h('div', { className: 'form-error', role: 'alert' })
+    const timeRow = h(
+      'div',
+      { className: 'cal-form-row' },
+      field('cal-start-time', 'Start time', startTime),
+      field('cal-end-time', 'End time', endTime),
+    )
+    const syncAllDay = () => {
+      timeRow.hidden = allDay.checked
+    }
+    allDay.onchange = syncAllDay
+    syncAllDay()
+    startDate.onchange = () => {
+      if (endDate.value < startDate.value) endDate.value = startDate.value
+    }
+
+    const save = h(
+      'button',
+      { type: 'submit', className: 'btn btn-primary' },
+      h('span', { className: 'btn-label' }, existing ? 'Save changes' : 'Create event'),
+    ) as HTMLButtonElement
+    const cancel = btn('btn btn-secondary', 'Cancel')
+    const deleteBtn = existing
+      ? btn('btn btn-danger cal-delete', 'Delete', 'trash')
+      : null
+    const form = h(
+      'form',
+      { className: 'cal-form' },
+      field('cal-title', 'Title', title),
+      h(
+        'div',
+        { className: 'cal-form-row' },
+        field('cal-start-date', 'Date', startDate),
+        field('cal-end-date', 'End date', endDate),
+      ),
+      h(
+        'label',
+        { className: 'cal-check', htmlFor: 'cal-all-day' },
+        allDay,
+        h('span', {}, 'All day'),
+      ),
+      timeRow,
+      h(
+        'div',
+        { className: 'cal-form-row' },
+        field('cal-recurrence', 'Repeat', recurrence),
+        field('cal-reminder', 'Reminder', reminder),
+      ),
+      field('cal-timezone', 'Timezone', timezone),
+      field('cal-location', 'Location', location),
+      field('cal-attendees', 'Attendees', attendees, 'Separate addresses with commas.'),
+      field('cal-description', 'Description', description),
+      ...(existing && existing.recurrence !== 'none'
+        ? [
+            h(
+              'p',
+              { className: 'field-hint' },
+              'This event repeats. Saving or deleting changes the whole series.',
+            ),
+          ]
+        : []),
+      err,
+      h(
+        'div',
+        { className: 'confirm-actions cal-actions' },
+        ...(deleteBtn ? [deleteBtn] : []),
+        h('span', { className: 'cal-actions-spacer' }),
+        cancel,
+        save,
+      ),
+    )
+    const d = h(
+      'dialog',
+      { className: 'confirm calendar-dialog' },
+      h('h2', {}, existing ? 'Edit event' : 'New event'),
+      h('p', { className: 'muted cal-dialog-cal' }, calendarLabel(cal)),
+      form,
+    ) as HTMLDialogElement
+    const close = () => {
+      if (d.open) d.close()
+      d.remove()
+    }
+    cancel.onclick = close
+    d.addEventListener('cancel', (e) => {
+      e.preventDefault()
+      close()
+    })
+
+    const base = `/api/v1/calendars/${encodeURIComponent(cal.mailbox_id)}/${encodeURIComponent(cal.calendar_id)}/events`
+    const afterChange = (focusKey: string) => {
+      const p = parseDateKey(focusKey)
+      if (p && (p.y !== view.year || p.m !== view.month))
+        view = { year: p.y, month: p.m }
+      selectedKey = focusKey
+      drawGrid()
+      void loadEvents(false)
+    }
+    const fail = (e: unknown) => {
+      if ((e as HttpError).status === 401) {
+        account = null
+        clearMailCache(true)
+        close()
+        return renderLogin()
+      }
+      err.textContent = calendarError(e)
+    }
+
+    form.onsubmit = async (e) => {
+      e.preventDefault()
+      const next: EventDraft = {
+        title: title.value,
+        startKey: startDate.value,
+        endKey: endDate.value,
+        startTime: startTime.value,
+        endTime: endTime.value,
+        allDay: allDay.checked,
+        timezone: timezone.value,
+        location: location.value,
+        description: description.value,
+        attendees: parseAttendees(attendees.value),
+        recurrence: recurrence.value as Recurrence,
+        reminderMinutes: reminder.value === '' ? null : Number(reminder.value),
+      }
+      const problem = validateEventDraft(next)
+      if (problem) {
+        err.textContent = problem
+        return
+      }
+      err.textContent = ''
+      const restore = busy(save, 'Saving…')
+      try {
+        if (existing) {
+          await api(`${base}/${encodeURIComponent(existing.id)}`, {
+            method: 'PATCH',
+            body: JSON.stringify(eventPayload(next)),
+          })
+          close()
+          toast('Event saved')
+        } else {
+          const r = await api<{ event: CalendarEvent; invite_sent?: boolean }>(
+            base,
+            { method: 'POST', body: JSON.stringify(eventPayload(next)) },
+          )
+          close()
+          toast(r.invite_sent ? 'Event created. Invites sent.' : 'Event created')
+        }
+        afterChange(next.startKey)
+      } catch (e2) {
+        restore()
+        fail(e2)
+      }
+    }
+
+    if (deleteBtn && existing) {
+      deleteBtn.onclick = async () => {
+        const series = existing.recurrence !== 'none'
+        const ok = await confirmDialog(
+          'Delete event?',
+          series
+            ? `“${existing.title}” repeats. Deleting removes the whole series.`
+            : `“${existing.title}” will be deleted.`,
+          'Delete',
+        )
+        if (!ok) return
+        const restore = busy(deleteBtn as HTMLButtonElement, 'Deleting…')
+        try {
+          await api(`${base}/${encodeURIComponent(existing.id)}`, {
+            method: 'DELETE',
+          })
+          close()
+          toast('Event deleted')
+          afterChange(selectedKey)
+        } catch (e2) {
+          restore()
+          fail(e2)
+        }
+      }
+    }
+
+    document.body.append(d)
+    d.showModal()
+    title.focus()
+  }
+
+  const booking = bookingPagesSection(
+    () => calendars,
+    () => selected,
+  )
+  app.className = 'app-shell'
+  app.replaceChildren(
+    topbar,
+    h(
+      'main',
+      { className: 'app-main organize' },
+      h(
+        'div',
+        { className: 'calendar-inner' },
+        h('h1', { className: 'pane-title' }, 'Calendar'),
+        pickerWrap,
+        h(
+          'section',
+          { className: 'cal-card' },
+          h(
+            'div',
+            { className: 'cal-toolbar' },
+            prevBtn,
+            monthTitle,
+            nextBtn,
+            todayBtn,
+            newBtn,
+          ),
+          status,
+          h(
+            'div',
+            { className: 'cal-weekdays', 'aria-hidden': 'true' },
+            ...WEEKDAYS_ID.map((w, i) =>
+              h('span', { className: i >= 5 ? 'is-weekend' : '' }, w),
+            ),
+          ),
+          grid,
+        ),
+        agenda,
+        booking,
+      ),
+    ),
+    mobileNav('calendar', account?.is_admin === true),
+  )
+  drawGrid()
+  await load()
+}
+
+// ---------- Booking pages (owner) + public booking ----------
+// Owner CRUD sits under the agenda in the Calendar screen. Guests
+// book at #/book/:slug with no account: the server returns open
+// slots in UTC and the guest picks a display zone (grouping lives in
+// booking-slots.ts). Booking paths are outside the offline
+// cache/queue scope, so a failed request surfaces as an error.
+
+const bookingErrors: Record<string, string> = {
+  invalid_booking: 'Check the details and try again.',
+  invalid_request: 'Check the details and try again.',
+  slot_taken: 'That time was just taken. Pick another slot.',
+  slug_taken: 'That slug is already in use. Pick another.',
+  not_found: 'That booking page no longer exists. Reload and try again.',
+  forbidden: 'You do not have access to that booking page.',
+  too_many_attempts: 'Too many attempts. Wait a bit and try again.',
+  turnstile_failed: errorText.turnstile_failed,
+  turnstile_unavailable: errorText.turnstile_unavailable,
+  mail_server_unavailable: errorText.mail_server_unavailable,
+  mail_server_error: errorText.mail_server_error,
+  database_unavailable: errorText.database_unavailable,
+  network: errorText.network,
+}
+const bookingError = (err: unknown) =>
+  bookingErrors[(err as HttpError).code] ||
+  (err as HttpError).messageText ||
+  'Something went wrong. Try again.'
+const bookingLink = (slug: string) =>
+  `${location.origin}${location.pathname}#/book/${slug}`
+const bookingAuthLost = () => {
+  account = null
+  clearMailCache(true)
+  renderLogin()
+}
+
+function bookingPagesSection(
+  getCalendars: () => CalendarInfo[],
+  getSelected: () => CalendarInfo | null,
+) {
+  let pages: BookingPage[] = []
+  let editingId: string | null = null
+  const bookingsByPage = new Map<string, Booking[]>()
+  const openBookings = new Set<string>()
+  const status = h('div', { className: 'cal-status' })
+  const list = h('div', { className: 'booking-list' })
+  const formWrap = h('div', { className: 'booking-form-wrap' })
+  const newBtn = btn('btn btn-primary btn-sm', 'New booking page', 'plus', {
+    onclick: () => openForm(null),
+  })
+  const section = h(
+    'section',
+    { className: 'cal-agenda booking-section', ariaLabel: 'Booking pages' },
+    h(
+      'div',
+      { className: 'booking-head' },
+      h('h3', { className: 'cal-agenda-title booking-title' }, 'Booking pages'),
+      newBtn,
+    ),
+    h(
+      'p',
+      { className: 'muted booking-intro' },
+      'Share a link and guests book a slot on your calendar. Guests need no account.',
+    ),
+    status,
+    formWrap,
+    list,
+  )
+
+  const fail = (err: unknown, retry?: () => void) => {
+    if ((err as HttpError).status === 401) return bookingAuthLost()
+    status.replaceChildren(errorState(bookingError(err), retry))
+  }
+
+  async function loadPages() {
+    try {
+      const r = await api<{ pages: BookingPage[] }>('/api/v1/booking/pages')
+      pages = r.pages ?? []
+      status.replaceChildren()
+      drawList()
+    } catch (err) {
+      fail(err, () => void loadPages())
+    }
+  }
+
+  function drawList() {
+    if (!pages.length) {
+      list.replaceChildren(
+        emptyState(
+          'calendar',
+          'No booking pages yet',
+          'Create one and share its link so guests can book time with you.',
+        ),
+      )
+      return
+    }
+    list.replaceChildren(...pages.map(pageCard))
+  }
+
+  async function loadBookings(page: BookingPage, box: HTMLElement) {
+    box.replaceChildren(h('p', { className: 'muted' }, 'Loading bookings…'))
+    try {
+      const r = await api<{ bookings: Booking[] }>(
+        `/api/v1/booking/pages/${encodeURIComponent(page.id)}/bookings`,
+      )
+      bookingsByPage.set(page.id, r.bookings ?? [])
+      drawBookings(page, box)
+    } catch (err) {
+      if ((err as HttpError).status === 401) return bookingAuthLost()
+      box.replaceChildren(
+        errorState(bookingError(err), () => void loadBookings(page, box)),
+      )
+    }
+  }
+
+  function drawBookings(page: BookingPage, box: HTMLElement) {
+    const upcoming = upcomingBookings(bookingsByPage.get(page.id) ?? [])
+    if (!upcoming.length) {
+      box.replaceChildren(
+        h('p', { className: 'muted booking-none' }, 'No upcoming bookings.'),
+      )
+      return
+    }
+    box.replaceChildren(
+      h(
+        'div',
+        { className: 'booking-rows' },
+        ...upcoming.map((b) => {
+          const when = formatBookingWhen(b.start_utc, b.end_utc, page.timezone)
+          const cancelBtn = btn('btn btn-ghost btn-sm', 'Cancel', undefined, {
+            onclick: async () => {
+              const ok = await confirmDialog(
+                'Cancel booking?',
+                `${b.guest_name} · ${when} (${page.timezone}) will be cancelled.`,
+                'Cancel booking',
+              )
+              if (!ok) return
+              const restore = busy(cancelBtn as HTMLButtonElement, 'Cancelling…')
+              try {
+                await api(
+                  `/api/v1/booking/pages/${encodeURIComponent(page.id)}/bookings/${encodeURIComponent(b.id)}/cancel`,
+                  { method: 'POST' },
+                )
+                toast('Booking cancelled')
+                await loadBookings(page, box)
+              } catch (err) {
+                restore()
+                fail(err)
+              }
+            },
+          })
+          return h(
+            'div',
+            { className: 'booking-row' },
+            h(
+              'div',
+              { className: 'booking-row-body' },
+              h('span', { className: 'booking-row-when' }, when),
+              h(
+                'span',
+                { className: 'booking-row-guest' },
+                `${b.guest_name} · ${b.guest_email}`,
+              ),
+              ...(b.note
+                ? [h('span', { className: 'booking-row-note' }, b.note)]
+                : []),
+            ),
+            cancelBtn,
+          )
+        }),
+      ),
+    )
+  }
+
+  function pageCard(page: BookingPage) {
+    const bookingsBox = h('div', { className: 'booking-bookings' })
+    const copyBtn = btn('btn btn-secondary btn-sm', 'Copy link', 'copy', {
+      onclick: async () => {
+        try {
+          await navigator.clipboard.writeText(bookingLink(page.slug))
+          toast('Booking link copied')
+        } catch {
+          toast(bookingLink(page.slug))
+        }
+      },
+    })
+    const editBtn = btn('btn btn-ghost btn-sm', 'Edit', 'pen', {
+      onclick: () => openForm(page),
+    })
+    const bookingsBtn = btn(
+      'btn btn-ghost btn-sm',
+      openBookings.has(page.id) ? 'Hide bookings' : 'Bookings',
+      'calendar',
+      {
+        onclick: () => {
+          if (openBookings.has(page.id)) {
+            openBookings.delete(page.id)
+            bookingsBox.replaceChildren()
+            ;(bookingsBtn.querySelector('.btn-label') as HTMLElement).textContent =
+              'Bookings'
+          } else {
+            openBookings.add(page.id)
+            ;(bookingsBtn.querySelector('.btn-label') as HTMLElement).textContent =
+              'Hide bookings'
+            void loadBookings(page, bookingsBox)
+          }
+        },
+      },
+    )
+    const deleteBtn = btn('btn btn-ghost btn-sm booking-delete', 'Delete', 'trash', {
+      onclick: async () => {
+        const ok = await confirmDialog(
+          'Delete booking page?',
+          `“${page.title}” and its public link will stop working. Existing bookings stay on your calendar.`,
+          'Delete',
+        )
+        if (!ok) return
+        const restore = busy(deleteBtn as HTMLButtonElement, 'Deleting…')
+        try {
+          await api(`/api/v1/booking/pages/${encodeURIComponent(page.id)}`, {
+            method: 'DELETE',
+          })
+          pages = pages.filter((p) => p.id !== page.id)
+          bookingsByPage.delete(page.id)
+          openBookings.delete(page.id)
+          if (editingId === page.id) {
+            editingId = null
+            formWrap.replaceChildren()
+          }
+          drawList()
+          toast('Booking page deleted')
+        } catch (err) {
+          restore()
+          fail(err)
+        }
+      },
+    })
+    if (openBookings.has(page.id)) void loadBookings(page, bookingsBox)
+    return h(
+      'article',
+      { className: 'booking-card' },
+      h(
+        'div',
+        { className: 'booking-card-head' },
+        h('h4', { className: 'booking-card-title' }, page.title),
+        h(
+          'span',
+          { className: `booking-badge${page.enabled ? '' : ' is-off'}` },
+          page.enabled ? 'Live' : 'Off',
+        ),
+      ),
+      h(
+        'p',
+        { className: 'booking-card-meta' },
+        `${page.duration_minutes} min · ${page.timezone}` +
+          (page.buffer_minutes ? ` · ${page.buffer_minutes} min buffer` : '') +
+          ` · book ${page.min_notice_hours}h to ${page.max_days_ahead} days ahead`,
+      ),
+      h(
+        'p',
+        { className: 'booking-card-link' },
+        h('a', { href: `#/book/${page.slug}`, className: 'link' }, bookingLink(page.slug)),
+      ),
+      h(
+        'div',
+        { className: 'booking-card-actions' },
+        copyBtn,
+        editBtn,
+        bookingsBtn,
+        deleteBtn,
+      ),
+      bookingsBox,
+    )
+  }
+
+  function openForm(existing: BookingPage | null) {
+    const calendars = getCalendars()
+    if (!existing && !calendars.length) {
+      status.replaceChildren(
+        errorState(
+          'No calendar is available yet, so there is nowhere to put bookings.',
+        ),
+      )
+      return
+    }
+    editingId = existing?.id ?? null
+    const hours: WorkingHours = existing
+      ? normalizeWorkingHours(existing.working_hours)
+      : defaultWorkingHours()
+
+    const input = (id: string, type: string, value: string, extra: Props = {}) =>
+      h('input', {
+        id,
+        type,
+        value,
+        className: 'cal-input',
+        autocomplete: 'off',
+        ...extra,
+      }) as HTMLInputElement
+    const select = (id: string, options: [string, string][], value: string) => {
+      const opts = options.some(([v]) => v === value)
+        ? options
+        : [...options, [value, value] as [string, string]]
+      const sel = h(
+        'select',
+        { id, className: 'org-select' },
+        ...opts.map(([v, l]) => h('option', { value: v }, l)),
+      ) as HTMLSelectElement
+      sel.value = value
+      return sel
+    }
+    const field = (id: string, label: string, control: HTMLElement, hint?: HTMLElement) =>
+      h(
+        'div',
+        { className: 'field' },
+        h('label', { htmlFor: id }, label),
+        control,
+        ...(hint ? [hint] : []),
+      )
+
+    const title = input('booking-title', 'text', existing?.title ?? '', {
+      placeholder: 'Konsultasi 30 menit',
+      maxlength: 200,
+    })
+    const slug = input('booking-slug', 'text', existing?.slug ?? '', {
+      placeholder: 'konsultasi',
+      maxlength: 64,
+      spellcheck: false,
+      autocapitalize: 'off',
+    })
+    const slugPreview = h('p', { className: 'field-hint booking-slug-preview' })
+    const drawSlugPreview = () => {
+      slugPreview.textContent = `Public link: ${bookingLink(slug.value.trim() || 'your-slug')}`
+    }
+    let slugTouched = !!existing
+    slug.addEventListener('input', () => {
+      slugTouched = true
+      drawSlugPreview()
+    })
+    title.addEventListener('input', () => {
+      if (!slugTouched) {
+        slug.value = slugify(title.value)
+        drawSlugPreview()
+      }
+    })
+    drawSlugPreview()
+
+    const duration = select(
+      'booking-duration',
+      BOOKING_DURATIONS.map(
+        (d) => [String(d), `${d} minutes`] as [string, string],
+      ),
+      String(existing?.duration_minutes ?? 30),
+    )
+    const timezone = select(
+      'booking-timezone',
+      BOOKING_TIMEZONES.map((z) => [z, z] as [string, string]),
+      existing?.timezone ?? 'Asia/Jakarta',
+    )
+    const buffer = input('booking-buffer', 'number', String(existing?.buffer_minutes ?? 0), {
+      min: 0,
+      max: 240,
+      step: 5,
+      inputMode: 'numeric',
+    })
+    const minNotice = input(
+      'booking-min-notice',
+      'number',
+      String(existing?.min_notice_hours ?? 4),
+      { min: 0, max: 720, step: 1, inputMode: 'numeric' },
+    )
+    const maxDays = input(
+      'booking-max-days',
+      'number',
+      String(existing?.max_days_ahead ?? 30),
+      { min: 1, max: 365, step: 1, inputMode: 'numeric' },
+    )
+    const enabled = h('input', {
+      id: 'booking-enabled',
+      type: 'checkbox',
+      checked: existing?.enabled ?? true,
+    }) as HTMLInputElement
+
+    // Calendar is fixed after creation (PATCH takes no mailbox/calendar),
+    // so the picker only exists on the create form.
+    let calendarSelect: HTMLSelectElement | null = null
+    let calendarField: HTMLElement
+    if (existing) {
+      const cal = calendars.find(
+        (c) =>
+          c.mailbox_id === existing.mailbox_id &&
+          c.calendar_id === existing.calendar_id,
+      )
+      calendarField = field(
+        'booking-calendar',
+        'Calendar',
+        h(
+          'p',
+          { className: 'muted booking-calendar-fixed', id: 'booking-calendar' },
+          cal ? calendarLabel(cal) : 'Calendar stays as set at creation.',
+        ),
+      )
+    } else {
+      calendarSelect = h(
+        'select',
+        { id: 'booking-calendar', className: 'org-select' },
+        ...calendars.map((c, i) => h('option', { value: String(i) }, calendarLabel(c))),
+      ) as HTMLSelectElement
+      const sel = getSelected()
+      calendarSelect.value = String(
+        Math.max(0, sel ? calendars.indexOf(sel) : 0),
+      )
+      calendarField = field('booking-calendar', 'Calendar', calendarSelect)
+    }
+
+    const dayRows = WEEKDAY_KEYS.map((day) => {
+      const win = hours[day]
+      const on = h('input', {
+        id: `booking-${day}-on`,
+        type: 'checkbox',
+        checked: !!win,
+        ariaLabel: `${WEEKDAY_LABELS[day]} open for bookings`,
+      }) as HTMLInputElement
+      const start = input(`booking-${day}-start`, 'time', win?.[0] ?? '09:00', {
+        ariaLabel: `${WEEKDAY_LABELS[day]} start`,
+      })
+      const end = input(`booking-${day}-end`, 'time', win?.[1] ?? '17:00', {
+        ariaLabel: `${WEEKDAY_LABELS[day]} end`,
+      })
+      const sync = () => {
+        start.disabled = !on.checked
+        end.disabled = !on.checked
+      }
+      on.onchange = sync
+      sync()
+      const row = h(
+        'div',
+        { className: 'booking-day-row' },
+        h(
+          'label',
+          { className: 'cal-check booking-day-name', htmlFor: `booking-${day}-on` },
+          on,
+          h('span', {}, WEEKDAY_LABELS[day]),
+        ),
+        start,
+        h('span', { className: 'muted', 'aria-hidden': 'true' }, '–'),
+        end,
+      )
+      return { day, on, start, end, row }
+    })
+
+    const err = h('div', { className: 'form-error', role: 'alert' })
+    const save = h(
+      'button',
+      { type: 'submit', className: 'btn btn-primary' },
+      h('span', { className: 'btn-label' }, existing ? 'Save changes' : 'Create booking page'),
+    ) as HTMLButtonElement
+    const cancel = btn('btn btn-secondary', 'Cancel', undefined, {
+      onclick: () => {
+        editingId = null
+        formWrap.replaceChildren()
+      },
+    })
+    const form = h(
+      'form',
+      { className: 'cal-form booking-form' },
+      h('h4', { className: 'booking-form-title' }, existing ? 'Edit booking page' : 'New booking page'),
+      field('booking-title', 'Title', title),
+      field('booking-slug', 'Slug', slug, slugPreview),
+      calendarField,
+      h(
+        'div',
+        { className: 'cal-form-row' },
+        field('booking-duration', 'Duration', duration),
+        field('booking-timezone', 'Timezone', timezone),
+      ),
+      h(
+        'div',
+        { className: 'cal-form-row booking-num-row' },
+        field('booking-buffer', 'Buffer (minutes)', buffer),
+        field('booking-min-notice', 'Minimum notice (hours)', minNotice),
+        field('booking-max-days', 'Bookable days ahead', maxDays),
+      ),
+      h(
+        'label',
+        { className: 'cal-check', htmlFor: 'booking-enabled' },
+        enabled,
+        h('span', {}, 'Page is live (guests can book)'),
+      ),
+      h(
+        'div',
+        { className: 'field' },
+        h('span', { className: 'booking-hours-label' }, 'Working hours'),
+        h('div', { className: 'booking-days' }, ...dayRows.map((r) => r.row)),
+      ),
+      err,
+      h('div', { className: 'confirm-actions cal-actions' }, cancel, save),
+    )
+    form.onsubmit = async (e) => {
+      e.preventDefault()
+      const working_hours = {} as WorkingHours
+      for (const r of dayRows)
+        working_hours[r.day] = r.on.checked ? [r.start.value, r.end.value] : null
+      const draft: BookingPageDraft = {
+        slug: slug.value.trim(),
+        title: title.value.trim(),
+        duration_minutes: Number(duration.value),
+        timezone: timezone.value,
+        buffer_minutes: Number(buffer.value),
+        min_notice_hours: Number(minNotice.value),
+        max_days_ahead: Number(maxDays.value),
+        enabled: enabled.checked,
+        working_hours,
+      }
+      const problem = validateBookingPageDraft(draft)
+      if (problem) {
+        err.textContent = problem
+        return
+      }
+      err.textContent = ''
+      const restore = busy(save, 'Saving…')
+      try {
+        if (existing) {
+          await api(`/api/v1/booking/pages/${encodeURIComponent(existing.id)}`, {
+            method: 'PATCH',
+            body: JSON.stringify(draft),
+          })
+          toast('Booking page saved')
+        } else {
+          const cal = calendars[Number(calendarSelect?.value ?? 0)]
+          await api('/api/v1/booking/pages', {
+            method: 'POST',
+            body: JSON.stringify({
+              mailbox_id: cal.mailbox_id,
+              calendar_id: cal.calendar_id,
+              ...draft,
+            }),
+          })
+          toast('Booking page created')
+        }
+        editingId = null
+        formWrap.replaceChildren()
+        await loadPages()
+      } catch (err2) {
+        restore()
+        if ((err2 as HttpError).status === 401) return bookingAuthLost()
+        err.textContent = bookingError(err2)
+      }
+    }
+    formWrap.replaceChildren(form)
+    form.scrollIntoView({ block: 'nearest' })
+    title.focus({ preventScroll: true })
+  }
+
+  list.replaceChildren(skeleton(2))
+  void loadPages()
+  return section
+}
+
+// Public guest page: #/book/:slug, no account. Mobile first: pick a
+// slot chip, then the form appears under the days.
+async function renderBook(slug: string) {
+  setPage({
+    title: 'Book a time',
+    description: 'Pick a time that works for you.',
+    path: `/#/book/${slug}`,
+    noindex: true,
+  })
+  const card = h('section', { className: 'auth-card book-card' }, skeleton(3))
+  simplePage('auth-main book-main', card)
+
+  let page: PublicBookingPage
+  let slots: string[] = []
+  try {
+    const r = await api<{ page: PublicBookingPage; slots: string[] }>(
+      `/api/v1/book/${encodeURIComponent(slug)}`,
+    )
+    page = r.page
+    slots = r.slots ?? []
+  } catch (err) {
+    const gone = (err as HttpError).status === 404
+    card.replaceChildren(
+      emptyState(
+        'calendar',
+        gone ? 'This booking page is not available' : 'Could not load this page',
+        gone
+          ? 'The link may be wrong, or bookings are closed right now.'
+          : bookingError(err),
+      ),
+      ...(gone
+        ? []
+        : [
+            btn('btn btn-secondary', 'Try again', 'refresh', {
+              onclick: () => void renderBook(slug),
+            }),
+          ]),
+    )
+    return
+  }
+  setPage({
+    title: `${page.title} · Book`,
+    description: `Book ${page.duration_minutes} minutes with ${page.owner_name}.`,
+    path: `/#/book/${slug}`,
+    noindex: true,
+  })
+
+  let zone = guestTimeZoneOptions(page.timezone)[0] ?? page.timezone
+  let selectedSlot: string | null = null
+  const status = h('div', { className: 'form-error', role: 'alert' })
+  const setStatus = (msg: string) =>
+    status.replaceChildren(
+      ...(msg ? [icon('alert'), h('span', {}, msg)] : []),
+    )
+  const daysWrap = h('div', { className: 'book-days' })
+  const summary = h('p', { className: 'book-summary' })
+
+  const zoneSelect = h(
+    'select',
+    { id: 'book-timezone', className: 'org-select', ariaLabel: 'Timezone' },
+    ...guestTimeZoneOptions(page.timezone).map((z) =>
+      h('option', { value: z }, z),
+    ),
+  ) as HTMLSelectElement
+  zoneSelect.value = zone
+  zoneSelect.onchange = () => {
+    zone = zoneSelect.value
+    drawDays()
+    drawSummary()
+  }
+
+  const name = h('input', {
+    id: 'book-name',
+    type: 'text',
+    className: 'cal-input',
+    autocomplete: 'name',
+    maxlength: 200,
+    placeholder: 'Your name',
+  }) as HTMLInputElement
+  const email = h('input', {
+    id: 'book-email',
+    type: 'email',
+    className: 'cal-input',
+    autocomplete: 'email',
+    inputMode: 'email',
+    spellcheck: false,
+    placeholder: 'you@example.com',
+  }) as HTMLInputElement
+  const note = h('textarea', {
+    id: 'book-note',
+    className: 'cal-input cal-textarea',
+    rows: 3,
+    maxlength: 1000,
+    placeholder: 'Anything the host should know? (optional)',
+  }) as HTMLTextAreaElement
+  const turnstileSlot = h('div', { className: 'book-turnstile' })
+  // Mounted lazily when the form first shows, so the widget never
+  // renders inside a hidden container.
+  let turnstile: ReturnType<typeof mountTurnstile> | null = null
+  const ensureTurnstile = () => {
+    if (!SITE.turnstileSiteKey || turnstile) return
+    turnstile = mountTurnstile('booking', setStatus)
+    turnstileSlot.replaceChildren(turnstile.box)
+  }
+  const submit = h(
+    'button',
+    { type: 'submit', className: 'btn btn-primary btn-block' },
+    h('span', { className: 'btn-label' }, 'Confirm booking'),
+  ) as HTMLButtonElement
+  const bookField = (id: string, label: string, control: HTMLElement) =>
+    h(
+      'div',
+      { className: 'field' },
+      h('label', { htmlFor: id }, label),
+      control,
+    )
+  const form = h(
+    'form',
+    { className: 'cal-form book-form' },
+    summary,
+    bookField('book-name', 'Name', name),
+    bookField('book-email', 'Email', email),
+    bookField('book-note', 'Note', note),
+    turnstileSlot,
+    status,
+    submit,
+  )
+  form.hidden = true
+
+  const drawSummary = () => {
+    summary.textContent = selectedSlot
+      ? `${formatBookingWhen(selectedSlot, null, zone)} (${zone}) · ${page.duration_minutes} minutes with ${page.owner_name}`
+      : ''
+  }
+  function drawDays() {
+    const days = groupSlotsByDay(slots, zone)
+    if (!days.length) {
+      daysWrap.replaceChildren(
+        emptyState(
+          'clock',
+          'No open times',
+          'There are no bookable slots right now. Check back later.',
+        ),
+      )
+      return
+    }
+    daysWrap.replaceChildren(
+      ...days.map((day) =>
+        h(
+          'div',
+          { className: 'book-day' },
+          h('h3', { className: 'book-day-title' }, day.heading),
+          h(
+            'div',
+            { className: 'book-slots' },
+            ...day.slots.map((slot) =>
+              h(
+                'button',
+                {
+                  type: 'button',
+                  className:
+                    'book-slot' +
+                    (slot.startUtc === selectedSlot ? ' is-selected' : ''),
+                  'aria-pressed': String(slot.startUtc === selectedSlot),
+                  onclick: () => {
+                    selectedSlot = slot.startUtc
+                    setStatus('')
+                    drawDays()
+                    drawSummary()
+                    form.hidden = false
+                    ensureTurnstile()
+                    form.scrollIntoView({ block: 'nearest' })
+                    if (!name.value) name.focus({ preventScroll: true })
+                  },
+                },
+                slot.timeLabel,
+              ),
+            ),
+          ),
+        ),
+      ),
+    )
+  }
+
+  form.onsubmit = async (e) => {
+    e.preventDefault()
+    setStatus('')
+    if (!selectedSlot) {
+      setStatus('Pick a time first.')
+      return
+    }
+    if (!name.value.trim()) {
+      setStatus('Enter your name.')
+      name.focus()
+      return
+    }
+    if (!/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(email.value.trim())) {
+      setStatus('That doesn’t look like an email address.')
+      email.focus()
+      return
+    }
+    if (SITE.turnstileSiteKey && !turnstile?.token) {
+      setStatus(
+        turnstile?.failed
+          ? 'Verification could not load. Check your connection and refresh.'
+          : 'Please wait for the verification to finish.',
+      )
+      return
+    }
+    const startUtc = selectedSlot
+    const restore = busy(submit, 'Booking…')
+    try {
+      const r = await api<{
+        booking: { start_utc: string; end_utc: string }
+        confirmation_sent: boolean
+      }>(`/api/v1/book/${encodeURIComponent(slug)}`, {
+        method: 'POST',
+        body: JSON.stringify({
+          name: name.value.trim(),
+          email: email.value.trim(),
+          note: note.value.trim(),
+          start_utc: startUtc,
+          turnstile_token: turnstile?.token ?? undefined,
+        }),
+      })
+      turnstile?.reset()
+      card.replaceChildren(
+        emptyState(
+          'check',
+          'You’re booked',
+          `${page.title} with ${page.owner_name}`,
+        ),
+        h(
+          'p',
+          { className: 'book-success-when' },
+          `${formatBookingWhen(r.booking.start_utc, r.booking.end_utc, zone)} (${zone})`,
+        ),
+        h(
+          'p',
+          { className: 'muted book-success-note' },
+          r.confirmation_sent
+            ? `A confirmation email is on its way to ${email.value.trim()}.`
+            : 'No confirmation email was sent. Note the time above.',
+        ),
+      )
+      window.scrollTo(0, 0)
+    } catch (err) {
+      restore()
+      turnstile?.reset()
+      const code = (err as HttpError).code
+      if (code === 'slot_taken') {
+        // Refresh the open slots so the guest picks from what is
+        // actually left; keep their typed details.
+        selectedSlot = null
+        drawSummary()
+        try {
+          const r = await api<{ page: PublicBookingPage; slots: string[] }>(
+            `/api/v1/book/${encodeURIComponent(slug)}`,
+          )
+          slots = r.slots ?? []
+        } catch {
+          /* keep the stale list; the message still explains */
+        }
+        drawDays()
+        setStatus('That time was just taken. Pick another slot above.')
+        daysWrap.scrollIntoView({ block: 'nearest' })
+        return
+      }
+      setStatus(bookingError(err))
+    }
+  }
+
+  card.replaceChildren(
+    h('p', { className: 'book-owner' }, page.owner_name),
+    h('h1', { className: 'book-title' }, page.title),
+    h(
+      'p',
+      { className: 'muted book-meta' },
+      `${page.duration_minutes} minutes · host timezone ${page.timezone}`,
+    ),
+    h(
+      'div',
+      { className: 'field book-zone' },
+      h('label', { htmlFor: 'book-timezone' }, 'Times shown in'),
+      zoneSelect,
+    ),
+    daysWrap,
+    form,
+  )
+  drawDays()
 }
 
 // ---------- Temp inbox ----------
@@ -9858,6 +11648,17 @@ function route() {
   stopTemp()
   window.scrollTo(0, 0)
   const r = location.hash.replace(/^#/, '') || '/'
+  if (r.startsWith('/book/')) {
+    // Public guest booking: no session needed, checked before the
+    // signed-in routes so a shared link works logged out.
+    let slug = r.slice(6)
+    try {
+      slug = decodeURIComponent(slug)
+    } catch {
+      /* malformed escape: server will 404 the raw slug */
+    }
+    return renderBook(slug)
+  }
   if (r === '/temp') {
     const saved = savedTemp()
     if (saved) {
@@ -9891,17 +11692,20 @@ function route() {
   const page =
     r === '/organize'
       ? renderOrganize()
-      : r === '/dmarc'
-        ? renderDmarc()
-        : r === '/admin'
-          ? renderAdmin()
-          : view
-            ? renderMailbox(view)
-            : undefined
+      : r === '/calendar'
+        ? renderCalendar()
+        : r === '/dmarc'
+          ? renderDmarc()
+          : r === '/admin'
+            ? renderAdmin()
+            : view
+              ? renderMailbox(view)
+              : undefined
   if (!page) return renderNotFound()
   page.catch((err) => {
     if ((err as HttpError).status === 401) {
       account = null
+      clearMailCache(true) // session loss: no cached mail survives
       return renderLogin()
     }
     setPage({
@@ -9925,4 +11729,5 @@ function route() {
 }
 window.addEventListener('hashchange', route)
 initSite()
+initOffline()
 route()

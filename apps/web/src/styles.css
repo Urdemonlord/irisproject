@@ -921,6 +921,34 @@ button.account-chip:hover {
 .thread-row.unread .thread-count {
   background: var(--iris-vermilion);
 }
+.thread-expand {
+  flex: none;
+  width: 36px;
+  height: 44px;
+  display: grid;
+  place-items: center;
+  background: none;
+  border: 0;
+  color: var(--iris-graphite);
+}
+.thread-chevron {
+  width: 8px;
+  height: 8px;
+  border-right: 2px solid currentColor;
+  border-bottom: 2px solid currentColor;
+  transform: rotate(-45deg);
+  transition: transform var(--iris-dur-fast) var(--iris-ease);
+}
+.thread-expand.is-open .thread-chevron {
+  transform: rotate(45deg);
+}
+.privacy-toggle {
+  display: flex;
+  align-items: center;
+  gap: var(--iris-space-3);
+  min-height: 44px;
+  cursor: pointer;
+}
 .thread-messages {
   border-top: var(--iris-rule-hair);
   background: var(--iris-cream-sunk);
@@ -2442,6 +2470,24 @@ div.form-error:not(:empty) {
   margin-left: auto;
 }
 
+/* Offline banner */
+.offline-banner {
+  position: fixed;
+  z-index: 69;
+  left: 50%;
+  bottom: var(--iris-space-6);
+  transform: translateX(-50%);
+  padding: var(--iris-space-2) var(--iris-space-4);
+  background: var(--iris-ink);
+  color: var(--iris-cream);
+  font-family: var(--iris-font-mono);
+  font-size: var(--iris-text-xs);
+  letter-spacing: var(--iris-tracking-label);
+  text-transform: uppercase;
+  white-space: nowrap;
+  box-shadow: 4px 4px 0 var(--iris-vermilion);
+}
+
 /* Toast */
 .toast {
   position: fixed;
@@ -2877,21 +2923,24 @@ dialog.confirm h2 {
   .nav-organize {
     display: flex;
   }
-  /* Phone bottom bar order matches mobileNav: Mail, Temp, Organize, DMARC, Admin. */
+  /* Phone bottom bar order matches mobileNav: Mail, Calendar, Temp, Organize, DMARC, Admin. */
   .sidebar .nav-mail {
     order: 1;
   }
-  .sidebar .nav-temp {
+  .sidebar .nav-calendar {
     order: 2;
   }
-  .sidebar .nav-organize {
+  .sidebar .nav-temp {
     order: 3;
   }
-  .sidebar .nav-dmarc {
+  .sidebar .nav-organize {
     order: 4;
   }
-  .sidebar .nav-admin {
+  .sidebar .nav-dmarc {
     order: 5;
+  }
+  .sidebar .nav-admin {
+    order: 6;
   }
   /* The temp start page has the section nav on phones now; lift the
    * footer content above the fixed bar. (Padding on main cannot move
@@ -3794,4 +3843,573 @@ dialog.confirm h2 {
   height: 100%;
   background: var(--iris-ink);
   transition: width 0.3s ease;
+}
+
+/* ---------- Calendar ---------- */
+.calendar-inner {
+  width: 100%;
+  max-width: 860px;
+  margin: 0 auto;
+  padding: var(--iris-space-6) var(--iris-space-4) var(--iris-space-10);
+  display: flex;
+  flex-direction: column;
+  gap: var(--iris-space-4);
+}
+.cal-picker {
+  display: flex;
+  align-items: center;
+  gap: var(--iris-space-3);
+}
+.cal-picker .org-select {
+  max-width: 420px;
+}
+.cal-picker-label {
+  font-family: var(--iris-font-mono);
+  font-size: var(--iris-text-label);
+  letter-spacing: var(--iris-tracking-label);
+  text-transform: uppercase;
+  color: var(--iris-graphite);
+}
+p.cal-picker-label {
+  font-family: var(--iris-font-ui);
+  font-size: var(--iris-text-sm);
+  letter-spacing: normal;
+  text-transform: none;
+}
+.cal-card {
+  padding: var(--iris-space-5);
+  border: 1.5px solid var(--iris-ink);
+  border-radius: var(--iris-radius-1);
+  background: var(--iris-surface);
+}
+.cal-toolbar {
+  display: flex;
+  align-items: center;
+  gap: var(--iris-space-2);
+  margin-bottom: var(--iris-space-4);
+}
+.cal-month {
+  font-family: var(--iris-font-display);
+  font-weight: 800;
+  font-size: var(--iris-text-h4);
+  letter-spacing: var(--iris-tracking-display);
+  min-width: 0;
+}
+.cal-next .icon {
+  transform: scaleX(-1);
+}
+.cal-new {
+  margin-left: auto;
+}
+.cal-status:empty {
+  display: none;
+}
+.cal-status {
+  margin-bottom: var(--iris-space-3);
+}
+.cal-weekdays {
+  display: grid;
+  grid-template-columns: repeat(7, 1fr);
+  margin-bottom: var(--iris-space-1);
+}
+.cal-weekdays span {
+  text-align: center;
+  font-family: var(--iris-font-mono);
+  font-size: var(--iris-text-label);
+  letter-spacing: var(--iris-tracking-label);
+  text-transform: uppercase;
+  color: var(--iris-graphite);
+  padding: var(--iris-space-1) 0;
+}
+.cal-weekdays .is-weekend {
+  color: var(--iris-vermilion);
+}
+.cal-grid {
+  display: grid;
+  grid-template-columns: repeat(7, 1fr);
+  border-top: var(--iris-rule-hair);
+  border-left: var(--iris-rule-hair);
+}
+.cal-day {
+  min-height: 64px;
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  gap: var(--iris-space-1);
+  padding: var(--iris-space-2) var(--iris-space-1);
+  background: none;
+  border: 0;
+  border-right: var(--iris-rule-hair);
+  border-bottom: var(--iris-rule-hair);
+  color: var(--iris-text);
+  font-size: var(--iris-text-sm);
+}
+.cal-day:hover {
+  background: var(--iris-cream-sunk);
+}
+.cal-day.is-outside {
+  color: var(--iris-stone);
+}
+.cal-day-num {
+  display: grid;
+  place-items: center;
+  width: 28px;
+  height: 28px;
+  border-radius: var(--iris-radius-dot);
+  font-variant-numeric: tabular-nums;
+}
+.cal-day.is-today .cal-day-num {
+  box-shadow: inset 0 0 0 2px var(--iris-vermilion);
+  color: var(--iris-vermilion);
+  font-weight: 700;
+}
+.cal-day.is-selected {
+  background: var(--iris-cream-sunk);
+}
+.cal-day.is-selected .cal-day-num {
+  background: var(--iris-ink);
+  color: var(--iris-cream);
+}
+.cal-day.is-selected.is-today .cal-day-num {
+  background: var(--iris-vermilion);
+  color: var(--iris-on-accent);
+  box-shadow: none;
+}
+.cal-dots {
+  display: flex;
+  align-items: center;
+  gap: 3px;
+  min-height: 6px;
+}
+.cal-dot {
+  width: 6px;
+  height: 6px;
+  border-radius: var(--iris-radius-dot);
+  background: var(--iris-vermilion);
+}
+.cal-more {
+  font-family: var(--iris-font-mono);
+  font-size: var(--iris-text-label);
+  color: var(--iris-vermilion);
+  font-weight: 600;
+}
+.cal-agenda {
+  padding: var(--iris-space-5);
+  border: 1.5px solid var(--iris-ink);
+  border-radius: var(--iris-radius-1);
+  background: var(--iris-surface);
+}
+.cal-agenda-title {
+  font-family: var(--iris-font-display);
+  font-weight: 800;
+  font-size: var(--iris-text-h4);
+  margin-bottom: var(--iris-space-3);
+}
+.cal-event-list {
+  display: flex;
+  flex-direction: column;
+  border-top: var(--iris-rule-hair);
+}
+.cal-event {
+  display: flex;
+  align-items: center;
+  gap: var(--iris-space-3);
+  width: 100%;
+  min-height: var(--iris-touch-target);
+  padding: var(--iris-space-2) var(--iris-space-1);
+  background: none;
+  border: 0;
+  border-bottom: var(--iris-rule-hair);
+  text-align: left;
+  color: var(--iris-text);
+}
+.cal-event:hover {
+  background: var(--iris-cream-sunk);
+}
+.cal-event-time {
+  flex: none;
+  width: 92px;
+  font-family: var(--iris-font-mono);
+  font-size: var(--iris-text-xs);
+  font-variant-numeric: tabular-nums;
+  color: var(--iris-vermilion);
+  font-weight: 600;
+}
+.cal-event-body {
+  flex: 1;
+  min-width: 0;
+  display: flex;
+  flex-direction: column;
+}
+.cal-event-title {
+  font-weight: 600;
+  overflow-wrap: anywhere;
+}
+.cal-event-meta {
+  font-size: var(--iris-text-xs);
+  color: var(--iris-text-secondary);
+  overflow-wrap: anywhere;
+}
+.cal-event-chevron {
+  flex: none;
+  transform: scaleX(-1);
+  color: var(--iris-graphite);
+}
+.cal-empty .empty {
+  padding: var(--iris-space-6) var(--iris-space-4);
+}
+
+/* Create/edit sheet: confirm dialog, wider, scrolls on phones. */
+dialog.calendar-dialog {
+  max-width: 520px;
+  max-height: calc(100dvh - 32px);
+  overflow-y: auto;
+}
+.cal-dialog-cal {
+  font-size: var(--iris-text-sm);
+  margin-bottom: var(--iris-space-4);
+}
+.cal-form {
+  display: flex;
+  flex-direction: column;
+  gap: var(--iris-space-3);
+}
+.cal-form-row {
+  display: grid;
+  grid-template-columns: 1fr 1fr;
+  gap: var(--iris-space-3);
+}
+.cal-form-row[hidden] {
+  display: none;
+}
+.cal-input {
+  width: 100%;
+  height: 42px;
+  padding: 0 var(--iris-space-3);
+  border: 1.5px solid var(--iris-stone);
+  border-radius: var(--iris-radius-1);
+  background: var(--iris-cream-raised);
+  color: var(--iris-text);
+  font-size: 1rem;
+}
+.cal-textarea {
+  height: auto;
+  min-height: 72px;
+  padding: var(--iris-space-2) var(--iris-space-3);
+  resize: vertical;
+}
+.cal-input:focus {
+  outline: none;
+  border-color: var(--iris-ink);
+  box-shadow: 0 0 0 3px rgb(22 19 15 / 0.12);
+}
+.cal-check {
+  display: flex;
+  align-items: center;
+  gap: var(--iris-space-2);
+  min-height: 32px;
+  font-size: var(--iris-text-sm);
+  font-weight: 600;
+  cursor: pointer;
+}
+.cal-check input {
+  width: 20px;
+  height: 20px;
+  accent-color: var(--iris-vermilion);
+}
+.cal-actions {
+  flex-wrap: wrap;
+}
+.cal-actions-spacer {
+  flex: 1;
+}
+@media (max-width: 767px) {
+  .calendar-inner {
+    padding: var(--iris-space-4) var(--iris-space-3)
+      calc(var(--iris-space-10) + 72px);
+  }
+  .cal-card,
+  .cal-agenda {
+    padding: var(--iris-space-3);
+  }
+  .cal-day {
+    min-height: 52px;
+    padding: var(--iris-space-1) 0;
+  }
+  .cal-month {
+    font-size: var(--iris-text-base);
+  }
+  .cal-toolbar .cal-new .btn-label {
+    display: none;
+  }
+  .cal-event-time {
+    width: 76px;
+  }
+  .cal-form-row {
+    grid-template-columns: 1fr;
+  }
+  dialog.calendar-dialog {
+    padding: var(--iris-space-4);
+  }
+}
+
+/* ---------- Booking pages (owner, in Calendar) ---------- */
+.booking-head {
+  display: flex;
+  align-items: center;
+  gap: var(--iris-space-3);
+}
+.booking-title {
+  margin-bottom: 0;
+}
+.booking-head .btn {
+  margin-left: auto;
+  flex: none;
+}
+.booking-intro {
+  margin: var(--iris-space-2) 0 var(--iris-space-4);
+  font-size: var(--iris-text-sm);
+}
+.booking-list {
+  display: flex;
+  flex-direction: column;
+  gap: var(--iris-space-3);
+}
+.booking-card {
+  border: var(--iris-rule-hair);
+  border-radius: var(--iris-radius-1);
+  padding: var(--iris-space-4);
+  display: flex;
+  flex-direction: column;
+  gap: var(--iris-space-2);
+}
+.booking-card-head {
+  display: flex;
+  align-items: center;
+  gap: var(--iris-space-2);
+}
+.booking-card-title {
+  font-family: var(--iris-font-display);
+  font-weight: 800;
+  font-size: var(--iris-text-base);
+  overflow-wrap: anywhere;
+}
+.booking-badge {
+  flex: none;
+  font-family: var(--iris-font-mono);
+  font-size: var(--iris-text-label);
+  letter-spacing: var(--iris-tracking-label);
+  text-transform: uppercase;
+  color: var(--iris-success);
+  border: 1.5px solid var(--iris-success);
+  border-radius: var(--iris-radius-1);
+  padding: 1px var(--iris-space-2);
+}
+.booking-badge.is-off {
+  color: var(--iris-graphite);
+  border-color: var(--iris-stone);
+}
+.booking-card-meta {
+  font-size: var(--iris-text-xs);
+  color: var(--iris-text-secondary);
+}
+.booking-card-link {
+  font-size: var(--iris-text-sm);
+  overflow-wrap: anywhere;
+}
+.booking-card-actions {
+  display: flex;
+  flex-wrap: wrap;
+  gap: var(--iris-space-2);
+}
+.booking-delete {
+  color: var(--iris-danger);
+}
+.booking-bookings:empty {
+  display: none;
+}
+.booking-none {
+  font-size: var(--iris-text-sm);
+  padding-top: var(--iris-space-2);
+}
+.booking-rows {
+  display: flex;
+  flex-direction: column;
+  border-top: var(--iris-rule-hair);
+}
+.booking-row {
+  display: flex;
+  align-items: center;
+  gap: var(--iris-space-3);
+  padding: var(--iris-space-2) 0;
+  border-bottom: var(--iris-rule-hair);
+}
+.booking-row-body {
+  flex: 1;
+  min-width: 0;
+  display: flex;
+  flex-direction: column;
+}
+.booking-row-when {
+  font-weight: 600;
+  font-size: var(--iris-text-sm);
+}
+.booking-row-guest,
+.booking-row-note {
+  font-size: var(--iris-text-xs);
+  color: var(--iris-text-secondary);
+  overflow-wrap: anywhere;
+}
+.booking-form-wrap:empty {
+  display: none;
+}
+.booking-form {
+  border: 1.5px solid var(--iris-ink);
+  border-radius: var(--iris-radius-1);
+  padding: var(--iris-space-4);
+  margin-bottom: var(--iris-space-4);
+  background: var(--iris-cream-raised);
+}
+.booking-form-title {
+  font-family: var(--iris-font-display);
+  font-weight: 800;
+  font-size: var(--iris-text-base);
+}
+.booking-slug-preview {
+  overflow-wrap: anywhere;
+}
+.booking-calendar-fixed {
+  font-size: var(--iris-text-sm);
+  min-height: 42px;
+  display: flex;
+  align-items: center;
+}
+.booking-num-row {
+  grid-template-columns: 1fr 1fr 1fr;
+}
+.booking-hours-label {
+  font-family: var(--iris-font-mono);
+  font-size: var(--iris-text-label);
+  letter-spacing: var(--iris-tracking-label);
+  text-transform: uppercase;
+  color: var(--iris-graphite);
+}
+.booking-days {
+  display: flex;
+  flex-direction: column;
+  gap: var(--iris-space-1);
+}
+.booking-day-row {
+  display: grid;
+  grid-template-columns: minmax(118px, 1fr) 104px auto 104px;
+  align-items: center;
+  gap: var(--iris-space-2);
+}
+.booking-day-row .cal-input {
+  height: 38px;
+  padding: 0 var(--iris-space-2);
+}
+.booking-day-row .cal-input:disabled {
+  opacity: 0.45;
+}
+.booking-day-name {
+  min-height: 38px;
+}
+
+/* ---------- Public booking page (#/book/:slug), mobile first ---------- */
+.book-main {
+  place-items: start center;
+  padding: var(--iris-space-6) var(--iris-space-3) var(--iris-space-10);
+}
+.book-card {
+  max-width: 560px;
+  gap: var(--iris-space-4);
+  padding: var(--iris-space-6) var(--iris-space-5);
+}
+.book-owner {
+  font-family: var(--iris-font-mono);
+  font-size: var(--iris-text-label);
+  letter-spacing: var(--iris-tracking-label);
+  text-transform: uppercase;
+  color: var(--iris-graphite);
+  overflow-wrap: anywhere;
+}
+.book-title {
+  overflow-wrap: anywhere;
+}
+.book-meta {
+  font-size: var(--iris-text-sm);
+}
+.book-days {
+  display: flex;
+  flex-direction: column;
+  gap: var(--iris-space-5);
+}
+.book-day-title {
+  font-family: var(--iris-font-display);
+  font-weight: 800;
+  font-size: var(--iris-text-base);
+  margin-bottom: var(--iris-space-2);
+}
+.book-slots {
+  display: grid;
+  grid-template-columns: repeat(auto-fill, minmax(84px, 1fr));
+  gap: var(--iris-space-2);
+}
+.book-slot {
+  min-height: var(--iris-touch-target);
+  padding: var(--iris-space-2);
+  border: 1.5px solid var(--iris-stone);
+  border-radius: var(--iris-radius-1);
+  background: var(--iris-cream-raised);
+  color: var(--iris-text);
+  font-family: var(--iris-font-mono);
+  font-size: var(--iris-text-sm);
+  font-variant-numeric: tabular-nums;
+  cursor: pointer;
+}
+.book-slot:hover {
+  border-color: var(--iris-ink);
+  background: var(--iris-cream-sunk);
+}
+.book-slot.is-selected {
+  background: var(--iris-ink);
+  border-color: var(--iris-ink);
+  color: var(--iris-cream);
+  font-weight: 700;
+}
+.book-form[hidden] {
+  display: none;
+}
+.book-summary {
+  font-weight: 600;
+  font-size: var(--iris-text-sm);
+  border-top: var(--iris-rule-hair);
+  padding-top: var(--iris-space-4);
+}
+.book-turnstile:empty {
+  display: none;
+}
+.book-success-when {
+  font-weight: 700;
+  text-align: center;
+}
+.book-success-note {
+  font-size: var(--iris-text-sm);
+  text-align: center;
+}
+@media (max-width: 767px) {
+  .booking-num-row {
+    grid-template-columns: 1fr;
+  }
+  .booking-day-row {
+    grid-template-columns: minmax(96px, 1fr) 92px auto 92px;
+    gap: var(--iris-space-1);
+  }
+  .booking-card {
+    padding: var(--iris-space-3);
+  }
+  .book-card {
+    padding: var(--iris-space-5) var(--iris-space-4);
+  }
 }
