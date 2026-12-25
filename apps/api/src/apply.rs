@@ -85,6 +85,7 @@ use iris_config::{
     is_admin_email,
     limits::{
         ACTIVE_PER_CLIENT, IP_CREATES_PER_HOUR, MAX_ALIASES_PER_USER, MAX_CONTACTS_PER_USER,
+        MAX_FAILED_LOGINS, MAX_FAILED_LOGINS_PER_IP, MAX_FAILED_LOGINS_PER_IP_PER_MINUTE,
         MAX_FILTERS, MAX_FILTER_VALUE_CHARS, MAX_LABELS, SENDS_PER_HOUR,
     },
 };
@@ -319,6 +320,36 @@ async fn undo_alias_on_server(admin: &AdminClient, account_id: &str, local: &str
     }
 }
 
+/// Local parts that name a company function. Members may not claim
+/// them as personal aliases; owner/admin may. The first token counts,
+/// so `admin-team`, `support.id` and `billing+2026` are reserved too.
+const RESERVED_ALIAS_LOCALS: &[&str] = &[
+    "abuse",
+    "admin",
+    "administrator",
+    "billing",
+    "finance",
+    "helpdesk",
+    "hostmaster",
+    "legal",
+    "mailer-daemon",
+    "no-reply",
+    "noreply",
+    "owner",
+    "postmaster",
+    "root",
+    "security",
+    "support",
+    "system",
+    "webmaster",
+];
+
+fn is_reserved_alias_local(local: &str) -> bool {
+    let lower = local.to_lowercase();
+    let first = lower.split(['+', '.', '_', '-']).next().unwrap_or_default();
+    RESERVED_ALIAS_LOCALS.contains(&lower.as_str()) || RESERVED_ALIAS_LOCALS.contains(&first)
+}
+
 /// Creates an alias on one of the caller's own mailboxes, through
 /// the apply path: snapshot the aggregate under `organize_lock`,
 /// decide purely, write the server first, mirror second, undo the
@@ -365,6 +396,13 @@ pub(crate) async fn create_alias(
             AliasError::AliasTaken => ApiError(StatusCode::CONFLICT, "alias_taken"),
             AliasError::AliasLimitReached => ApiError(StatusCode::CONFLICT, "alias_limit_reached"),
         })?;
+    // Authoritative local parts are company functions, not personal
+    // aliases: a member claiming admin@ or billing@ impersonates the
+    // function and receives its mail. Owner/admin may still create
+    // them (that is how the function gets staffed).
+    if !u.is_admin() && is_reserved_alias_local(&plan.local) {
+        return Err(ApiError(StatusCode::FORBIDDEN, "alias_reserved"));
+    }
     // The address is globally unique, so a mirror row on any other
     // mailbox refuses the create before any server write.
     if mailbox::is_address_taken(&s.pool, address).await? {
@@ -561,20 +599,17 @@ pub(crate) async fn delete_alias(
     })
 }
 
-/// True when the caller may manage `domain`'s catch-all: they own a
-/// mailbox on that domain, or their company role is owner/admin.
+/// True when the caller may manage `domain`'s catch-all. Catch-all
+/// intercepts mail for the whole domain, so it is an owner/admin
+/// power only. Owning a mailbox on the domain is not enough: in the
+/// company model every member has one, and the old mailbox check
+/// let any member take over the domain's catch-all.
 pub(crate) async fn can_manage_domain(
-    s: &AppState,
+    _s: &AppState,
     u: &CurrentUser,
-    domain: &str,
+    _domain: &str,
 ) -> Result<bool, ApiError> {
-    if u.is_admin() {
-        return Ok(true);
-    }
-    let emails = mailbox::active_mailbox_emails(&s.pool, &u.user_id).await?;
-    Ok(emails
-        .iter()
-        .any(|e| domain_of(e).is_some_and(|d| d.eq_ignore_ascii_case(domain))))
+    Ok(u.is_admin())
 }
 
 /// What the server write of a catch-all leaves behind: the domain
@@ -694,23 +729,120 @@ pub(crate) async fn set_catch_all(
     Ok(target)
 }
 
-/// Verify credentials with a real JMAP login, then mint a per-session
-/// app password for the account. Returns (mail-server account id,
-/// credential id, app secret). A wrong password answers 401, like login.
-async fn verify_and_mint(
+/// Rate limit for mailbox credential checks (link and unlock),
+/// mirroring login: failed attempts count against the target
+/// account, the calling user, and the caller IP, in the same
+/// `rate_limit_events` table and with the same caps as login.
+/// Link and unlock share one bucket per target: both verify the
+/// same password, so separate buckets would double the guesses.
+/// Callers hold `organize_lock`, so the count-then-verify sequence
+/// cannot burst in parallel the way login can.
+fn mailbox_credential_subjects(u: &CurrentUser, email: &str) -> [String; 3] {
+    [
+        auth::hash_token(&format!("mailbox-cred:{email}")),
+        auth::hash_token(&format!("mailbox-cred-user:{}", u.user_id)),
+        auth::hash_token(&format!("mailbox-cred-ip:{}", u.ip)),
+    ]
+}
+
+async fn check_mailbox_credential_rate_limit(
+    s: &AppState,
+    u: &CurrentUser,
+    email: &str,
+) -> Result<(), ApiError> {
+    let subjects = mailbox_credential_subjects(u, email);
+    let caps = [
+        MAX_FAILED_LOGINS,
+        MAX_FAILED_LOGINS,
+        MAX_FAILED_LOGINS_PER_IP,
+    ];
+    let since = (chrono::Utc::now() - chrono::Duration::minutes(15)).to_rfc3339();
+    for (subject, cap) in subjects.iter().zip(caps) {
+        let failures: i64 = sqlx::query_scalar(
+            "SELECT COUNT(*) FROM rate_limit_events \
+             WHERE subject_hash=? AND action='mailbox_cred' \
+             AND outcome='blocked' AND occurred_at>?",
+        )
+        .bind(subject)
+        .bind(&since)
+        .fetch_one(&s.pool)
+        .await?;
+        if failures >= cap {
+            return Err(ApiError(StatusCode::TOO_MANY_REQUESTS, "too_many_attempts"));
+        }
+    }
+    // Burst bucket, same shape as login: at most 5 failures per
+    // minute per IP.
+    let since_minute = (chrono::Utc::now() - chrono::Duration::minutes(1)).to_rfc3339();
+    let ip_failures_minute: i64 = sqlx::query_scalar(
+        "SELECT COUNT(*) FROM rate_limit_events \
+         WHERE subject_hash=? AND action='mailbox_cred' \
+         AND outcome='blocked' AND occurred_at>?",
+    )
+    .bind(&subjects[2])
+    .bind(&since_minute)
+    .fetch_one(&s.pool)
+    .await?;
+    if ip_failures_minute >= MAX_FAILED_LOGINS_PER_IP_PER_MINUTE {
+        return Err(ApiError(StatusCode::TOO_MANY_REQUESTS, "too_many_attempts"));
+    }
+    Ok(())
+}
+
+async fn record_mailbox_credential_failure(s: &AppState, u: &CurrentUser, email: &str) {
+    for subject in mailbox_credential_subjects(u, email) {
+        let _ = sqlx::query(
+            "INSERT INTO rate_limit_events (id,subject_hash,action,occurred_at,outcome) \
+             VALUES (?,?,'mailbox_cred',?,'blocked')",
+        )
+        .bind(uuid::Uuid::new_v4().to_string())
+        .bind(&subject)
+        .bind(auth::now())
+        .execute(&s.pool)
+        .await;
+    }
+    audit::record(
+        &s.pool,
+        Some(&u.user_id),
+        &u.email,
+        audit::LOGIN_FAILURE,
+        Some("mailbox"),
+        None,
+        json!({ "target_email": email }),
+        Some(&u.ip),
+    )
+    .await;
+}
+
+/// Verify credentials with a real JMAP login under the rate limit
+/// above. A wrong password answers 401 and records a failure in
+/// every bucket, exactly like login. Returns the account id.
+async fn verify_mailbox_credentials(
+    s: &AppState,
+    u: &CurrentUser,
+    email: &str,
+    password: &str,
+) -> Result<String, ApiError> {
+    check_mailbox_credential_rate_limit(s, u, email).await?;
+    match s.jmap.login(email, password).await {
+        Ok(account_id) => Ok(account_id),
+        Err(iris_mail::MailError::Auth) => {
+            record_mailbox_credential_failure(s, u, email).await;
+            Err(ApiError(StatusCode::UNAUTHORIZED, "invalid_credentials"))
+        }
+        Err(e) => Err(e.into()),
+    }
+}
+
+/// Mint a per-session app password for a verified account.
+/// Returns (credential id, app secret).
+async fn mint_app_password(
     s: &AppState,
     email: &str,
     password: &str,
-) -> Result<(String, String, String), ApiError> {
-    let account_id = match s.jmap.login(email, password).await {
-        Ok(a) => a,
-        Err(iris_mail::MailError::Auth) => {
-            return Err(ApiError(StatusCode::UNAUTHORIZED, "invalid_credentials"));
-        }
-        Err(e) => return Err(e.into()),
-    };
+) -> Result<(String, String), ApiError> {
     let expiry = auth::expiry_at();
-    let (cred_id, app_secret) = s
+    let minted = s
         .jmap
         .create_app_password(
             email,
@@ -719,7 +851,7 @@ async fn verify_and_mint(
             &expiry.to_rfc3339_opts(chrono::SecondsFormat::Secs, true),
         )
         .await?;
-    Ok((account_id, cred_id, app_secret))
+    Ok(minted)
 }
 
 /// Best-effort compensation for a minted app password whose mirror
@@ -762,10 +894,17 @@ pub(crate) async fn link_mailbox(
     password: &str,
 ) -> Result<LinkedMailbox, ApiError> {
     let _guard = s.organize_lock.lock().await;
+    // Verify first, duplicate check second: answering 409 before
+    // the password check told any caller which addresses are
+    // already linked. A wrong password now answers the same 401
+    // whether the address is taken or not, and the failure counts
+    // against the rate limit. The mint still runs after the
+    // duplicate check, so a refused link leaves no credential.
+    let account_id = verify_mailbox_credentials(s, u, email, password).await?;
     if mailbox::is_mailbox_address_taken(&s.pool, email).await? {
         return Err(ApiError(StatusCode::CONFLICT, "mailbox_already_linked"));
     }
-    let (account_id, cred_id, app_secret) = verify_and_mint(s, email, password).await?;
+    let (cred_id, app_secret) = mint_app_password(s, email, password).await?;
     let now = auth::now();
     let mailbox_id = uuid::Uuid::new_v4().to_string();
     let mirror = mailbox::LinkedMailboxMirror {
@@ -859,7 +998,8 @@ pub(crate) async fn unlock_mailbox(
         },
         None => None,
     };
-    let (_account, cred_id, app_secret) = verify_and_mint(s, &mb.email, password).await?;
+    verify_mailbox_credentials(s, u, &mb.email, password).await?;
+    let (cred_id, app_secret) = mint_app_password(s, &mb.email, password).await?;
     if let (Some((_, old_id)), Some(old_pass)) = (&old, &old_pass) {
         let _ = s
             .jmap

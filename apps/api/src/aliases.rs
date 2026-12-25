@@ -202,7 +202,8 @@ pub(crate) async fn list_domains(State(s): S, Extension(u): Extension<CurrentUse
 }
 
 /// GET /api/v1/domains/catch-all. Every catch-all setting the caller
-/// may manage, in one request backed by a single domain-catalog read:
+/// may manage (owner/admin only; members get empty lists), in one
+/// request backed by a single domain-catalog read:
 /// the web used to GET each domain in turn (four concurrent workers,
 /// still one whole-catalog read per domain under `organize_lock`),
 /// which made an admin with many domains pay one catalog read per
@@ -221,40 +222,17 @@ pub(crate) async fn list_catch_alls(
     Extension(u): Extension<CurrentUser>,
 ) -> ApiResult {
     let admin = admin_client(&s)?;
-    let is_admin = u.is_admin();
-    let mut managed: Vec<String> = if is_admin {
-        Vec::new()
-    } else {
-        let emails = mailbox::active_mailbox_emails(&s.pool, &u.user_id).await?;
-        emails
-            .iter()
-            .filter_map(|e| domain_of(e).map(|d| d.to_lowercase()))
-            .collect()
-    };
-    let catalog = admin.list_domains().await?;
-    let mut catch_alls = Vec::new();
-    let mut missing = Vec::new();
-    if is_admin {
-        for d in &catalog {
-            catch_alls.push(catch_all_json(
-                &d.name.to_lowercase(),
-                d.catch_all.as_deref(),
-            ));
-        }
-    } else {
-        managed.sort();
-        managed.dedup();
-        for name in &managed {
-            match catalog.iter().find(|d| d.name.eq_ignore_ascii_case(name)) {
-                Some(d) => catch_alls.push(catch_all_json(
-                    &d.name.to_lowercase(),
-                    d.catch_all.as_deref(),
-                )),
-                None => missing.push(json!({ "name": name })),
-            }
-        }
+    // Catch-all is owner/admin only (see apply::can_manage_domain):
+    // a member manages none, and the catalog is not even read.
+    if !u.is_admin() {
+        return Ok(Json(json!({ "catch_alls": [], "missing": [] })).into_response());
     }
-    Ok(Json(json!({ "catch_alls": catch_alls, "missing": missing })).into_response())
+    let catalog = admin.list_domains().await?;
+    let catch_alls: Vec<_> = catalog
+        .iter()
+        .map(|d| catch_all_json(&d.name.to_lowercase(), d.catch_all.as_deref()))
+        .collect();
+    Ok(Json(json!({ "catch_alls": catch_alls, "missing": [] })).into_response())
 }
 
 /// GET /api/v1/domains/:domain/catch-all. The server is the source of
@@ -902,6 +880,12 @@ mod tests {
         }
     }
 
+    fn admin_user() -> CurrentUser {
+        let mut u = user();
+        u.role = "admin".into();
+        u
+    }
+
     fn other_user() -> CurrentUser {
         CurrentUser {
             user_id: "u2".into(),
@@ -1466,19 +1450,50 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn reserved_alias_locals_refused_for_member_allowed_for_admin() {
+        let fake = fake_mgmt().await;
+        let s = state(&fake, "admin", vec![]).await;
+        for address in [
+            "admin@x.id",
+            "support@x.id",
+            "billing-team@x.id",
+            "postmaster@x.id",
+            "abuse@x.id",
+            "security+alerts@x.id",
+        ] {
+            let err = create(&s, user(), address, "mb1").await.unwrap_err();
+            assert_eq!(err.0, StatusCode::FORBIDDEN, "{address}");
+            assert_eq!(err.1, "alias_reserved", "{address}");
+        }
+        // Nothing reached the server for the refused creates.
+        assert!(requests(&fake).is_empty());
+        // Owner/admin may staff the function.
+        let res = create(&s, admin_user(), "support@x.id", "mb1")
+            .await
+            .unwrap();
+        assert_eq!(res.status(), StatusCode::OK);
+        // Ordinary personal aliases still work for members.
+        create_ok(&s, "sales@x.id").await;
+    }
+
+    #[tokio::test]
     async fn catch_all_get_and_set_round_trip() {
         let fake = fake_mgmt().await;
         let s = state(&fake, "admin", vec![]).await;
-        let res = get_catch_all(State(s.clone()), Extension(user()), Path("x.id".into()))
-            .await
-            .unwrap();
+        let res = get_catch_all(
+            State(s.clone()),
+            Extension(admin_user()),
+            Path("x.id".into()),
+        )
+        .await
+        .unwrap();
         let body = to_bytes(res.into_body(), 4096).await.unwrap();
         let v: serde_json::Value = serde_json::from_slice(&body).unwrap();
         assert_eq!(v["enabled"], false);
         assert!(v["target_address"].is_null());
         let res = set_catch_all(
             State(s.clone()),
-            Extension(user()),
+            Extension(admin_user()),
             Path("x.id".into()),
             Json(SetCatchAllBody {
                 target_address: Some("me@x.id".into()),
@@ -1510,7 +1525,7 @@ mod tests {
         // Disabling clears it again.
         set_catch_all(
             State(s.clone()),
-            Extension(user()),
+            Extension(admin_user()),
             Path("x.id".into()),
             Json(SetCatchAllBody {
                 target_address: None,
@@ -1528,22 +1543,36 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn catch_all_refuses_foreign_domain_and_bad_target() {
+    async fn catch_all_member_refused_even_on_own_domain() {
         let fake = fake_mgmt().await;
         let s = state(&fake, "admin", vec![]).await;
-        // y.id has no mailbox of this user.
-        let err = get_catch_all(State(s.clone()), Extension(user()), Path("y.id".into()))
+        // A member with a mailbox on x.id still may not read or set
+        // the domain catch-all: that is owner/admin only.
+        let err = get_catch_all(State(s.clone()), Extension(user()), Path("x.id".into()))
             .await
             .unwrap_err();
         assert_eq!(err.0, StatusCode::FORBIDDEN);
-        // A target on another domain, or not an address at all.
+        let err = set_catch_all(
+            State(s.clone()),
+            Extension(user()),
+            Path("x.id".into()),
+            Json(SetCatchAllBody {
+                target_address: Some("me@x.id".into()),
+            }),
+        )
+        .await
+        .unwrap_err();
+        assert_eq!(err.0, StatusCode::FORBIDDEN);
+        // The server is never asked, so nothing leaks or changes.
+        assert!(requests(&fake).is_empty());
+        // An admin still gets input validation and 404s.
         for bad in [
             Some("me@y.id".to_string()),
             Some("not-an-email".to_string()),
         ] {
             let err = set_catch_all(
                 State(s.clone()),
-                Extension(user()),
+                Extension(admin_user()),
                 Path("x.id".into()),
                 Json(SetCatchAllBody {
                     target_address: bad,
@@ -1553,28 +1582,13 @@ mod tests {
             .unwrap_err();
             assert_eq!(err.0, StatusCode::BAD_REQUEST);
         }
-        // A domain the caller owns no mailbox on is forbidden — the
-        // server is never asked, so its existence does not leak.
-        for domain in ["y.id", "nope.id"] {
-            let err = get_catch_all(State(s.clone()), Extension(user()), Path(domain.into()))
-                .await
-                .unwrap_err();
-            assert_eq!(err.0, StatusCode::FORBIDDEN, "{domain}");
-        }
-        // An admin asking for a domain the server does not know gets 404.
-        let s_admin = app_state(
-            s.pool.clone(),
-            fake.base_url.clone(),
-            "admin",
-            vec!["admin@x.id".into()],
-        );
-        let mut admin = user();
-        admin.email = "admin@x.id".into();
-        admin.user_id = "u-admin".into();
-        admin.role = "admin".into();
-        let err = get_catch_all(State(s_admin), Extension(admin), Path("nope.id".into()))
-            .await
-            .unwrap_err();
+        let err = get_catch_all(
+            State(s.clone()),
+            Extension(admin_user()),
+            Path("nope.id".into()),
+        )
+        .await
+        .unwrap_err();
         assert_eq!(err.0, StatusCode::NOT_FOUND);
     }
 
@@ -1619,29 +1633,17 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn list_catch_alls_non_admin_sees_own_domains_and_missing() {
+    async fn list_catch_alls_member_sees_empty_and_catalog_unread() {
         let fake = fake_mgmt().await;
         let s = state(&fake, "admin", vec![]).await;
-        // A second mailbox on a domain the server does not know.
-        sqlx::query(
-            "INSERT INTO permanent_mailboxes (id,user_id,email_address,mail_server_account_id,status,created_at,updated_at) VALUES ('mb-z','u1','me@z.id','acct-me','active','2026-01-01T00:00:00Z','2026-01-01T00:00:00Z')",
-        )
-        .execute(&s.pool)
-        .await
-        .unwrap();
         let res = list_catch_alls(State(s.clone()), Extension(user()))
             .await
             .unwrap();
         let body = to_bytes(res.into_body(), 4096).await.unwrap();
         let v: serde_json::Value = serde_json::from_slice(&body).unwrap();
-        assert_eq!(
-            v["catch_alls"],
-            json!([{"domain": "x.id", "target_address": null, "enabled": false}])
-        );
-        assert_eq!(v["missing"], json!([{"name": "z.id"}]));
-        // y.id is on the server but not the caller's, so it leaks
-        // neither as a setting nor as missing.
-        assert!(!body.windows(4).any(|w| w == b"y.id"));
+        assert_eq!(v["catch_alls"], json!([]));
+        assert_eq!(v["missing"], json!([]));
+        assert!(requests(&fake).is_empty());
     }
 
     #[tokio::test]
@@ -1664,7 +1666,7 @@ mod tests {
         fake.drop_next_domain_set_response(true);
         let res = set_catch_all(
             State(s.clone()),
-            Extension(user()),
+            Extension(admin_user()),
             Path("x.id".into()),
             Json(SetCatchAllBody {
                 target_address: Some("me@x.id".into()),
@@ -1695,7 +1697,7 @@ mod tests {
         fake.drop_next_domain_set_response(false);
         let err = set_catch_all(
             State(s.clone()),
-            Extension(user()),
+            Extension(admin_user()),
             Path("x.id".into()),
             Json(SetCatchAllBody {
                 target_address: Some("me@x.id".into()),
@@ -1716,9 +1718,13 @@ mod tests {
                 .unwrap();
         assert!(mirror.is_none());
         // Server and mirror both keep the old (unset) target.
-        let res = get_catch_all(State(s.clone()), Extension(user()), Path("x.id".into()))
-            .await
-            .unwrap();
+        let res = get_catch_all(
+            State(s.clone()),
+            Extension(admin_user()),
+            Path("x.id".into()),
+        )
+        .await
+        .unwrap();
         let body = to_bytes(res.into_body(), 4096).await.unwrap();
         let v: serde_json::Value = serde_json::from_slice(&body).unwrap();
         assert_eq!(v["enabled"], false);
@@ -1735,7 +1741,7 @@ mod tests {
         fake.malformed_next_domain_set_response(true);
         let res = set_catch_all(
             State(s.clone()),
-            Extension(user()),
+            Extension(admin_user()),
             Path("x.id".into()),
             Json(SetCatchAllBody {
                 target_address: Some("me@x.id".into()),
@@ -1766,7 +1772,7 @@ mod tests {
         fake.malformed_next_domain_set_response(false);
         let err = set_catch_all(
             State(s.clone()),
-            Extension(user()),
+            Extension(admin_user()),
             Path("x.id".into()),
             Json(SetCatchAllBody {
                 target_address: Some("me@x.id".into()),
@@ -1787,9 +1793,13 @@ mod tests {
                 .unwrap();
         assert!(mirror.is_none());
         // Server and mirror both keep the old (unset) target.
-        let res = get_catch_all(State(s.clone()), Extension(user()), Path("x.id".into()))
-            .await
-            .unwrap();
+        let res = get_catch_all(
+            State(s.clone()),
+            Extension(admin_user()),
+            Path("x.id".into()),
+        )
+        .await
+        .unwrap();
         let body = to_bytes(res.into_body(), 4096).await.unwrap();
         let v: serde_json::Value = serde_json::from_slice(&body).unwrap();
         assert_eq!(v["enabled"], false);
