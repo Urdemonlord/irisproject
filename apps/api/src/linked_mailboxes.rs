@@ -841,6 +841,42 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn failure_recording_is_atomic_across_buckets() {
+        let fake = fake_jmap().await;
+        let s = state(&fake).await;
+        // Fail the second bucket insert (calling user). The first
+        // bucket (target account) must roll back with it: a partial
+        // write would leave buckets counted unevenly.
+        let user_subject = auth::hash_token("mailbox-cred-user:u1");
+        sqlx::query(&format!(
+            "CREATE TRIGGER fail_user_bucket BEFORE INSERT ON rate_limit_events \
+             WHEN NEW.subject_hash='{user_subject}' \
+             BEGIN SELECT RAISE(ABORT,'boom'); END"
+        ))
+        .execute(&s.pool)
+        .await
+        .unwrap();
+        let err = link(
+            State(s.clone()),
+            Extension(user()),
+            Json(LinkBody {
+                email: "bob@x.id".into(),
+                password: wrong_pass(),
+            }),
+        )
+        .await
+        .unwrap_err();
+        assert_eq!(err.0, StatusCode::UNAUTHORIZED);
+        let recorded: i64 = sqlx::query_scalar(
+            "SELECT COUNT(*) FROM rate_limit_events WHERE action='mailbox_cred'",
+        )
+        .fetch_one(&s.pool)
+        .await
+        .unwrap();
+        assert_eq!(recorded, 0);
+    }
+
+    #[tokio::test]
     async fn unlock_refused_when_target_account_bucket_full() {
         let fake = fake_jmap().await;
         let s = state(&fake).await;

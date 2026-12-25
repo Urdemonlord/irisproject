@@ -1460,6 +1460,10 @@ mod tests {
             "postmaster@x.id",
             "abuse@x.id",
             "security+alerts@x.id",
+            "mailer-daemon-team@x.id",
+            "no-reply-x@x.id",
+            "supportteam@x.id",
+            "support123@x.id",
         ] {
             let err = create(&s, user(), address, "mb1").await.unwrap_err();
             assert_eq!(err.0, StatusCode::FORBIDDEN, "{address}");
@@ -1472,8 +1476,11 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(res.status(), StatusCode::OK);
-        // Ordinary personal aliases still work for members.
+        // Ordinary personal aliases still work for members, also
+        // names that merely contain a reserved word mid-word.
         create_ok(&s, "sales@x.id").await;
+        create_ok(&s, "mysupport@x.id").await;
+        create_ok(&s, "teamadmin@x.id").await;
     }
 
     #[tokio::test]
