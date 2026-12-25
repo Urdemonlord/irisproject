@@ -798,6 +798,119 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn link_and_unlock_failures_rate_limited_like_login() {
+        let fake = fake_jmap().await;
+        let s = state(&fake).await;
+        // Five wrong link passwords inside a minute exhaust the
+        // per-IP burst bucket, same cap as login. The sixth attempt
+        // is refused before any mail-server call, even with the
+        // right password.
+        for _ in 0..5 {
+            let err = link(
+                State(s.clone()),
+                Extension(user()),
+                Json(LinkBody {
+                    email: "bob@x.id".into(),
+                    password: wrong_pass(),
+                }),
+            )
+            .await
+            .unwrap_err();
+            assert_eq!(err.0, StatusCode::UNAUTHORIZED);
+        }
+        let recorded: i64 = sqlx::query_scalar(
+            "SELECT COUNT(*) FROM rate_limit_events WHERE action='mailbox_cred' AND outcome='blocked'",
+        )
+        .fetch_one(&s.pool)
+        .await
+        .unwrap();
+        assert_eq!(recorded, 15);
+        let err = link(
+            State(s.clone()),
+            Extension(user()),
+            Json(LinkBody {
+                email: "bob@x.id".into(),
+                password: bob_pass(),
+            }),
+        )
+        .await
+        .unwrap_err();
+        assert_eq!(err.0, StatusCode::TOO_MANY_REQUESTS);
+        assert_eq!(err.1, "too_many_attempts");
+        assert_eq!(fake.creates.load(Ordering::SeqCst), 0);
+    }
+
+    #[tokio::test]
+    async fn unlock_refused_when_target_account_bucket_full() {
+        let fake = fake_jmap().await;
+        let s = state(&fake).await;
+        let mb2 = link_bob(&s).await;
+        // Ten recorded failures against the target account in the
+        // window: unlock refuses before verifying, right password
+        // or not, and mints nothing new.
+        let subject = auth::hash_token("mailbox-cred:bob@x.id");
+        for i in 0..10 {
+            sqlx::query(
+                "INSERT INTO rate_limit_events (id,subject_hash,action,occurred_at,outcome) \
+                 VALUES (?,?,'mailbox_cred',?,'blocked')",
+            )
+            .bind(format!("seed-{i}"))
+            .bind(&subject)
+            .bind(auth::now())
+            .execute(&s.pool)
+            .await
+            .unwrap();
+        }
+        let creates_before = fake.creates.load(Ordering::SeqCst);
+        let err = unlock(
+            State(s.clone()),
+            Extension(user()),
+            Path(mb2),
+            Json(UnlockBody {
+                password: bob_pass(),
+            }),
+        )
+        .await
+        .unwrap_err();
+        assert_eq!(err.0, StatusCode::TOO_MANY_REQUESTS);
+        assert_eq!(fake.creates.load(Ordering::SeqCst), creates_before);
+    }
+
+    #[tokio::test]
+    async fn link_duplicate_is_not_an_oracle_without_password() {
+        let fake = fake_jmap().await;
+        let s = state(&fake).await;
+        link_bob(&s).await;
+        // bob@x.id is already linked, but a wrong password answers
+        // the same 401 as an unlinked address would. Only proving
+        // the password earns the 409.
+        let err = link(
+            State(s.clone()),
+            Extension(user()),
+            Json(LinkBody {
+                email: "bob@x.id".into(),
+                password: wrong_pass(),
+            }),
+        )
+        .await
+        .unwrap_err();
+        assert_eq!(err.0, StatusCode::UNAUTHORIZED);
+        assert_eq!(err.1, "invalid_credentials");
+        let err = link(
+            State(s.clone()),
+            Extension(user()),
+            Json(LinkBody {
+                email: "bob@x.id".into(),
+                password: bob_pass(),
+            }),
+        )
+        .await
+        .unwrap_err();
+        assert_eq!(err.0, StatusCode::CONFLICT);
+        assert_eq!(err.1, "mailbox_already_linked");
+    }
+
+    #[tokio::test]
     async fn unlink_removes_only_iris_state() {
         let fake = fake_jmap().await;
         let s = state(&fake).await;
