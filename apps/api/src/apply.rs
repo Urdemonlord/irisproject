@@ -321,8 +321,9 @@ async fn undo_alias_on_server(admin: &AdminClient, account_id: &str, local: &str
 }
 
 /// Local parts that name a company function. Members may not claim
-/// them as personal aliases; owner/admin may. The first token counts,
-/// so `admin-team`, `support.id` and `billing+2026` are reserved too.
+/// them as personal aliases; owner/admin may. A reserved prefix
+/// counts with or without a separator, so `admin-team`,
+/// `support.id`, `billing+2026` and `supportteam` are reserved too.
 const RESERVED_ALIAS_LOCALS: &[&str] = &[
     "abuse",
     "admin",
@@ -346,8 +347,21 @@ const RESERVED_ALIAS_LOCALS: &[&str] = &[
 
 fn is_reserved_alias_local(local: &str) -> bool {
     let lower = local.to_lowercase();
-    let first = lower.split(['+', '.', '_', '-']).next().unwrap_or_default();
-    RESERVED_ALIAS_LOCALS.contains(&lower.as_str()) || RESERVED_ALIAS_LOCALS.contains(&first)
+    RESERVED_ALIAS_LOCALS.iter().any(|reserved| {
+        // Exact, separator suffix (admin-team, support.id,
+        // billing+2026, mailer-daemon-team, no-reply-x), or
+        // no-separator suffix (supportteam). A reserved word only
+        // counts at the start, so legit names that merely contain
+        // it mid-word (mysupport, teamadmin) stay allowed.
+        lower == *reserved
+            || lower.strip_prefix(reserved).is_some_and(|rest| {
+                rest.starts_with(['+', '.', '_', '-'])
+                    || rest
+                        .chars()
+                        .next()
+                        .is_some_and(|c| c.is_ascii_alphanumeric())
+            })
+    })
 }
 
 /// Creates an alias on one of the caller's own mailboxes, through
@@ -790,16 +804,27 @@ async fn check_mailbox_credential_rate_limit(
 }
 
 async fn record_mailbox_credential_failure(s: &AppState, u: &CurrentUser, email: &str) {
-    for subject in mailbox_credential_subjects(u, email) {
-        let _ = sqlx::query(
-            "INSERT INTO rate_limit_events (id,subject_hash,action,occurred_at,outcome) \
-             VALUES (?,?,'mailbox_cred',?,'blocked')",
-        )
-        .bind(uuid::Uuid::new_v4().to_string())
-        .bind(&subject)
-        .bind(auth::now())
-        .execute(&s.pool)
-        .await;
+    // All buckets in one transaction: a partial write would leave
+    // some buckets uncounted, and a swallowed error fails the rate
+    // limit open. Log loudly instead of discarding.
+    let recorded = async {
+        let mut tx = s.pool.begin().await?;
+        for subject in mailbox_credential_subjects(u, email) {
+            sqlx::query(
+                "INSERT INTO rate_limit_events (id,subject_hash,action,occurred_at,outcome) \
+                 VALUES (?,?,'mailbox_cred',?,'blocked')",
+            )
+            .bind(uuid::Uuid::new_v4().to_string())
+            .bind(&subject)
+            .bind(auth::now())
+            .execute(&mut *tx)
+            .await?;
+        }
+        tx.commit().await
+    }
+    .await;
+    if let Err(e) = recorded {
+        tracing::error!(error = %e, "rate limit failure recording failed; buckets uncounted");
     }
     audit::record(
         &s.pool,
