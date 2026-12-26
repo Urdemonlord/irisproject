@@ -458,6 +458,15 @@ pub(crate) async fn revoke_user_sessions(
     Path(id): Path<String>,
 ) -> ApiResult {
     require_admin(&u)?;
+    // L7: an admin must not sign out the owner or a peer admin.
+    // Self-revoke stays allowed.
+    if id != u.user_id {
+        if let Some((_, _, role)) = admin_db::load_user_status(&s.pool, &id).await? {
+            if role == "owner" || role == "admin" {
+                return Err(ApiError(StatusCode::FORBIDDEN, "forbidden"));
+            }
+        }
+    }
     let revoked = crate::apply::revoke_user_sessions(&s, &u, &id).await?;
     Ok(Json(json!({ "id": id, "revoked": revoked })).into_response())
 }

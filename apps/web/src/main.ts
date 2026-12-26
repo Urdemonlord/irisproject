@@ -11080,21 +11080,35 @@ async function renderAdmin() {
             r.invite_expires_at,
           )
         } else {
-          if (
-            !(await confirmDialog(
-              `Reset password for ${u.email}?`,
-              'A one-hour reset link is created. Their current password keeps working until they use it.',
-              'Create reset link',
-            ))
-          )
-            return
-          const r = await api<{
-            reset_token: string
-            reset_expires_at: string
-          }>(
-            `/api/v1/company/people/${encodeURIComponent(u.id)}/password-reset`,
-            { method: 'POST' },
-          )
+          let issued: { reset_token: string; reset_expires_at: string } | null =
+            null
+          const confirmed = await promptDialog({
+            title: `Reset password for ${u.email}?`,
+            label: 'Your password',
+            type: 'password',
+            confirm: 'Create reset link',
+            hint: 'A one-hour reset link is created. Their current password keeps working until they use it.',
+            submit: async (password) => {
+              if (!password) return 'Enter your password.'
+              try {
+                issued = await api<{
+                  reset_token: string
+                  reset_expires_at: string
+                }>(
+                  `/api/v1/company/people/${encodeURIComponent(u.id)}/password-reset`,
+                  {
+                    method: 'POST',
+                    body: JSON.stringify({ password }),
+                  },
+                )
+                return null
+              } catch (err) {
+                return adminError(err)
+              }
+            },
+          })
+          if (!confirmed || !issued) return
+          const r = issued as { reset_token: string; reset_expires_at: string }
           showLink(
             `Password reset link for ${u.email}.`,
             resetLink(r.reset_token),

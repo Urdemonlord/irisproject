@@ -397,8 +397,25 @@ pub(crate) async fn issue_password_reset(
     State(s): S,
     Extension(u): Extension<CurrentUser>,
     Path(user_id): Path<String>,
+    Json(body): Json<crate::two_factor::OwnerResetBody>,
 ) -> ApiResult {
     require_admin(&u)?;
+    // Step-up (M8): the raw reset token returns to the requester,
+    // so a stolen admin session alone must not mint one. Same
+    // password or factor code check as owner TOTP reset. A
+    // recovery code spent here is consumed in issue_link's
+    // transaction boundary below via the returned hash.
+    let recovery_to_spend = crate::two_factor::verify_step_up(&s, &u, &body).await?;
+    if let Some(hash) = &recovery_to_spend {
+        let now = auth::now();
+        let mut tx = s.pool.begin_with("BEGIN IMMEDIATE").await?;
+        if !iris_database::two_factor::consume_recovery_code_tx(&mut tx, &u.user_id, hash, &now)
+            .await?
+        {
+            return Err(ApiError(StatusCode::UNAUTHORIZED, "totp_invalid"));
+        }
+        tx.commit().await?;
+    }
     let actor_role = actor_now(&s, &u).await?;
     let person = load_target(&s, &actor_role, &user_id).await?;
     if person.status != "active" {
@@ -1104,6 +1121,21 @@ mod tests {
                     }
                 }
                 let end = header_end.unwrap();
+                let request_line = String::from_utf8_lossy(&bytes[..end]).to_string();
+                if request_line.contains("/jmap/session") {
+                    let payload = serde_json::to_vec(&json!({
+                        "primaryAccounts": {"urn:ietf:params:jmap:mail": "acct-u-admin"}
+                    }))
+                    .unwrap();
+                    let response = format!(
+                        "HTTP/1.1 200 OK\r\ncontent-type: application/json\r\ncontent-length: {}\r\nconnection: close\r\n\r\n",
+                        payload.len()
+                    );
+                    let _ = stream.write_all(response.as_bytes()).await;
+                    let _ = stream.write_all(&payload).await;
+                    let _ = stream.flush().await;
+                    continue;
+                }
                 let body: serde_json::Value =
                     serde_json::from_slice(&bytes[end + 4..]).unwrap_or(json!(null));
                 let method = body["methodCalls"][0][0].as_str().unwrap_or_default();
@@ -1267,7 +1299,7 @@ mod tests {
         Arc::new(AppState {
             pool,
             organize_lock: tokio::sync::Mutex::new(()),
-            jmap: iris_mail::JmapClient::new("http://127.0.0.1:9".into()),
+            jmap: iris_mail::JmapClient::new(fake.base_url.clone()),
             http: reqwest::Client::new(),
             dns: crate::domains::default_resolver(),
             relay: None,
@@ -1334,6 +1366,12 @@ mod tests {
     }
     fn admin() -> CurrentUser {
         actor("u-admin", "admin@x.id", "admin")
+    }
+    fn step_up_body() -> crate::two_factor::OwnerResetBody {
+        crate::two_factor::OwnerResetBody {
+            password: Some("admin-account-pass".into()),
+            code: None,
+        }
     }
     fn member() -> CurrentUser {
         actor("u-member", "member@x.id", "member")
@@ -1538,7 +1576,7 @@ mod tests {
         let s = test_state(&fake).await;
         for target in ["u-owner", "u-admin"] {
             let err =
-                issue_password_reset(State(s.clone()), Extension(admin()), Path(target.into()))
+                issue_password_reset(State(s.clone()), Extension(admin()), Path(target.into()), Json(step_up_body()))
                     .await
                     .unwrap_err();
             assert_eq!(err.0, StatusCode::FORBIDDEN, "reset {target}");
@@ -1647,6 +1685,7 @@ mod tests {
             State(s.clone()),
             Extension(admin()),
             Path("u-member".into()),
+            Json(step_up_body()),
         )
         .await
         .unwrap();
@@ -1780,6 +1819,7 @@ mod tests {
             State(s.clone()),
             Extension(admin()),
             Path("u-member".into()),
+            Json(step_up_body()),
         )
         .await
         .unwrap();
@@ -2087,6 +2127,7 @@ mod tests {
             State(s.clone()),
             Extension(admin()),
             Path("u-member".into()),
+            Json(step_up_body()),
         )
         .await
         .unwrap();
@@ -2216,6 +2257,7 @@ mod tests {
             State(s.clone()),
             Extension(admin()),
             Path("u-member".into()),
+            Json(step_up_body()),
         )
         .await
         .unwrap();

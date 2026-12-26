@@ -1827,10 +1827,18 @@ async fn get_message(
         return Err(ApiError(StatusCode::BAD_REQUEST, "invalid_request"));
     }
     check_read_limit(&s, &u).await?;
-    let m = s
+    let mut m = s
         .jmap
         .get_message(&creds.user, &creds.pass, &account, &message_id)
         .await?;
+    // Draft HTML goes into the editor innerHTML on the app origin
+    // (M4): a draft planted by another client must pass the same
+    // allowlist sanitizer as compose and signatures.
+    if m.summary.is_draft {
+        if let Some(html) = &m.html_body {
+            m.html_body = Some(iris_mail::html::sanitize_html(html));
+        }
+    }
     Ok(Json(json!({ "message": m })).into_response())
 }
 
@@ -1896,8 +1904,9 @@ pub(crate) async fn raw_response(
         .await?;
     Ok((
         [
-            (header::CONTENT_TYPE, "text/plain; charset=utf-8"),
-            (header::CONTENT_DISPOSITION, "inline"),
+            (header::CONTENT_TYPE, axum::http::HeaderValue::from_static("text/plain; charset=utf-8")),
+            (header::CONTENT_DISPOSITION, axum::http::HeaderValue::from_static("inline")),
+            (header::X_CONTENT_TYPE_OPTIONS, axum::http::HeaderValue::from_static("nosniff")),
         ],
         bytes,
     )
@@ -1928,15 +1937,16 @@ pub(crate) async fn attachment_response(
             &sanitized_filename(&a.name),
         )
         .await?;
-    let content_type = a
+    let content_type: axum::http::HeaderValue = a
         .content_type
         .parse()
-        .unwrap_or_else(|_| "application/octet-stream".parse().unwrap());
+        .unwrap_or_else(|_| axum::http::HeaderValue::from_static("application/octet-stream"));
     let disposition = format!("attachment; filename=\"{}\"", sanitized_filename(&a.name));
     Ok((
         [
             (header::CONTENT_TYPE, content_type),
-            (header::CONTENT_DISPOSITION, disposition),
+            (header::CONTENT_DISPOSITION, disposition.parse().unwrap()),
+            (header::X_CONTENT_TYPE_OPTIONS, axum::http::HeaderValue::from_static("nosniff")),
         ],
         bytes,
     )

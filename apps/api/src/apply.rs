@@ -897,6 +897,30 @@ pub(crate) struct LinkedMailbox {
     pub email: String,
 }
 
+/// Per-target lock for mailbox credential work (L19): link and
+/// unlock serialize per user plus target, not globally, so one
+/// member's slow JMAP login cannot stall organize work for
+/// everyone. Entries are tiny and bounded by distinct targets.
+async fn mailbox_credential_lock(
+    user_id: &str,
+    target: &str,
+) -> tokio::sync::OwnedMutexGuard<()> {
+    use std::collections::HashMap;
+    use std::sync::{Arc, Mutex, OnceLock};
+    static LOCKS: OnceLock<Mutex<HashMap<String, Arc<tokio::sync::Mutex<()>>>>> =
+        OnceLock::new();
+    let lock = {
+        let mut map = LOCKS
+            .get_or_init(|| Mutex::new(HashMap::new()))
+            .lock()
+            .expect("credential lock map");
+        map.entry(format!("{user_id}:{target}"))
+            .or_insert_with(|| Arc::new(tokio::sync::Mutex::new(())))
+            .clone()
+    };
+    lock.lock_owned().await
+}
+
 /// Links a mail-server account to this login, through the apply
 /// path: under `organize_lock`, refuse an address already linked to
 /// anyone (409), verify the credentials and mint a per-session app
@@ -918,7 +942,7 @@ pub(crate) async fn link_mailbox(
     email: &str,
     password: &str,
 ) -> Result<LinkedMailbox, ApiError> {
-    let _guard = s.organize_lock.lock().await;
+    let _guard = mailbox_credential_lock(&u.user_id, email).await;
     // Verify first, duplicate check second: answering 409 before
     // the password check told any caller which addresses are
     // already linked. A wrong password now answers the same 401
@@ -991,7 +1015,7 @@ pub(crate) async fn unlock_mailbox(
     mailbox_id: &str,
     password: &str,
 ) -> Result<(), ApiError> {
-    let _guard = s.organize_lock.lock().await;
+    let _guard = mailbox_credential_lock(&u.user_id, mailbox_id).await;
     let mb = mailbox::load_mailbox_for_user(&s.pool, mailbox_id, &u.user_id)
         .await?
         .ok_or(ApiError(StatusCode::NOT_FOUND, "not_found"))?;
@@ -2138,6 +2162,18 @@ async fn deliver_pending_send(s: &AppState, row: &sending_db::PendingSend) -> Re
         defer_pending_send(s, &row.id, row.attempts).await;
         return Err("credential_unsealed".into());
     };
+    // L14: a user disabled after queueing must not send.
+    match admin_db::load_user_status(&s.pool, &row.user_id).await {
+        Ok(Some((_, status, _))) if status == "active" => {}
+        Ok(_) => {
+            mark_failed_or_release(s, row, "user_not_active").await;
+            return Err("user_not_active".into());
+        }
+        Err(e) => {
+            defer_pending_send(s, &row.id, row.attempts).await;
+            return Err(e.to_string());
+        }
+    }
     let Ok(body) = serde_json::from_str::<ComposeBody>(&row.payload) else {
         mark_failed_or_release(s, row, "payload_unreadable").await;
         return Err("payload_unreadable".into());
