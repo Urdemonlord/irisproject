@@ -62,6 +62,13 @@ pub(crate) const BOOKING_CANCEL: &str = "booking.cancel";
 pub(crate) const KEY_CREATE: &str = "integration_key.create";
 /// An integration key was revoked.
 pub(crate) const KEY_REVOKE: &str = "integration_key.revoke";
+/// An owner created an agent access key. Detail holds name,
+/// mailbox id and scopes, never the token.
+pub(crate) const AGENT_KEY_CREATE: &str = "agent_key.create";
+/// An owner revoked an agent access key.
+pub(crate) const AGENT_KEY_REVOKE: &str = "agent_key.revoke";
+/// An owner rotated an agent access key.
+pub(crate) const AGENT_KEY_ROTATE: &str = "agent_key.rotate";
 /// An admin disabled a user.
 pub(crate) const USER_DISABLE: &str = "admin.user_disable";
 /// An admin re-enabled a user.

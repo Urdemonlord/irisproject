@@ -3016,7 +3016,15 @@ pub(crate) async fn set_user_status(
         }
         return Err(ApiError(StatusCode::CONFLICT, code));
     }
+    let agent_credentials = if to == "disabled" {
+        crate::agent::revoke_all_for_user_tx(&mut tx, id).await?
+    } else {
+        Vec::new()
+    };
     tx.commit().await?;
+    // The disabled user's agent credentials die on the mail
+    // server too, not only in this database.
+    crate::agent::destroy_credentials(s, &agent_credentials).await;
     audit::record(
         &s.pool,
         Some(&actor.user_id),

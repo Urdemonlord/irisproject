@@ -1,0 +1,16 @@
+[package]
+name = "iris-mcp"
+version.workspace = true
+edition.workspace = true
+authors.workspace = true
+license.workspace = true
+description = "Stdio MCP server for IRIS agent access keys. Read, search, draft, organize. No send tool."
+
+[[bin]]
+name = "iris-mcp"
+path = "src/main.rs"
+
+[dependencies]
+tokio = { workspace = true }
+serde_json = { workspace = true }
+reqwest = { workspace = true }
