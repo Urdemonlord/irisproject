@@ -343,6 +343,58 @@ pub async fn reserve_send_slot(
     Ok(reserved.rows_affected() > 0)
 }
 
+/// Reserve `count` slots of the hourly send cap in one atomic
+/// statement, for a send with many recipients (a calendar
+/// invite to 50 attendees must draw 50 slots, not one). All or
+/// nothing: when fewer than `count` slots remain, no row is
+/// written and the result is `false`. The reservation rows get
+/// ids `<event_id>-1` to `<event_id>-<count>`, so
+/// `refund_send_slots` can give the whole batch back. A
+/// `count` below 1 reserves nothing and answers `false`.
+pub async fn reserve_send_slots(
+    pool: &SqlitePool,
+    event_id: &str,
+    subject_hash: &str,
+    now: &str,
+    since: &str,
+    sends_per_hour: i64,
+    count: i64,
+) -> Result<bool, SqlxError> {
+    if count < 1 {
+        return Ok(false);
+    }
+    let reserved = sqlx::query(
+        "WITH RECURSIVE seq(n) AS (SELECT 1 UNION ALL SELECT n + 1 FROM seq WHERE n < ?) \
+         INSERT INTO rate_limit_events (id, subject_hash, action, occurred_at, outcome) \
+         SELECT ? || '-' || n, ?, 'send', ?, 'allowed' FROM seq \
+         WHERE (SELECT COUNT(*) FROM rate_limit_events \
+                WHERE subject_hash = ? AND action = 'send' AND occurred_at > ?) + ? <= ?",
+    )
+    .bind(count)
+    .bind(event_id)
+    .bind(subject_hash)
+    .bind(now)
+    .bind(subject_hash)
+    .bind(since)
+    .bind(count)
+    .bind(sends_per_hour)
+    .execute(pool)
+    .await?;
+    Ok(reserved.rows_affected() == count as u64)
+}
+
+/// Give a batch reserved by `reserve_send_slots` back: delete
+/// every `<event_id>-<n>` row. The event id is a caller-minted
+/// uuid, so the LIKE prefix cannot match another reservation.
+/// Unknown ids are a no-op, like `refund_send_slot`.
+pub async fn refund_send_slots(pool: &SqlitePool, event_id: &str) -> Result<(), SqlxError> {
+    sqlx::query("DELETE FROM rate_limit_events WHERE action='send' AND id LIKE ? || '-%'")
+        .bind(event_id)
+        .execute(pool)
+        .await?;
+    Ok(())
+}
+
 /// Give one reserved slot back: delete the reservation event the
 /// caller made for an attempt that never sent anything (a transient
 /// relay failure that defers the row). A refunded slot frees the
@@ -847,6 +899,58 @@ mod tests {
         assert!(reserve_send_slot(&pool, "ev4", "subj-u2", now, since, 2)
             .await
             .unwrap());
+    }
+
+    /// L4: a multi-recipient invite draws one quota slot per
+    /// attendee, all or nothing, and a refused batch writes no
+    /// rows. Refunding the batch frees every slot it took.
+    #[tokio::test]
+    async fn reserve_slots_per_attendee_all_or_nothing() {
+        let pool = init_pool("sqlite::memory:").await.unwrap();
+        let now = "2026-01-01T00:30:00+00:00";
+        let since = "2025-12-31T23:30:00+00:00";
+        assert!(
+            reserve_send_slots(&pool, "inv1", "subj-u1", now, since, 5, 3)
+                .await
+                .unwrap()
+        );
+        // Only 2 slots remain: a batch of 3 is refused whole.
+        assert!(
+            !reserve_send_slots(&pool, "inv2", "subj-u1", now, since, 5, 3)
+                .await
+                .unwrap()
+        );
+        let rows: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM rate_limit_events")
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+        assert_eq!(rows, 3, "refused batch must write nothing");
+        assert!(
+            reserve_send_slots(&pool, "inv3", "subj-u1", now, since, 5, 2)
+                .await
+                .unwrap()
+        );
+        // Cap full now, even for a single slot or another batch.
+        assert!(!reserve_send_slot(&pool, "ev1", "subj-u1", now, since, 5)
+            .await
+            .unwrap());
+        // Another subject is unaffected; zero count never passes.
+        assert!(
+            reserve_send_slots(&pool, "inv4", "subj-u2", now, since, 5, 5)
+                .await
+                .unwrap()
+        );
+        assert!(
+            !reserve_send_slots(&pool, "inv5", "subj-u3", now, since, 5, 0)
+                .await
+                .unwrap()
+        );
+        refund_send_slots(&pool, "inv1").await.unwrap();
+        assert!(
+            reserve_send_slots(&pool, "inv6", "subj-u1", now, since, 5, 3)
+                .await
+                .unwrap()
+        );
     }
 
     #[tokio::test]

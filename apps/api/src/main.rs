@@ -686,6 +686,7 @@ async fn main() {
             "/api/v1/book/:slug",
             get(booking::public_get).post(booking::public_book),
         )
+        .route("/api/v1/book/:slug/cancel", post(booking::public_cancel))
         .route("/api/v1/temp-inboxes", post(temp::create))
         .route("/api/v1/temp-inboxes/:id", get(temp::status))
         .route("/api/v1/temp-inboxes/:id/extend", post(temp::extend))
@@ -5606,6 +5607,21 @@ mod handler_integration_tests {
         let v = body_json(resp).await;
         assert_eq!(v["booking"]["start_utc"], slot9);
         assert_eq!(v["confirmation_sent"], true);
+        // M1: the response carries the guest cancel token once;
+        // only its hash is stored.
+        let cancel_token = v["booking"]["cancel_token"].as_str().unwrap().to_string();
+        assert!(!cancel_token.is_empty());
+        let stored_hash: Option<String> =
+            sqlx::query_scalar("SELECT guest_cancel_token_hash FROM bookings WHERE start_utc = ?")
+                .bind(&slot9)
+                .fetch_one(&s.pool)
+                .await
+                .unwrap();
+        assert_eq!(
+            stored_hash.as_deref(),
+            Some(auth::hash_token(&cancel_token).as_str())
+        );
+        assert_ne!(stored_hash.as_deref(), Some(cancel_token.as_str()));
 
         let err = booking::public_book(
             State(s.clone()),
@@ -5717,6 +5733,104 @@ mod handler_integration_tests {
         )
         .await
         .expect_err("unknown slug must 404");
+        assert_eq!(err.0, StatusCode::NOT_FOUND);
+
+        // Guest cancel (M1): re-enable, book 11:00, wrong token
+        // 404s, the real token cancels and frees the slot, and a
+        // repeat cancel is an idempotent success.
+        let resp = booking::update_page(
+            State(s.clone()),
+            Extension(user()),
+            Path(page_id.clone()),
+            Json(serde_json::from_value(json!({ "enabled": true })).unwrap()),
+        )
+        .await
+        .unwrap();
+        assert_eq!(resp.status(), StatusCode::OK);
+        let resp = booking::public_book(
+            State(s.clone()),
+            peer(),
+            HeaderMap::new(),
+            Path("alice-intro".into()),
+            book_body(&slot11),
+        )
+        .await
+        .unwrap();
+        assert_eq!(resp.status(), StatusCode::CREATED);
+        let v = body_json(resp).await;
+        let guest_token = v["booking"]["cancel_token"].as_str().unwrap().to_string();
+        let err = booking::public_cancel(
+            State(s.clone()),
+            peer(),
+            HeaderMap::new(),
+            Path("alice-intro".into()),
+            Json(serde_json::from_value(json!({ "token": "wrong-token" })).unwrap()),
+        )
+        .await
+        .expect_err("wrong cancel token must 404");
+        assert_eq!(err.0, StatusCode::NOT_FOUND);
+        for _ in 0..2 {
+            let resp = booking::public_cancel(
+                State(s.clone()),
+                peer(),
+                HeaderMap::new(),
+                Path("alice-intro".into()),
+                Json(serde_json::from_value(json!({ "token": guest_token })).unwrap()),
+            )
+            .await
+            .unwrap();
+            assert_eq!(resp.status(), StatusCode::OK);
+            let v = body_json(resp).await;
+            assert_eq!(v["booking"]["status"], "cancelled");
+            assert!(
+                !v.to_string().contains("bob@example.com"),
+                "guest cancel leaks: {v}"
+            );
+        }
+        let resp = booking::public_get(
+            State(s.clone()),
+            peer(),
+            HeaderMap::new(),
+            Path("alice-intro".into()),
+        )
+        .await
+        .unwrap();
+        let v = body_json(resp).await;
+        let slots: Vec<&str> = v["slots"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter_map(Value::as_str)
+            .collect();
+        assert!(
+            slots.contains(&slot11.as_str()),
+            "cancelled slot must reopen: {slots:?}"
+        );
+
+        // M7: disabling the owner kills the public page even
+        // though the page and mailbox stay enabled/active.
+        sqlx::query("UPDATE app_users SET status = 'disabled' WHERE id = 'u-alice'")
+            .execute(&s.pool)
+            .await
+            .unwrap();
+        let err = booking::public_get(
+            State(s.clone()),
+            peer(),
+            HeaderMap::new(),
+            Path("alice-intro".into()),
+        )
+        .await
+        .expect_err("disabled owner page must 404");
+        assert_eq!(err.0, StatusCode::NOT_FOUND);
+        let err = booking::public_book(
+            State(s.clone()),
+            peer(),
+            HeaderMap::new(),
+            Path("alice-intro".into()),
+            book_body(&slot11),
+        )
+        .await
+        .expect_err("disabled owner booking must 404");
         assert_eq!(err.0, StatusCode::NOT_FOUND);
 
         // Audit: ids only, no guest email anywhere in detail.

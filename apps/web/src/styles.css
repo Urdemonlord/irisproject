@@ -4694,6 +4694,23 @@ dialog.calendar-dialog {
   font-size: var(--iris-text-sm);
   text-align: center;
 }
+.book-cancel-token {
+  font-family: var(--iris-font-mono);
+  font-size: var(--iris-text-sm);
+  text-align: center;
+  overflow-wrap: anywhere;
+  user-select: all;
+}
+.book-cancel {
+  border-top: var(--iris-rule-hair);
+  padding-top: var(--iris-space-4);
+  margin-top: var(--iris-space-4);
+  display: grid;
+  gap: var(--iris-space-3);
+}
+.book-cancel-status:empty {
+  display: none;
+}
 @media (max-width: 767px) {
   .booking-num-row {
     grid-template-columns: 1fr;

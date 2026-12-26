@@ -8749,6 +8749,14 @@ const bookingErrors: Record<string, string> = {
   not_found: 'That booking page no longer exists. Reload and try again.',
   forbidden: 'You do not have access to that booking page.',
   too_many_attempts: 'Too many attempts. Wait a bit and try again.',
+  booking_page_daily_limit:
+    'This page has reached its booking limit for today. Try again tomorrow.',
+  booking_guest_daily_limit:
+    'That email address has reached its booking limit for today. Try again tomorrow.',
+  booking_global_daily_limit:
+    'Bookings are paused for today. Try again tomorrow.',
+  booking_page_limit:
+    'You have reached the booking page limit. Delete a page first.',
   turnstile_failed: errorText.turnstile_failed,
   turnstile_unavailable: errorText.turnstile_unavailable,
   mail_server_unavailable: errorText.mail_server_unavailable,
@@ -9383,9 +9391,10 @@ async function renderBook(slug: string) {
     )
     return
   }
+  const ownerLabel = page.owner_name || 'the host'
   setPage({
     title: `${page.title} · Book`,
-    description: `Book ${page.duration_minutes} minutes with ${page.owner_name}.`,
+    description: `Book ${page.duration_minutes} minutes with ${ownerLabel}.`,
     path: `/#/book/${slug}`,
     noindex: true,
   })
@@ -9474,7 +9483,7 @@ async function renderBook(slug: string) {
 
   const drawSummary = () => {
     summary.textContent = selectedSlot
-      ? `${formatBookingWhen(selectedSlot, null, zone)} (${zone}) · ${page.duration_minutes} minutes with ${page.owner_name}`
+      ? `${formatBookingWhen(selectedSlot, null, zone)} (${zone}) · ${page.duration_minutes} minutes with ${ownerLabel}`
       : ''
   }
   function drawDays() {
@@ -9556,7 +9565,7 @@ async function renderBook(slug: string) {
     const restore = busy(submit, 'Booking…')
     try {
       const r = await api<{
-        booking: { start_utc: string; end_utc: string }
+        booking: { start_utc: string; end_utc: string; cancel_token: string }
         confirmation_sent: boolean
       }>(`/api/v1/book/${encodeURIComponent(slug)}`, {
         method: 'POST',
@@ -9569,11 +9578,35 @@ async function renderBook(slug: string) {
         }),
       })
       turnstile?.reset()
+      const cancelNow = h(
+        'button',
+        { type: 'button', className: 'btn btn-secondary' },
+        h('span', { className: 'btn-label' }, 'Cancel this booking'),
+      ) as HTMLButtonElement
+      cancelNow.onclick = async () => {
+        const restoreCancel = busy(cancelNow, 'Cancelling…')
+        try {
+          await api(`/api/v1/book/${encodeURIComponent(slug)}/cancel`, {
+            method: 'POST',
+            body: JSON.stringify({ token: r.booking.cancel_token }),
+          })
+          card.replaceChildren(
+            emptyState(
+              'check',
+              'Booking cancelled',
+              `${page.title} with ${ownerLabel}`,
+            ),
+          )
+        } catch (err) {
+          restoreCancel()
+          setStatus(bookingError(err))
+        }
+      }
       card.replaceChildren(
         emptyState(
           'check',
           'You’re booked',
-          `${page.title} with ${page.owner_name}`,
+          `${page.title} with ${ownerLabel}`,
         ),
         h(
           'p',
@@ -9587,6 +9620,13 @@ async function renderBook(slug: string) {
             ? `A confirmation email is on its way to ${email.value.trim()}.`
             : 'No confirmation email was sent. Note the time above.',
         ),
+        h(
+          'p',
+          { className: 'muted book-success-note' },
+          'Save your cancel token. It is shown once here and in the confirmation email:',
+        ),
+        h('p', { className: 'book-cancel-token' }, r.booking.cancel_token),
+        cancelNow,
       )
       window.scrollTo(0, 0)
     } catch (err) {
@@ -9620,8 +9660,66 @@ async function renderBook(slug: string) {
     }
   }
 
+  // Guest cancel: the token from the booking response or the
+  // confirmation email is the whole credential.
+  const cancelTokenInput = h('input', {
+    id: 'book-cancel-token',
+    type: 'text',
+    className: 'cal-input',
+    autocomplete: 'off',
+    spellcheck: false,
+    placeholder: 'Cancel token from your confirmation',
+  }) as HTMLInputElement
+  const cancelStatus = h('p', {
+    className: 'muted book-cancel-status',
+    role: 'status',
+  })
+  const cancelButton = h(
+    'button',
+    { type: 'button', className: 'btn btn-secondary' },
+    h('span', { className: 'btn-label' }, 'Cancel my booking'),
+  ) as HTMLButtonElement
+  cancelButton.onclick = async () => {
+    const token = cancelTokenInput.value.trim()
+    if (!token) {
+      cancelStatus.textContent = 'Enter the cancel token first.'
+      return
+    }
+    const restore = busy(cancelButton, 'Cancelling…')
+    try {
+      await api(`/api/v1/book/${encodeURIComponent(slug)}/cancel`, {
+        method: 'POST',
+        body: JSON.stringify({ token }),
+      })
+      cancelTokenInput.value = ''
+      cancelStatus.textContent = 'Your booking is cancelled.'
+      const r = await api<{ page: PublicBookingPage; slots: string[] }>(
+        `/api/v1/book/${encodeURIComponent(slug)}`,
+      )
+      slots = r.slots ?? []
+      drawDays()
+    } catch (err) {
+      cancelStatus.textContent =
+        (err as HttpError).status === 404
+          ? 'That cancel token does not match a booking on this page.'
+          : bookingError(err)
+    } finally {
+      restore()
+    }
+  }
+  const cancelSection = h(
+    'div',
+    { className: 'book-cancel' },
+    h('h3', {}, 'Already booked?'),
+    bookField('book-cancel-token', 'Cancel token', cancelTokenInput),
+    cancelButton,
+    cancelStatus,
+  )
+
   card.replaceChildren(
-    h('p', { className: 'book-owner' }, page.owner_name),
+    ...(page.owner_name
+      ? [h('p', { className: 'book-owner' }, page.owner_name)]
+      : []),
     h('h1', { className: 'book-title' }, page.title),
     h(
       'p',
@@ -9636,6 +9734,7 @@ async function renderBook(slug: string) {
     ),
     daysWrap,
     form,
+    cancelSection,
   )
   drawDays()
 }
