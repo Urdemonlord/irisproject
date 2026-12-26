@@ -212,6 +212,31 @@ pub const HTML_BODY_TOKEN_TTL_SECS: u64 = 120;
 /// Max render URLs pending at once; minting past this is refused with 429
 /// so a runaway client cannot grow the in-memory store without bound.
 pub const MAX_PENDING_HTML_BODIES: usize = 512;
+/// Max total bytes of pending HTML bodies across every mailbox. The
+/// entry cap alone allowed 512 bodies near MAX_HTML_BODY_BYTES each
+/// (about 2.5 GB); this byte cap is the real memory bound.
+pub const MAX_PENDING_HTML_BODY_BYTES_TOTAL: usize = 64 * 1024 * 1024;
+/// Max pending HTML body bytes for one mailbox, so one mailbox cannot
+/// fill the whole store and starve every other mailbox. At the 5 MB
+/// single-body cap this still allows one large body plus small ones.
+pub const MAX_PENDING_HTML_BODY_BYTES_PER_MAILBOX: usize = 8 * 1024 * 1024;
+/// How long a claimed body's image grant stays valid, in seconds. The
+/// grant is bound to the exact remote image URLs of that one body and
+/// is only revealed inside the claimed HTML, so a short window after
+/// the claim is enough for the frame to load its images.
+pub const HTML_BODY_IMAGE_GRANT_TTL_SECS: u64 = 600;
+/// Max distinct remote image URLs one image grant may carry. Images
+/// past the cap keep their original source and stay blocked by the
+/// body CSP; they never load directly.
+pub const MAX_HTML_BODY_IMAGE_URLS: usize = 200;
+/// Max fetches of one granted image URL (browser retries and repeat
+/// references to the same URL share this budget).
+pub const MAX_HTML_BODY_IMAGE_FETCHES_PER_URL: usize = 5;
+/// Max image grants alive at once; claiming past this evicts the
+/// oldest grant instead of growing the store without bound.
+pub const MAX_HTML_BODY_IMAGE_GRANTS: usize = 512;
+/// Max total bytes of granted image URL strings held at once.
+pub const MAX_HTML_BODY_IMAGE_GRANT_URL_BYTES: usize = 8 * 1024 * 1024;
 
 // --- Contacts ---------------------------------------------------------------
 // The address book is per user, not per mailbox: one list shared across
@@ -223,6 +248,24 @@ pub const MAX_CONTACTS_PER_USER: i64 = 500;
 pub const MAX_CONTACT_NAME_CHARS: usize = 100;
 /// Search terms are truncated to this many characters before going to SQL.
 pub const MAX_CONTACT_SEARCH_CHARS: usize = 100;
+/// Max company directory searches per user per minute. Compose
+/// autocomplete debounces typing, so a person composing mail stays
+/// far below this; the cap bounds directory enumeration by script.
+pub const MAX_DIRECTORY_SEARCHES_PER_MINUTE: i64 = 60;
+
+// --- Remote image proxy ---------------------------------------------------
+// The proxy fetches a sender-chosen https URL server-side. The session
+// route and the html-body image grant route share this per-user cap,
+// keyed by the reader (or the user who minted the grant).
+
+/// Max proxied image fetches per user per minute. One large
+/// newsletter can carry a hundred images, so the burst stays
+/// generous; sustained use tops out at two fetches per second.
+pub const MAX_IMG_PROXY_FETCHES_PER_MINUTE: i64 = 120;
+/// Max concurrent proxied fetches per user. Extra images queue
+/// inside the request deadline instead of failing, and one reader
+/// cannot occupy the whole global fetch pool.
+pub const MAX_IMG_PROXY_CONCURRENT_PER_USER: usize = 2;
 
 // --- Aliases and catch-all -------------------------------------------
 // Alias management talks to the Stalwart management API with an admin
@@ -372,6 +415,16 @@ mod tests {
         assert_eq!(MAX_HTML_BODY_BYTES, 5_000_000);
         assert_eq!(HTML_BODY_TOKEN_TTL_SECS, 120);
         assert_eq!(MAX_PENDING_HTML_BODIES, 512);
+        assert_eq!(MAX_PENDING_HTML_BODY_BYTES_TOTAL, 64 * 1024 * 1024);
+        assert_eq!(MAX_PENDING_HTML_BODY_BYTES_PER_MAILBOX, 8 * 1024 * 1024);
+        assert_eq!(HTML_BODY_IMAGE_GRANT_TTL_SECS, 600);
+        assert_eq!(MAX_HTML_BODY_IMAGE_URLS, 200);
+        assert_eq!(MAX_HTML_BODY_IMAGE_FETCHES_PER_URL, 5);
+        assert_eq!(MAX_HTML_BODY_IMAGE_GRANTS, 512);
+        assert_eq!(MAX_HTML_BODY_IMAGE_GRANT_URL_BYTES, 8 * 1024 * 1024);
+        assert_eq!(MAX_DIRECTORY_SEARCHES_PER_MINUTE, 60);
+        assert_eq!(MAX_IMG_PROXY_FETCHES_PER_MINUTE, 120);
+        assert_eq!(MAX_IMG_PROXY_CONCURRENT_PER_USER, 2);
         assert_eq!(MAX_ALIASES_PER_USER, 20);
         assert_eq!(MAX_IMPORT_MESSAGES_PER_JOB, 10_000);
         assert_eq!(MAX_IMPORT_MESSAGE_BYTES, 25_000_000);

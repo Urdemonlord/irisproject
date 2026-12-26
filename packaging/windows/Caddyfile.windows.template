@@ -72,9 +72,11 @@
 
 @CONTENT_HOST@ {
 	# Separate origin for HTML mail rendering. Only the one-time
-	# html-body token URL is proxied to iris-api; everything else 404s.
+	# html-body token URL and its grant-bound image proxy are proxied
+	# to iris-api; everything else 404s. The grant binds the exact
+	# image URLs of one claimed body, so this is not a public proxy.
 	# The frame may only be embedded by the mail host.
-	@htmlbody path /api/v1/mailboxes/*/messages/*/html-body
+	@htmlbody path /api/v1/mailboxes/*/messages/*/html-body /api/v1/mailboxes/*/messages/*/html-body/img-proxy
 	handle @htmlbody {
 		reverse_proxy 127.0.0.1:8000 {
 			header_up X-Real-IP {remote_host}

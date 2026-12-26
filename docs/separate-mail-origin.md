@@ -70,8 +70,9 @@ Alur saat origin terpisah aktif:
    token acak 64 hex (`auth::new_token()`), dan menjawab
    `{url: "https://mail-content.example.com/api/v1/mailboxes/:mb/messages/:id/html-body?t=<token>"}`.
 3. Web memasang iframe `<iframe src="<url>" sandbox="" referrerpolicy="no-referrer">`.
-   Nginx vhost `mail-content.example.com` hanya mem-proxy path itu ke
-   `iris-api` di `127.0.0.1:8000`.
+   Nginx vhost `mail-content.example.com` hanya mem-proxy path itu dan
+   path proxy gambar di bawahnya (`.../html-body/img-proxy`) ke
+   `iris-api` di `127.0.0.1:8000`; path lain 404.
 4. `GET .../html-body?t=<token>` (tanpa sesi, tanpa cookie) mengambil
    body dari store, **menghapus token pada pemakaian pertama** — benar
    atau salah pesan — lalu menjawab `text/html` dengan header CSP yang
@@ -80,8 +81,18 @@ Alur saat origin terpisah aktif:
    Token tidak dikenal / kedaluwarsa / pesan salah → 404 yang sama
    dengan body yang memang tidak ada.
 5. "Load images once" me-mint token baru dengan `{allow_remote: true}`
-   dan mengganti `src` iframe (CSP jawaban berubah menjadi
-   `img-src data: cid: https:`).
+   dan mengganti `src` iframe. Gambar remote TIDAK pernah dimuat
+   langsung dari host pengirim: saat mint, server menulis ulang src
+   gambar remote ke `.../html-body/img-proxy?g=<grant>&u=<url>` dan
+   mencatat daftar URL gambar persis milik body itu sebagai image
+   grant. Grant aktif saat body di-claim, kedaluwarsa 10 menit,
+   tiap URL maks 5 fetch, dan fetch-nya dibebankan ke rate limit
+   serta slot konkurensi pengguna yang me-mint. Tanpa grant hidup
+   route itu 404, jadi bukan proxy publik. CSP jawaban hanya
+   menambah path proxy pesan itu di origin konten:
+   `img-src data: cid: https://mail-content.example.com/api/v1/mailboxes/:mb/messages/:id/html-body/img-proxy`,
+   tidak pernah `https:` polos. Bentuk src yang lolos dari
+   penulisan ulang tetap terblokir CSP, bukan bocor ke host pengirim.
 
 Kenapa desain ini:
 
@@ -93,7 +104,8 @@ Kenapa desain ini:
 - **CSP lewat header HTTP, bukan `<meta>`.** Lebih kuat dan tidak
   bergantung pada string yang disisipkan web.
 - **Tidak ada state baru di disk.** Store in-memory, batas 512 entri
-  tertunda, prune entri kedaluwarsa setiap mint/claim. Restart service
+  tertunda plus cap byte total 64 MiB dan per mailbox 8 MiB, prune
+  entri kedaluwarsa setiap mint/claim. Restart service
   hanya membatalkan URL yang sedang tertunda; web jatuh kembali ke
   srcdoc (lihat §4).
 - **Fallback aman.** Mint gagal (origin belum dikonfigurasi, 409; network
@@ -147,7 +159,7 @@ tidak berubah: default semua flag kosong/mati.
 | File | Perubahan |
 |---|---|
 | `crates/config/src/lib.rs` | `Config.mail_content_origin: String` dari `MAIL_CONTENT_ORIGIN`, lewat `normalize_mail_content_origin()` (pure, teruji): kosong = mati; selain itu harus origin telanjang `https://host[:port]` — tanpa path/query/fragment/userinfo; `http://` hanya untuk loopback (dev). Nilai tidak valid fail-closed ke kosong. |
-| `crates/config/src/limits.rs` | `MAX_HTML_BODY_BYTES = 5_000_000`, `HTML_BODY_TOKEN_TTL_SECS = 120`, `MAX_PENDING_HTML_BODIES = 512` (+ `values_are_unchanged`). |
+| `crates/config/src/limits.rs` | `MAX_HTML_BODY_BYTES = 5_000_000`, `HTML_BODY_TOKEN_TTL_SECS = 120`, `MAX_PENDING_HTML_BODIES = 512`, cap byte total 64 MiB dan per mailbox 8 MiB, batas image grant (+ `values_are_unchanged`). |
 | `apps/api/src/html_body.rs` (baru) | `HtmlBodyStore` in-memory (mint/claim satu-kali + prune), `mail_body_csp(allow_remote)` — sama persis dengan meta-CSP srcdoc hari ini — dan `html_body_url()`. Unit test: mint→claim sekali, claim salah pesan/mailbox membakar token, token tak dikenal, kesetaraan CSP, bentuk URL. |
 | `apps/api/src/main.rs` | `POST /api/v1/mailboxes/:mailbox_id/messages/:message_id/html-body-token` (di balik `require_session` + CSRF; 409 `mail_content_origin_not_configured` bila flag kosong; 404 bila tidak ada `html_body`; 413 bila body > 5 MB; 429 bila store penuh) dan `GET .../html-body?t=` (publik, tanpa sesi; 404 untuk token tak dikenal/kedaluwarsa/salah pesan). |
 | `.env.example` | `MAIL_CONTENT_ORIGIN=` (kosong, berkomentar). |
@@ -199,10 +211,26 @@ dengan flag — sebelum browser memakai origin terpisah.
        add_header Referrer-Policy "no-referrer" always;
        add_header Strict-Transport-Security "max-age=31536000" always;
 
-       # Satu-satunya path yang di-proxy: endpoint render HTML.
+       # Path yang di-proxy: endpoint render HTML dan proxy gambar
+       # terikat grant di bawahnya. Tanpa grant hidup route gambar
+       # menjawab 404; grant hanya membawa URL gambar body itu.
        # Tidak ada /api lain, tidak ada /auth, tidak ada file statis
        # aplikasi — vhost ini TIDAK menyajikan /srv/iris/dist (kalau
        # disajikan, halaman login pun akan hidup di origin konten).
+       # limit_req hanya untuk render body. Proxy gambar sengaja
+       # tanpa limit_req vhost: satu mail bisa memuat puluhan gambar,
+       # dan batasnya sudah di API (grant terikat body, rate limit
+       # dan konkurensi per pengguna).
+       location ~ ^/api/v1/mailboxes/[^/]+/messages/[^/]+/html-body/img-proxy$ {
+           add_header Content-Security-Policy "frame-ancestors https://mail.example.com" always;
+           proxy_pass http://127.0.0.1:8000;
+           proxy_http_version 1.1;
+           proxy_set_header Host $host;
+           proxy_set_header X-Real-IP $remote_addr;
+           proxy_set_header X-Forwarded-For $proxy_add_x_forwarded_for;
+           proxy_set_header X-Forwarded-Proto $scheme;
+       }
+
        location ~ ^/api/v1/mailboxes/[^/]+/messages/[^/]+/html-body$ {
            # CSP kedua: hanya frame-ancestors. CSP dari API (tanpa
            # frame-ancestors) tetap berlaku berdampingan — browser

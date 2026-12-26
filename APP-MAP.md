@@ -46,7 +46,5 @@ Gaya: `apps/web/src/styles.css`. Entrypoint web: `apps/web/index.html`. Offline/
 | Two-factor TOTP dan recovery codes | `apps/api/src/two_factor.rs` |
 | Import IMAP/Gmail | `apps/api/src/import_imap.rs` |
 | `/api/v1/company/backup*` | `apps/api/src/backup.rs` |
-| `/api/v1/img-proxy` (proxy gambar remote mail, rewrite di web) | `apps/api/src/img_proxy.rs`, `apps/web/src/remote-images.ts` |
+| `/api/v1/img-proxy` (proxy gambar remote mail sesi, rewrite di web), `.../html-body/img-proxy` (proxy gambar origin terpisah, grant terikat body di `html_body.rs`) | `apps/api/src/img_proxy.rs`, `apps/api/src/html_body.rs`, `apps/web/src/remote-images.ts` |
 | `/api/v1/agent-keys*` (kunci agent milik owner: buat/cabut/rotasi/log, sesi+CSRF), `/api/v1/agent/*` (REST agent Bearer: me/list/search/read/draft/organize, tanpa send/delete) | `apps/api/src/agent.rs`, `apps/mcp/src/main.rs` (iris-mcp stdio: whoami/list/search/read/draft, organize hanya scope mail:organize, tanpa send), `crates/mail/src/lib.rs` (`list_agent`, `message_placement`, `folders_existing`), `crates/auth/src/lib.rs` (`iris_agent_` key, `seal_agent` atas app password khusus per key) |
-
-Aturan: agent yang mengubah UI wajib memperbarui peta ini di perubahan yang sama.

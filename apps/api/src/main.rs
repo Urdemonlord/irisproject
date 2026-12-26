@@ -96,6 +96,9 @@ pub(crate) struct AppState {
     /// One-time HTML bodies minted for the separate mail-content origin.
     /// Process-local; entries expire after `HTML_BODY_TOKEN_TTL_SECS`.
     html_bodies: html_body::HtmlBodyStore,
+    /// Heartbeat report cache and roundtrip throttle. Process-local:
+    /// a restart only means the next probe recomputes the checks.
+    heartbeat: heartbeat::HeartbeatState,
 }
 
 #[derive(Clone)]
@@ -310,6 +313,7 @@ async fn main() {
         pool,
         organize_lock: tokio::sync::Mutex::new(()),
         html_bodies: html_body::HtmlBodyStore::new(),
+        heartbeat: crate::heartbeat::HeartbeatState::new(),
         jmap: JmapClient::new(config.stalwart_api_url.clone()),
         http: reqwest::Client::builder()
             .timeout(std::time::Duration::from_secs(10))
@@ -700,6 +704,10 @@ async fn main() {
             get(get_html_body),
         )
         .route(
+            "/api/v1/mailboxes/:mailbox_id/messages/:message_id/html-body/img-proxy",
+            get(img_proxy::html_body_img_proxy),
+        )
+        .route(
             "/api/v1/temp-inboxes/:id/messages/:message_id/attachments/:attachment_id",
             get(temp::message_attachment),
         )
@@ -896,7 +904,9 @@ pub(crate) const CSP_HEADER_VALUE: &str = "default-src 'self'; script-src 'self'
 /// otherwise overwrite.
 async fn csp_headers(req: Request, next: Next) -> Response {
     let path = req.uri().path();
-    let own_csp = path.ends_with("/html-body") || path == "/api/v1/img-proxy";
+    let own_csp = path.ends_with("/html-body")
+        || path.ends_with("/html-body/img-proxy")
+        || path == "/api/v1/img-proxy";
     let mut res = next.run(req).await;
     if !own_csp {
         res.headers_mut().insert(
@@ -1536,6 +1546,46 @@ pub(crate) async fn check_read_limit(s: &AppState, u: &CurrentUser) -> Result<()
     Ok(())
 }
 
+/// Per-user fixed-window limiter on the same `rate_limit_events`
+/// table, one atomic INSERT ... WHERE count < cap statement (the
+/// booking reserve-slot pattern): concurrent requests cannot both
+/// pass the cap, and a refused request writes no row, so a blocked
+/// flood cannot grow the table without bound. The slot is charged
+/// before the work runs, so a failed attempt still counts.
+pub(crate) async fn check_user_rate_limit(
+    s: &AppState,
+    action: &'static str,
+    user_id: &str,
+    cap: i64,
+    window_minutes: i64,
+    error_code: &'static str,
+) -> Result<(), ApiError> {
+    let subject = auth::hash_token(&format!("{action}-user:{user_id}"));
+    let since = (chrono::Utc::now() - chrono::Duration::minutes(window_minutes)).to_rfc3339();
+    let inserted = sqlx::query(
+        "INSERT INTO rate_limit_events (id, subject_hash, action, occurred_at, outcome) \
+         SELECT ?, ?, ?, ?, 'allowed' \
+         WHERE (SELECT COUNT(*) FROM rate_limit_events \
+                WHERE subject_hash = ? AND action = ? AND outcome = 'allowed' \
+                  AND occurred_at > ?) < ?",
+    )
+    .bind(uuid::Uuid::new_v4().to_string())
+    .bind(&subject)
+    .bind(action)
+    .bind(auth::now())
+    .bind(&subject)
+    .bind(action)
+    .bind(&since)
+    .bind(cap)
+    .execute(&s.pool)
+    .await?;
+    if inserted.rows_affected() == 1 {
+        Ok(())
+    } else {
+        Err(ApiError(StatusCode::TOO_MANY_REQUESTS, error_code))
+    }
+}
+
 #[derive(Deserialize)]
 struct Page {
     limit: Option<u32>,
@@ -1892,7 +1942,11 @@ struct HtmlBodyQuery {
 /// a random token (never in the URL), so the render origin never needs
 /// the session cookie — it stays host-only on the app origin. Without a
 /// configured `MAIL_CONTENT_ORIGIN` this is refused with 409 and the web
-/// keeps the srcdoc frame.
+/// keeps the srcdoc frame. With remote images allowed, minting rewrites
+/// remote image sources to the grant-bound proxy under this message
+/// (see `html_body`), so the content-origin frame never loads an image
+/// directly from a sender host. The store refuses with 429 past its
+/// entry, total-byte, or per-mailbox-byte caps.
 async fn mint_html_body_token(
     State(s): S,
     Extension(u): Extension<CurrentUser>,
@@ -1924,7 +1978,14 @@ async fn mint_html_body_token(
     }
     let token = s
         .html_bodies
-        .mint(&mailbox_id, &message_id, body.allow_remote, body.dark, html)
+        .mint(
+            &u.user_id,
+            &mailbox_id,
+            &message_id,
+            body.allow_remote,
+            body.dark,
+            html,
+        )
         .ok_or(ApiError(
             StatusCode::TOO_MANY_REQUESTS,
             "too_many_pending_bodies",
@@ -1958,7 +2019,12 @@ async fn get_html_body(
     } else {
         html
     };
-    let csp = html_body::mail_body_csp(allow_remote);
+    let csp = html_body::mail_body_csp(
+        allow_remote,
+        &s.config.mail_content_origin,
+        &mailbox_id,
+        &message_id,
+    );
     Ok((
         [
             (header::CONTENT_TYPE, "text/html; charset=utf-8"),
@@ -2119,6 +2185,7 @@ mod password_reset_webhook_tests {
             relay: relay.map(|client| RelayChain::new(vec![Relay::Resend(client)])),
             registry: tokio::sync::RwLock::new(integration_apps::default_registry()),
             html_bodies: html_body::HtmlBodyStore::new(),
+            heartbeat: crate::heartbeat::HeartbeatState::new(),
             mail_watch: notify::MailWatch::from_limits(),
             config: Config {
                 env: "test".into(),
@@ -2135,6 +2202,7 @@ mod password_reset_webhook_tests {
                 stalwart_admin_password: String::new(),
                 heartbeat_mailbox_user: String::new(),
                 heartbeat_mailbox_password: String::new(),
+                heartbeat_token: String::new(),
                 temp_inbox_domain: "example.test".into(),
                 temp_inbox_default_expiry_hours: 1,
                 temp_inbox_mail_user: String::new(),
@@ -3174,6 +3242,7 @@ mod read_limit_tests {
             relay: None,
             registry: tokio::sync::RwLock::new(integration_apps::default_registry()),
             html_bodies: html_body::HtmlBodyStore::new(),
+            heartbeat: crate::heartbeat::HeartbeatState::new(),
             mail_watch: notify::MailWatch::from_limits(),
             config: Config {
                 env: "test".into(),
@@ -3190,6 +3259,7 @@ mod read_limit_tests {
                 stalwart_admin_password: String::new(),
                 heartbeat_mailbox_user: String::new(),
                 heartbeat_mailbox_password: String::new(),
+                heartbeat_token: String::new(),
                 temp_inbox_domain: "example.test".into(),
                 temp_inbox_default_expiry_hours: 1,
                 temp_inbox_mail_user: String::new(),
@@ -3725,6 +3795,7 @@ mod handler_integration_tests {
             relay: relay.map(|client| RelayChain::new(vec![Relay::Resend(client)])),
             registry: tokio::sync::RwLock::new(integration_apps::default_registry()),
             html_bodies: html_body::HtmlBodyStore::new(),
+            heartbeat: crate::heartbeat::HeartbeatState::new(),
             mail_watch: notify::MailWatch::from_limits(),
             config: Config {
                 env: "test".into(),
@@ -3741,6 +3812,7 @@ mod handler_integration_tests {
                 stalwart_admin_password: String::new(),
                 heartbeat_mailbox_user: String::new(),
                 heartbeat_mailbox_password: String::new(),
+                heartbeat_token: String::new(),
                 temp_inbox_domain: "example.test".into(),
                 temp_inbox_default_expiry_hours: 1,
                 temp_inbox_mail_user: String::new(),
