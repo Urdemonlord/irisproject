@@ -7113,6 +7113,11 @@ async function renderOrganize() {
       { className: 'field' },
       h('label', { htmlFor: 'agent-daily' }, 'Daily limit'),
       agentDaily,
+      h(
+        'p',
+        { className: 'field-hint' },
+        'Quota units per day. Reading one message costs 5. Listing or searching costs 1 plus 1 per 10 summaries returned. Checking the key itself is free.',
+      ),
     ),
     h(
       'div',

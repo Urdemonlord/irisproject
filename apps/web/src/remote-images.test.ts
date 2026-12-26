@@ -79,6 +79,26 @@ describe('rewriteRemoteImages', () => {
     )
   })
 
+  it('tab and newline references do not hide a remote source', () => {
+    // Browsers strip tab/newline from URLs, so these all fetch as
+    // the plain https URL and must rewrite like it.
+    for (const html of [
+      '<img src="ht&#9;tps://cdn.example.com/a.png">',
+      '<img src="https:&#10;//cdn.example.com/a.png">',
+      '<img src="/&#13;/cdn.example.com/a.png">',
+      '<img src="ht&#x9;tps://cdn.example.com/a.png">',
+    ])
+      expect(rewriteRemoteImages(html)).toBe(`<img src="${PROXY_A}">`)
+    expect(
+      rewriteRemoteImages(
+        '<img srcset="ht&#9;tps://cdn.example.com/a.png 1x">',
+      ),
+    ).toBe(`<img srcset="${PROXY_A} 1x">`)
+    // Non-remote values stay byte for byte.
+    const cid = '<img src="ci&#9;d:logo">'
+    expect(rewriteRemoteImages(cid)).toBe(cid)
+  })
+
   it('rewrites srcset candidates and keeps descriptors', () => {
     const out = rewriteRemoteImages(
       '<img srcset="https://cdn.example.com/a.png 1x, https://cdn.example.com/b.png 2x">',

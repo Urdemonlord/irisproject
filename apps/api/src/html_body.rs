@@ -159,7 +159,18 @@ impl ImageRewriter<'_> {
     }
 
     fn rewrite_src(&mut self, value: &str) -> String {
-        let trimmed = value.trim();
+        // Browsers strip ASCII tab and newline from URLs before
+        // fetching, so `ht&#9;tps://...` (decoded above) and a
+        // literal tab in a style element both fetch as https.
+        // Strip them before classifying, or such a source would
+        // slip past the rewriter unproxied. A non-remote value
+        // still returns byte for byte as written. Mirrors
+        // rewriteSrcValue in apps/web/src/remote-images.ts.
+        let stripped: String = value
+            .chars()
+            .filter(|c| !matches!(c, '\t' | '\r' | '\n'))
+            .collect();
+        let trimmed = stripped.trim();
         let lower = trimmed.to_ascii_lowercase();
         let normalized = if lower.starts_with("https://") {
             trimmed.to_string()
@@ -835,9 +846,10 @@ impl HtmlBodyStore {
 
     /// The minting user of a live grant that carries `url` for this
     /// mailbox and message, without consuming a fetch. The proxy
-    /// handler charges that user's rate limit first, then consumes
-    /// through `consume_image_grant`, which rechecks every bound
-    /// under the lock.
+    /// handler shape-checks the URL, charges that user's rate
+    /// limit, then consumes through `consume_image_grant`, which
+    /// rechecks every bound under the lock; a spent cap refunds
+    /// the charge.
     pub fn image_grant_user(
         &self,
         grant_token: &str,
@@ -890,6 +902,41 @@ impl HtmlBodyStore {
         *used += 1;
         grant.total_fetches += 1;
         true
+    }
+
+    /// Give one consumed fetch back after the upstream fetch
+    /// failed, so a transient failure does not eat one of the
+    /// URL's bounded fetches. The caller still charged the user's
+    /// rate budget for the attempt and the grant still expires,
+    /// so retries stay bounded. Unknown, expired, mismatched, or
+    /// never-consumed grants are a no-op: counts never go below
+    /// zero and a double refund frees nothing twice beyond the
+    /// fetches actually consumed.
+    pub fn refund_image_grant(
+        &self,
+        grant_token: &str,
+        mailbox_id: &str,
+        message_id: &str,
+        url: &str,
+    ) {
+        let mut inner = self.inner.lock().expect("html-body store lock");
+        let Some(grant) = inner.grants.get_mut(grant_token) else {
+            return;
+        };
+        if grant.expires <= Instant::now()
+            || grant.mailbox_id != mailbox_id
+            || grant.message_id != message_id
+        {
+            return;
+        }
+        let Some(used) = grant.urls.get_mut(url) else {
+            return;
+        };
+        if *used == 0 {
+            return;
+        }
+        *used -= 1;
+        grant.total_fetches = grant.total_fetches.saturating_sub(1);
     }
 
     #[cfg(test)]
@@ -1171,11 +1218,43 @@ mod tests {
             "https://cdn.example.com/other.png"
         ));
         assert!(!store.consume_image_grant("nope", "mb1", "msg1", url));
+        // A refund before any consume frees nothing.
+        store.refund_image_grant(&grant, "mb1", "msg1", url);
         // Per-URL fetch cap.
         for _ in 0..MAX_HTML_BODY_IMAGE_FETCHES_PER_URL {
             assert!(store.consume_image_grant(&grant, "mb1", "msg1", url));
         }
         assert!(!store.consume_image_grant(&grant, "mb1", "msg1", url));
+        // Refunding one failed fetch frees exactly one slot;
+        // mismatched and unknown refunds are no-ops.
+        store.refund_image_grant(&grant, "mb2", "msg1", url);
+        store.refund_image_grant("nope", "mb1", "msg1", url);
+        assert!(!store.consume_image_grant(&grant, "mb1", "msg1", url));
+        store.refund_image_grant(&grant, "mb1", "msg1", url);
+        assert!(store.consume_image_grant(&grant, "mb1", "msg1", url));
+        assert!(!store.consume_image_grant(&grant, "mb1", "msg1", url));
+    }
+
+    #[test]
+    fn tab_and_newline_refs_do_not_hide_a_remote_source() {
+        // Browsers strip tab/newline from URLs, so these all fetch
+        // as the plain https URL and must rewrite like it.
+        for html in [
+            "<img src=\"ht&#9;tps://cdn.example.com/a.png\">",
+            "<img src=\"https:&#10;//cdn.example.com/a.png\">",
+            "<img src=\"/&#13;/cdn.example.com/a.png\">",
+            "<img srcset=\"ht&#x9;tps://cdn.example.com/a.png 1x\">",
+        ] {
+            let (out, urls) = rewrite_remote_images(html, "mb1", "msg1", "grant1");
+            assert_eq!(urls, vec!["https://cdn.example.com/a.png"], "{html}");
+            assert!(out.contains("img-proxy"), "{html} -> {out}");
+            assert!(!out.contains("cdn.example.com/a.png\""), "{out}");
+        }
+        // Non-remote values stay byte for byte.
+        let html = "<img src=\"ci&#9;d:logo\">";
+        let (out, urls) = rewrite_remote_images(html, "mb1", "msg1", "grant1");
+        assert_eq!(out, html);
+        assert!(urls.is_empty());
     }
 
     #[test]

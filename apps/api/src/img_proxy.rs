@@ -43,7 +43,8 @@
 //! never a public proxy.
 
 use crate::{
-    check_user_rate_limit, valid_message_id, ApiError, ApiResult, AppState, CurrentUser, S,
+    charge_user_rate_limit, refund_user_rate_limit, valid_message_id, ApiError, ApiResult,
+    AppState, CurrentUser, S,
 };
 use axum::{
     extract::{Path, Query, State},
@@ -75,21 +76,34 @@ const TOTAL_DEADLINE: Duration = Duration::from_secs(15);
 /// so this also bounds proxy body memory at about 40 MiB.
 const MAX_CONCURRENT_FETCHES: usize = 8;
 static FETCH_SEMAPHORE: Semaphore = Semaphore::const_new(MAX_CONCURRENT_FETCHES);
-/// Per-user fetch semaphores, created on first use. Entries are
-/// kept for the process lifetime: one small semaphore per user id
-/// that ever loaded a remote image, bounded by the user count.
-/// Removing an entry while another request holds a clone would
-/// split one user across two semaphores and break the cap, so
-/// entries are never removed.
+/// Per-user fetch semaphores, created on first use. Idle entries
+/// are pruned once the map grows past `MAX_TRACKED_USER_SEMAPHORES`,
+/// so a long-lived process does not keep one semaphore per user id
+/// that ever loaded a remote image. Pruning only drops entries no
+/// request holds: a held clone (a running fetch's permit or a
+/// queued waiter, both of which own an `Arc`) keeps the strong
+/// count above one, and clones are only made under this same lock,
+/// so a pruned user can never be split across two live semaphores
+/// and break the cap. The next fetch for a pruned user simply
+/// creates a fresh entry.
 static USER_SEMAPHORES: OnceLock<Mutex<HashMap<String, Arc<Semaphore>>>> = OnceLock::new();
+const MAX_TRACKED_USER_SEMAPHORES: usize = 512;
+
+fn prune_idle_user_semaphores(map: &mut HashMap<String, Arc<Semaphore>>, keep: &str) {
+    map.retain(|user_id, sem| user_id == keep || Arc::strong_count(sem) > 1);
+}
 
 fn user_semaphore(user_id: &str) -> Arc<Semaphore> {
     let map = USER_SEMAPHORES.get_or_init(|| Mutex::new(HashMap::new()));
     let mut guard = map.lock().expect("img proxy user semaphore lock");
-    guard
+    let sem = guard
         .entry(user_id.to_string())
         .or_insert_with(|| Arc::new(Semaphore::new(MAX_IMG_PROXY_CONCURRENT_PER_USER)))
-        .clone()
+        .clone();
+    if guard.len() > MAX_TRACKED_USER_SEMAPHORES {
+        prune_idle_user_semaphores(&mut guard, user_id);
+    }
+    sem
 }
 
 /// Wait for one of this user's fetch slots. Queueing (instead of
@@ -263,11 +277,14 @@ async fn fetch_image(user_id: &str, raw: &str) -> Result<(String, Vec<u8>), Prox
     .await
 }
 
-/// Charge one fetch to a user's per-minute budget. A refusal
-/// answers with the proxy error shape (sandbox headers included);
-/// a bookkeeping failure stays a 500.
-async fn charge_user(s: &AppState, user_id: &str) -> Result<(), axum::response::Response> {
-    match check_user_rate_limit(
+/// Charge one fetch to a user's per-minute budget, returning the
+/// charged event id so a pre-fetch refusal (the grant cap) can
+/// refund it through `refund_charge`. Every refusal answers with
+/// the proxy error shape, sandbox headers included: a bookkeeping
+/// (database) failure keeps its status and code but must not be
+/// the one response on this route without the inert headers.
+async fn charge_user(s: &AppState, user_id: &str) -> Result<String, axum::response::Response> {
+    match charge_user_rate_limit(
         s,
         "img_proxy",
         user_id,
@@ -277,11 +294,20 @@ async fn charge_user(s: &AppState, user_id: &str) -> Result<(), axum::response::
     )
     .await
     {
-        Ok(()) => Ok(()),
+        Ok(event_id) => Ok(event_id),
         Err(ApiError(StatusCode::TOO_MANY_REQUESTS, _)) => {
             Err(proxy_error_response(ProxyError::RateLimited))
         }
-        Err(e) => Err(e.into_response()),
+        Err(ApiError(status, code)) => Err(proxy_status_response(status, code)),
+    }
+}
+
+/// Give a charge back when the request is refused before any
+/// fetch ran. Best effort: a failed refund only leaves the slot
+/// spent for the rest of the minute.
+async fn refund_charge(s: &AppState, event_id: &str) {
+    if let Err(e) = refund_user_rate_limit(s, "img_proxy", event_id).await {
+        tracing::warn!("img proxy rate-limit refund failed: {}", e.1);
     }
 }
 
@@ -390,26 +416,29 @@ fn proxy_success_response(content_type: String, bytes: Vec<u8>) -> axum::respons
         .into_response()
 }
 
-async fn proxy_fetch(user_id: &str, url: &str) -> axum::response::Response {
-    match fetch_image(user_id, url).await {
-        Ok((content_type, bytes)) => proxy_success_response(content_type, bytes),
-        Err(e) => proxy_error_response(e),
-    }
-}
-
 /// `GET /api/v1/img-proxy?u=<encoded https url>`. Registered on the
 /// protected router, so `require_session` has already authenticated
-/// the reader. The fetch is charged to that reader's per-minute
-/// budget and concurrency slots before any upstream request.
+/// the reader. The URL shape is checked before charging, so a
+/// malformed or blocked URL burns no quota; the fetch itself is
+/// charged to that reader's per-minute budget and concurrency
+/// slots before any upstream request, and that charge stands when
+/// the upstream fetch fails: the work ran, and refunding it would
+/// let fast-failing URLs fetch without bound.
 pub(crate) async fn img_proxy(
     State(s): S,
     Extension(u): Extension<CurrentUser>,
     Query(q): Query<ImgProxyQuery>,
 ) -> ApiResult {
+    if let Err(e) = validate_url(&q.u) {
+        return Ok(proxy_error_response(e));
+    }
     if let Err(response) = charge_user(&s, &u.user_id).await {
         return Ok(response);
     }
-    Ok(proxy_fetch(&u.user_id, &q.u).await)
+    Ok(match fetch_image(&u.user_id, &q.u).await {
+        Ok((content_type, bytes)) => proxy_success_response(content_type, bytes),
+        Err(e) => proxy_error_response(e),
+    })
 }
 
 #[derive(Deserialize)]
@@ -429,6 +458,18 @@ pub(crate) struct HtmlBodyImgProxyQuery {
 /// route, and never fetch. A valid grant charges the minting
 /// user's rate and concurrency budget, the same as the session
 /// route, so the grant cannot be used as a public proxy either.
+///
+/// The grant travels in the query string because the reader is an
+/// `<img src>` inside the mail frame: it cannot set a header, and
+/// no cookie reaches the content origin. Query strings can land
+/// in proxy and server logs, so the exposure is bounded instead:
+/// the grant is random, bound to one body's exact URLs, each URL
+/// fetches a bounded number of times, every fetch still charges
+/// the minting user's rate budget, and the grant expires minutes
+/// after the claim (`HTML_BODY_IMAGE_GRANT_TTL_SECS`). A leaked
+/// grant is a short-lived ticket to re-fetch that one body's
+/// images, never a session or a general proxy credential. Log
+/// pipelines for the content origin should still redact `g=`.
 pub(crate) async fn html_body_img_proxy(
     State(s): S,
     Path((mailbox_id, message_id)): Path<(String, String)>,
@@ -444,45 +485,63 @@ pub(crate) async fn html_body_img_proxy(
     else {
         return Ok(not_found_response());
     };
-    if let Err(response) = charge_user(&s, &user_id).await {
-        return Ok(response);
+    // Shape-check before charging or consuming, like the session
+    // route: a blocked URL burns neither budget.
+    if let Err(e) = validate_url(&q.u) {
+        return Ok(proxy_error_response(e));
     }
+    let charge_id = match charge_user(&s, &user_id).await {
+        Ok(event_id) => event_id,
+        Err(response) => return Ok(response),
+    };
     // Consume after charging: a rate-limited request must not burn
     // one of the grant's bounded fetches. The consume rechecks the
     // grant under its lock, so parallel requests cannot pass the
-    // per-URL cap together.
+    // per-URL cap together. A spent cap refunds the charge: no
+    // fetch ran, so the request must not eat the user's budget.
     if !s
         .html_bodies
         .consume_image_grant(grant, &mailbox_id, &message_id, &q.u)
     {
+        refund_charge(&s, &charge_id).await;
         return Ok(proxy_error_response(ProxyError::RateLimited));
     }
-    Ok(proxy_fetch(&user_id, &q.u).await)
+    Ok(match fetch_image(&user_id, &q.u).await {
+        Ok((content_type, bytes)) => proxy_success_response(content_type, bytes),
+        Err(e) => {
+            // The fetch ran, so the rate charge stands (refunding
+            // it would unbound fast-failing fetches), but the
+            // grant fetch is given back: a transient upstream
+            // failure must not eat one of the URL's bounded
+            // fetches. Retries stay rate-charged and the grant
+            // still expires, so this cannot loop without bound.
+            s.html_bodies
+                .refund_image_grant(grant, &mailbox_id, &message_id, &q.u);
+            proxy_error_response(e)
+        }
+    })
 }
 
 /// 404 with the proxy error shape, for grant failures.
 fn not_found_response() -> axum::response::Response {
-    (
-        StatusCode::NOT_FOUND,
-        [
-            (header::CACHE_CONTROL, "no-store".to_string()),
-            (header::X_CONTENT_TYPE_OPTIONS, "nosniff".to_string()),
-            (header::CONTENT_SECURITY_POLICY, CSP_SANDBOX.to_string()),
-        ],
-        Json(json!({ "error": "not_found" })),
-    )
-        .into_response()
+    proxy_status_response(StatusCode::NOT_FOUND, "not_found")
+}
+
+fn proxy_error_response(e: ProxyError) -> axum::response::Response {
+    let ApiError(status, code) = ApiError::from(e);
+    proxy_status_response(status, code)
 }
 
 /// Error answer with the same inert headers as a success:
 /// this route is exempt from the shell CSP in main.rs, so an
 /// error that skipped these headers would be the one
 /// response on the app origin with no sandbox policy at
-/// all. Errors are never cached: a transient upstream
-/// failure or a blocked host must be re-decided next open,
-/// not replayed from the browser cache.
-fn proxy_error_response(e: ProxyError) -> axum::response::Response {
-    let ApiError(status, code) = ApiError::from(e);
+/// all. That includes bookkeeping failures from the rate-limit
+/// charge path, which keep their own status and code here.
+/// Errors are never cached: a transient upstream failure or a
+/// blocked host must be re-decided next open, not replayed from
+/// the browser cache.
+fn proxy_status_response(status: StatusCode, code: &str) -> axum::response::Response {
     (
         status,
         [
@@ -730,6 +789,34 @@ mod tests {
         }
     }
 
+    async fn img_charge_rows(s: &Arc<AppState>) -> i64 {
+        sqlx::query_scalar("SELECT COUNT(*) FROM rate_limit_events WHERE action='img_proxy'")
+            .fetch_one(&s.pool)
+            .await
+            .unwrap()
+    }
+
+    #[test]
+    fn idle_user_semaphores_are_pruned_held_ones_kept() {
+        let mut map: HashMap<String, Arc<Semaphore>> = HashMap::new();
+        let idle = Arc::new(Semaphore::new(2));
+        let held = Arc::new(Semaphore::new(2));
+        let held_clone = held.clone();
+        map.insert("idle".to_string(), idle);
+        map.insert("held".to_string(), held);
+        map.insert("current".to_string(), Arc::new(Semaphore::new(2)));
+        prune_idle_user_semaphores(&mut map, "current");
+        // Idle dropped, the current user kept, and a semaphore a
+        // request still holds is never pruned from under it.
+        assert!(!map.contains_key("idle"));
+        assert!(map.contains_key("held"));
+        assert!(map.contains_key("current"));
+        drop(held_clone);
+        prune_idle_user_semaphores(&mut map, "current");
+        assert!(!map.contains_key("held"));
+        assert_eq!(MAX_TRACKED_USER_SEMAPHORES, 512);
+    }
+
     #[tokio::test]
     async fn per_user_concurrency_is_capped_at_two() {
         // Unique ids: the semaphore map is process-global.
@@ -777,7 +864,7 @@ mod tests {
         // Bob has his own budget: his request reaches URL
         // validation (http is refused) instead of the rate limit.
         let resp = img_proxy(
-            State(s),
+            State(s.clone()),
             Extension(user("bob")),
             Query(ImgProxyQuery {
                 u: "http://cdn.example.com/a.png".into(),
@@ -786,15 +873,54 @@ mod tests {
         .await
         .unwrap();
         assert_eq!(resp.status(), StatusCode::BAD_REQUEST);
+        // A malformed or blocked URL is refused before charging:
+        // even Alice, whose budget is full, gets the URL error,
+        // and neither refusal wrote a charge row.
+        for u in ["http://cdn.example.com/a.png", "https://127.0.0.1/a.png"] {
+            let resp = img_proxy(
+                State(s.clone()),
+                Extension(user("alice")),
+                Query(ImgProxyQuery { u: u.into() }),
+            )
+            .await
+            .unwrap();
+            assert_ne!(resp.status(), StatusCode::TOO_MANY_REQUESTS, "{u}");
+        }
+        assert_eq!(img_charge_rows(&s).await, MAX_IMG_PROXY_FETCHES_PER_MINUTE);
         assert_eq!(MAX_IMG_PROXY_FETCHES_PER_MINUTE, 120);
+    }
+
+    #[tokio::test]
+    async fn charge_database_failure_carries_sandbox_headers() {
+        // The DB charge path must not be the one proxy response
+        // without the inert headers.
+        let s = test_state().await;
+        s.pool.close().await;
+        let resp = img_proxy(
+            State(s),
+            Extension(user("alice")),
+            Query(ImgProxyQuery {
+                u: "https://cdn.example.com/a.png".into(),
+            }),
+        )
+        .await
+        .unwrap();
+        assert_eq!(resp.status(), StatusCode::SERVICE_UNAVAILABLE);
+        assert_eq!(
+            resp.headers()[header::CONTENT_SECURITY_POLICY],
+            "default-src 'none'; sandbox"
+        );
+        assert_eq!(resp.headers()[header::X_CONTENT_TYPE_OPTIONS], "nosniff");
+        assert_eq!(resp.headers()[header::CACHE_CONTROL], "no-store");
     }
 
     #[tokio::test]
     async fn html_body_grant_route_is_not_a_public_proxy() {
         let s = test_state().await;
-        // A private-IP image URL: a valid grant reaches the SSRF
-        // guard and is blocked there, without any network traffic.
-        let url = "https://127.0.0.1/a.png";
+        // One private-IP image URL (blocked by the SSRF guard
+        // without network traffic) and one ordinary https URL.
+        let blocked = "https://127.0.0.1/a.png";
+        let valid = "https://cdn.example.com/a.png";
         let token = s
             .html_bodies
             .mint(
@@ -803,7 +929,7 @@ mod tests {
                 "msg1",
                 true,
                 false,
-                format!("<img src=\"{url}\">"),
+                format!("<img src=\"{blocked}\"><img src=\"{valid}\">"),
             )
             .unwrap();
         let (claimed, _, _) = s.html_bodies.claim(&token, "mb1", "msg1").unwrap();
@@ -828,25 +954,52 @@ mod tests {
         // No grant, a wrong grant, and a URL outside the grant all
         // answer 404 and fetch nothing.
         for (grant, url) in [
-            (None, url),
-            (Some("wrong".to_string()), url),
+            (None, blocked),
+            (Some("wrong".to_string()), blocked),
             (Some(grant.clone()), "https://127.0.0.1/other.png"),
         ] {
             let resp = call(grant, url).await.unwrap();
             assert_eq!(resp.status(), StatusCode::NOT_FOUND);
         }
         // The minting user's rate budget applies to grant fetches,
-        // and a rate-limited request does not burn a grant fetch.
+        // and a rate-limited request does not burn a grant fetch
+        // (proven below: all five manual consumes still succeed).
         fill_img_budget(&s, "alice").await;
-        let resp = call(Some(grant.clone()), url).await.unwrap();
+        let resp = call(Some(grant.clone()), valid).await.unwrap();
         assert_eq!(resp.status(), StatusCode::TOO_MANY_REQUESTS);
         sqlx::query("DELETE FROM rate_limit_events WHERE action='img_proxy'")
             .execute(&s.pool)
             .await
             .unwrap();
-        // Now the valid grant reaches the fetch guard, which
-        // blocks the private address.
-        let resp = call(Some(grant), url).await.unwrap();
+        // A blocked URL is refused before charging or consuming:
+        // no rate row is written for it.
+        let resp = call(Some(grant.clone()), blocked).await.unwrap();
         assert_eq!(resp.status(), StatusCode::FORBIDDEN);
+        assert_eq!(img_charge_rows(&s).await, 0);
+        // Exhaust the per-URL grant cap, then the next request is
+        // refused by the cap and its rate charge is refunded: a
+        // spent grant must not eat the user's budget.
+        for _ in 0..iris_config::limits::MAX_HTML_BODY_IMAGE_FETCHES_PER_URL {
+            assert!(s
+                .html_bodies
+                .consume_image_grant(&grant, "mb1", "msg1", valid));
+        }
+        let resp = call(Some(grant.clone()), valid).await.unwrap();
+        assert_eq!(resp.status(), StatusCode::TOO_MANY_REQUESTS);
+        assert_eq!(
+            img_charge_rows(&s).await,
+            0,
+            "grant-cap refusal must refund the rate charge"
+        );
+        // Refunding one grant fetch (the fetch-failure path) lets
+        // exactly one more consume through.
+        s.html_bodies
+            .refund_image_grant(&grant, "mb1", "msg1", valid);
+        assert!(s
+            .html_bodies
+            .consume_image_grant(&grant, "mb1", "msg1", valid));
+        assert!(!s
+            .html_bodies
+            .consume_image_grant(&grant, "mb1", "msg1", valid));
     }
 }

@@ -85,10 +85,11 @@ pub struct Mailbox {
     pub user_id: Option<String>,
     /// 'personal' or 'shared'.
     pub kind: String,
-    /// The caller's access role on this mailbox (migration 030):
-    /// 'viewer', 'editor', or 'owner'. Personal mailboxes load
-    /// as 'owner'; a shared mailbox loads with the caller's
-    /// grant role, normalized from the legacy values.
+    /// The caller's access role on this mailbox (migration 032):
+    /// 'viewer', 'editor', or 'owner'. A personal mailbox loads
+    /// as 'owner' unless an explicit lesser grant says otherwise;
+    /// a shared mailbox loads with the caller's grant role,
+    /// normalized fail-closed from the legacy values.
     pub access_role: String,
     pub display_name: String,
     pub email: String,

@@ -29,7 +29,7 @@
 //!   never only by hand in Stalwart.
 //!
 //! Role rules follow Slice 2, plus the grant roles of migration
-//! 030 (bug-hunt L3). Creating, listing, renaming, and requota
+//! 032 (bug-hunt L3). Creating, listing, renaming, and requota
 //! stay company owner/admin work. Grant management (add, remove,
 //! change role) is open to the company owner, a company admin,
 //! and a member who holds an `owner` grant on that mailbox;
@@ -146,6 +146,17 @@ pub(crate) async fn create_shared(
         return Err(ApiError(StatusCode::CONFLICT, "address_taken"));
     }
     let _guard = s.organize_lock.lock().await;
+    // Same per-address lock link takes, after organize_lock
+    // (the documented ordering): creating a shared mailbox and
+    // linking the same address serialize instead of racing to
+    // the UNIQUE constraint with a minted credential or group
+    // to compensate.
+    let _address_guard = crate::apply::mailbox_address_lock(&email).await;
+    // Recheck under the locks: the pre-lock check raced a link
+    // or shared create of the same address.
+    if company_db::email_taken(&s.pool, &email).await? {
+        return Err(ApiError(StatusCode::CONFLICT, "address_taken"));
+    }
     let client = admin_client(&s)?;
     let domain_info = client
         .resolve_domain(domain)
@@ -387,14 +398,18 @@ async fn load_member_target(
 
 /// Parse a requested grant role. New roles are viewer, editor,
 /// and owner; the legacy spellings member and manager still map
-/// to editor and owner so an older client keeps working. No
-/// role means editor, the old default, so adding a member
-/// without choosing a role does not break a working team.
-fn parse_access_role(role: Option<&str>) -> Option<&'static str> {
+/// to editor and owner so an older client keeps working. The
+/// outer `None` is an invalid role (400). An omitted role stays
+/// omitted (inner `None`): `grant_mirror` resolves it against
+/// the existing grant, so re-granting to repair a membership
+/// never demotes an owner to the editor default. Only a new
+/// grant without a role defaults to editor.
+fn parse_access_role(role: Option<&str>) -> Option<Option<&'static str>> {
     match role {
-        None | Some("editor") | Some("member") => Some("editor"),
-        Some("viewer") => Some("viewer"),
-        Some("owner") | Some("manager") => Some("owner"),
+        None => Some(None),
+        Some("editor") | Some("member") => Some(Some("editor")),
+        Some("viewer") => Some(Some("viewer")),
+        Some("owner") | Some("manager") => Some(Some("owner")),
         Some(_) => None,
     }
 }
@@ -485,14 +500,18 @@ async fn actor_in_tx_grant(
 /// target role/status are reloaded inside it, so a target
 /// promoted to admin/owner or disabled after the handler loaded
 /// it (and after the Stalwart membership write) cannot ride the
-/// stale snapshot into a grant. Returns true when a new grant
-/// row landed, false on an idempotent re-grant.
+/// stale snapshot into a grant. An omitted `access_role`
+/// preserves the existing grant's role (resolved here, inside
+/// the write transaction, so a concurrent promotion cannot be
+/// demoted by a stale read) and defaults to editor only for a
+/// new grant. Returns true when a new grant row landed, false
+/// on an idempotent re-grant.
 async fn grant_mirror(
     s: &AppState,
     u: &CurrentUser,
     mb: &shared_db::SharedMailbox,
     person: &company_db::CompanyPerson,
-    access_role: &str,
+    access_role: Option<&str>,
 ) -> Result<bool, ApiError> {
     let now = auth::now();
     let mut tx = s.pool.begin_with("BEGIN IMMEDIATE").await?;
@@ -500,6 +519,22 @@ async fn grant_mirror(
     if target_status != "active" {
         return Err(ApiError(StatusCode::CONFLICT, "user_not_active"));
     }
+    let access_role = match access_role {
+        Some(role) => role,
+        None => {
+            let existing: Option<String> = sqlx::query_scalar(
+                "SELECT access_role FROM mailbox_access WHERE mailbox_id = ? AND user_id = ?",
+            )
+            .bind(&mb.id)
+            .bind(&person.id)
+            .fetch_optional(&mut *tx)
+            .await?;
+            match existing {
+                Some(role) => shared_db::normalize_access_role("shared", Some(&role)),
+                None => "editor",
+            }
+        }
+    };
     let inserted =
         shared_db::grant_tx(&mut tx, &mb.id, &person.id, access_role, &u.user_id, &now).await?;
     audit::record_tx(
@@ -557,8 +592,10 @@ async fn revoke_mirror(
 
 /// `POST /api/v1/company/shared-mailboxes/:mailbox_id/members`:
 /// grant access, or change an existing grant's role by granting
-/// again with a new `access_role` (default editor). Company
-/// owner/admin, or an owner grant on this mailbox; editor and
+/// again with a new `access_role`. Omitting `access_role`
+/// preserves an existing grant's role and defaults to editor
+/// only for a new grant. Company owner/admin, or an owner
+/// grant on this mailbox; editor and
 /// viewer grants get 403. Stalwart membership first, IRIS grant second,
 /// rollback on IRIS failure. Re-grant is idempotent and
 /// re-asserts the Stalwart membership, so a grant row whose
@@ -1313,7 +1350,7 @@ mod tests {
             .execute(&s.pool)
             .await
             .unwrap();
-        let err = grant_mirror(&s, &admin(), &mb, &stale, "editor")
+        let err = grant_mirror(&s, &admin(), &mb, &stale, Some("editor"))
             .await
             .unwrap_err();
         assert_eq!(err.0, StatusCode::FORBIDDEN);
@@ -1331,7 +1368,7 @@ mod tests {
         .execute(&s.pool)
         .await
         .unwrap();
-        let err = grant_mirror(&s, &admin(), &mb, &stale, "editor")
+        let err = grant_mirror(&s, &admin(), &mb, &stale, Some("editor"))
             .await
             .unwrap_err();
         assert_eq!(err.0, StatusCode::CONFLICT);
@@ -1425,6 +1462,52 @@ mod tests {
             .0,
             StatusCode::NOT_FOUND
         );
+    }
+
+    #[tokio::test]
+    async fn regrant_without_role_preserves_owner_new_grant_defaults_editor() {
+        let fake = fake_mgmt().await;
+        let s = test_state(&fake).await;
+        let mb_id = create_hello(&s).await;
+        let grant = |user_id: &str, access_role: Option<String>| {
+            let s = s.clone();
+            let mb_id = mb_id.clone();
+            let user_id = user_id.to_string();
+            async move {
+                add_member(
+                    State(s),
+                    Extension(owner()),
+                    Path(mb_id),
+                    Json(AddMemberBody {
+                        user_id,
+                        access_role,
+                    }),
+                )
+                .await
+                .unwrap()
+            }
+        };
+        // New grant without a role defaults to editor.
+        let resp = grant("u-other", None).await;
+        assert_eq!(body_json(resp).await["members"][0]["access_role"], "editor");
+        // Owner grant, then a role-less re-grant (the membership
+        // repair path) must not demote the owner to editor.
+        grant("u-member", Some("owner".into())).await;
+        let resp = grant("u-member", None).await;
+        let members = body_json(resp).await["members"].clone();
+        let row = members
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|m| m["user_id"] == "u-member")
+            .unwrap();
+        assert_eq!(row["access_role"], "owner");
+        assert!(owned_mailbox_manage(&s, &member(), &mb_id).await.is_ok());
+        // An explicit role still demotes.
+        grant("u-member", Some("viewer".into())).await;
+        let members = shared_db::list_members(&s.pool, &mb_id).await.unwrap();
+        let row = members.iter().find(|m| m.user_id == "u-member").unwrap();
+        assert_eq!(row.access_role, "viewer");
     }
 
     #[tokio::test]

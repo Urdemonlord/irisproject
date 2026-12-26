@@ -52,7 +52,12 @@ const isRemote = (url: string): boolean => /^(https:)?\/\//i.test(url)
 
 /** Rewrite one src value, or return it unchanged. */
 const rewriteSrcValue = (value: string): string => {
-  const url = decodeCharRefs(value.trim())
+  // Browsers strip ASCII tab and newline from URLs before
+  // fetching, so ht&#9;tps://... fetches as https. Strip them
+  // after decoding character references and before classifying,
+  // or such a source would slip past the rewriter unproxied.
+  // Mirrors rewrite_src in apps/api/src/html_body.rs.
+  const url = decodeCharRefs(value.trim()).replace(/[\t\r\n]/g, '')
   return isRemote(url) ? proxied(url) : value
 }
 

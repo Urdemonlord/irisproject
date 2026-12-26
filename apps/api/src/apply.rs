@@ -982,12 +982,30 @@ pub(crate) struct LinkedMailbox {
     pub email: String,
 }
 
-/// Per-target lock for mailbox credential work (L19): link,
-/// unlock, and unlink serialize per user plus target, not
-/// globally, so one member's slow JMAP login cannot stall
-/// organize work for everyone. Idle entries are removed when
-/// the last guard drops, so distinct nonexistent targets cannot
-/// grow the registry without bound.
+/// Per-target locks for mailbox credential work (L19), two
+/// namespaced domains in one registry:
+///
+/// * `mailbox:{user_id}:{mailbox_id}` serializes unlock and
+///   unlink of one mailbox for one user.
+/// * `address:{normalized_email}` serializes every operation
+///   that creates or deletes the mailbox row for an address,
+///   across all users: link, unlink, and shared-mailbox
+///   create. The duplicate invariant is global per email
+///   (`UNIQUE(email_address)`, one address belongs to one
+///   user), so keying link by user let two users link the
+///   same address concurrently and race the taken check, the
+///   mint, and an unlink of that address.
+///
+/// Lock ordering, the only order any path takes them in:
+/// `organize_lock`, then the per-mailbox credential lock,
+/// then the per-address lock. Link takes the address lock
+/// alone and never takes organize or credential while holding
+/// it, so no cycle exists: unlink/create hold organize (and
+/// unlink the credential lock) while waiting on an address a
+/// link holds, and that link needs nothing they hold. Idle
+/// entries are removed when the last guard drops, so distinct
+/// nonexistent targets cannot grow the registry without
+/// bound.
 fn credential_locks(
 ) -> &'static std::sync::Mutex<HashMap<String, std::sync::Arc<tokio::sync::Mutex<()>>>> {
     use std::sync::OnceLock;
@@ -997,7 +1015,7 @@ fn credential_locks(
     LOCKS.get_or_init(|| std::sync::Mutex::new(HashMap::new()))
 }
 
-struct MailboxCredentialGuard {
+pub(crate) struct MailboxCredentialGuard {
     _guard: tokio::sync::OwnedMutexGuard<()>,
     key: String,
 }
@@ -1018,8 +1036,7 @@ impl Drop for MailboxCredentialGuard {
     }
 }
 
-async fn mailbox_credential_lock(user_id: &str, target: &str) -> MailboxCredentialGuard {
-    let key = format!("{user_id}:{target}");
+async fn credential_lock(key: String) -> MailboxCredentialGuard {
     let lock = {
         let mut map = credential_locks().lock().expect("credential lock map");
         map.entry(key.clone())
@@ -1028,6 +1045,20 @@ async fn mailbox_credential_lock(user_id: &str, target: &str) -> MailboxCredenti
     };
     let guard = lock.lock_owned().await;
     MailboxCredentialGuard { _guard: guard, key }
+}
+
+/// Per-mailbox credential lock: unlock and unlink of one
+/// mailbox for one user serialize on this key.
+async fn mailbox_credential_lock(user_id: &str, mailbox_id: &str) -> MailboxCredentialGuard {
+    credential_lock(format!("mailbox:{user_id}:{mailbox_id}")).await
+}
+
+/// Per-address lock, global across users: link, unlink, and
+/// shared-mailbox create for the same normalized address
+/// serialize on this key. Normalization happens here so no
+/// caller can split the domain with case or padding.
+pub(crate) async fn mailbox_address_lock(email: &str) -> MailboxCredentialGuard {
+    credential_lock(format!("address:{}", email.trim().to_lowercase())).await
 }
 
 #[cfg(test)]
@@ -1039,27 +1070,36 @@ fn credential_lock_registered(key: &str) -> bool {
 }
 
 /// Links a mail-server account to this login, through the apply
-/// path: under the per-target credential lock, refuse an address already linked to
-/// anyone (409), verify the credentials and mint a per-session app
+/// path: under the global per-address lock, refuse an address
+/// already linked to anyone (409), verify the credentials and
+/// mint a per-session app
 /// password on the server, mirror the mailbox row and the sealed
 /// credential in one repository transaction, destroy the minted
 /// credential when the mirror write fails, audit last.
 ///
-/// The lock serializes the duplicate check with the mirror write,
-/// so two concurrent links of the same address cannot both pass
-/// the check and mint: the second refuses before any mail-server
-/// call. The `UNIQUE(email_address)` constraint is the backstop
-/// either way. `email` comes from the handler normalized (trimmed,
-/// lowercased) and validated. The JMAP calls under the lock are
-/// bounded: `JmapClient` carries a 15s request timeout, so a hung
-/// server stalls organize work for at most ~30s, not forever.
+/// The lock is keyed by the normalized address alone, not by
+/// user: the duplicate invariant is global, so two users
+/// linking the same address, a link racing an unlink of that
+/// address, and a link racing a shared-mailbox create all
+/// serialize. The second link then sees the address taken and
+/// refuses before any mint; a link behind an unlink sees the
+/// row gone and proceeds. Link takes no `organize_lock` and no
+/// per-mailbox credential lock while holding the address lock
+/// (see the ordering note on the registry), so it cannot
+/// deadlock against unlink. The `UNIQUE(email_address)`
+/// constraint stays the backstop. `email` comes from the
+/// handler normalized (trimmed, lowercased) and validated; the
+/// lock normalizes again. The JMAP calls under the lock are
+/// bounded: `JmapClient` carries a 15s request timeout, so a
+/// hung server stalls other work on this one address for at
+/// most ~30s, not organize work for everyone.
 pub(crate) async fn link_mailbox(
     s: &AppState,
     u: &CurrentUser,
     email: &str,
     password: &str,
 ) -> Result<LinkedMailbox, ApiError> {
-    let _guard = mailbox_credential_lock(&u.user_id, email).await;
+    let _guard = mailbox_address_lock(email).await;
     // Verify first, duplicate check second: answering 409 before
     // the password check told any caller which addresses are
     // already linked. A wrong password now answers the same 401
@@ -1110,7 +1150,8 @@ pub(crate) async fn link_mailbox(
 }
 
 /// Unlocks a linked mailbox for this session, through the apply
-/// path: under the per-target credential lock, snapshot the aggregate the caller
+/// path: under the per-mailbox credential lock, snapshot the
+/// aggregate the caller
 /// owns (404 otherwise), refuse the primary (409) and an empty
 /// password (400), verify the password and mint a fresh app
 /// password, destroy the previous one first, store the new sealed
@@ -1125,7 +1166,12 @@ pub(crate) async fn link_mailbox(
 /// opens is refused outright instead of overwritten: overwriting
 /// its id would orphan the live password with no way to destroy
 /// it. The mint runs under the lock like link, bounded by the
-/// JMAP client's 15s request timeout.
+/// JMAP client's 15s request timeout. Unlock takes no address
+/// lock: it neither creates nor deletes the address row, and a
+/// concurrent link of the same address still hits the taken
+/// check against the existing row and refuses before minting.
+/// Unlink takes this same per-mailbox key, so unlock and
+/// unlink of one mailbox serialize.
 pub(crate) async fn unlock_mailbox(
     s: &AppState,
     u: &CurrentUser,
@@ -1203,18 +1249,29 @@ pub(crate) async fn unlock_mailbox(
 }
 
 /// Unlinks a linked mailbox, through the apply path: under
-/// `organize_lock` plus the same per-mailbox credential lock
-/// unlock takes, snapshot the aggregate the caller owns (404
+/// `organize_lock`, the same per-mailbox credential lock
+/// unlock takes, and the global per-address lock for the
+/// mailbox's address, snapshot the aggregate the caller owns (404
 /// otherwise), refuse the primary and any mailbox that still owns
 /// aliases (409, decided purely from the snapshot), destroy this
 /// session's server-side app password (best effort), delete the
 /// mailbox and every IRIS row it owns in one repository
 /// transaction, audit last.
 ///
-/// The lock is taken before the snapshot: a `create_alias` that
+/// `organize_lock` is taken before the snapshot: a
+/// `create_alias` that
 /// waited behind it sees the mailbox gone afterwards and fails to
 /// find it, and an alias created before the lock lands in the
-/// snapshot and refuses the unlink. The credential destroy runs
+/// snapshot and refuses the unlink. The address lock is taken
+/// after the snapshot and its refusals (the email is only known
+/// from the loaded row), in the documented order organize,
+/// credential, address, and held through the delete: a link of
+/// the same address either runs first and refuses as taken
+/// against the still-present row, or waits and then links the
+/// freed address. The snapshot cannot go stale while waiting:
+/// alias writes need organize, unlock needs the credential
+/// lock, and grants need organize, all held here. The
+/// credential destroy runs
 /// before the delete, as before: the sealed row survives a failed
 /// delete, so the unlink can be retried and the destroy repeated
 /// harmlessly.
@@ -1245,6 +1302,11 @@ pub(crate) async fn unlink_mailbox(
     if !mb.aliases.is_empty() {
         return Err(ApiError(StatusCode::CONFLICT, "mailbox_has_aliases"));
     }
+    // Serialize against link/create of this address through
+    // the delete below. Taken last, per the ordering note on
+    // the lock registry; link holds only this lock, so waiting
+    // here cannot deadlock.
+    let _address_guard = mailbox_address_lock(&mb.email).await;
     // Agent keys bound to this mailbox hold dedicated app
     // passwords on the mail server. Deleting the mirror would
     // orphan a live credential, so unlink refuses while any
@@ -1252,8 +1314,10 @@ pub(crate) async fn unlink_mailbox(
     // the owner list sweeps the destroy). Rows whose credential
     // is verified destroyed are removed here so the RESTRICT
     // foreign key lets the mirror delete proceed. Create and
-    // rotate mint-to-insert under this same organize_lock, so
-    // no key row can land between this check and the delete.
+    // rotate insert under this same organize_lock (the mint
+    // itself runs outside it and rechecks the binding inside
+    // the insert transaction), so no key row can land between
+    // this check and the delete.
     let live_agent_credentials: i64 = sqlx::query_scalar(
         "SELECT COUNT(*) FROM agent_keys \
          WHERE mailbox_id=? AND credential_destroyed_at IS NULL",
@@ -3332,16 +3396,29 @@ pub(crate) async fn set_company_role(
 
 /// Revoke all of a user's live sessions, signing them out
 /// everywhere, through the apply path. Unknown user answers 404.
-/// Audit last, best-effort, outside any transaction.
+/// The peer rule is rechecked inside the write transaction,
+/// against the target's fresh role: a target promoted to admin
+/// or owner after the handler gate (or after any earlier read)
+/// is refused here instead of signed out off a stale snapshot,
+/// and the role-change write transaction serializes against
+/// this one. A legacy admin must not sign out the owner or a
+/// peer admin; an owner may sign out an admin, never another
+/// owner; self-revoke stays allowed. Audit last, best-effort,
+/// outside the transaction, as before.
 pub(crate) async fn revoke_user_sessions(
     s: &AppState,
     actor: &CurrentUser,
     id: &str,
 ) -> Result<u64, ApiError> {
-    if !admin_db::user_exists(&s.pool, id).await? {
+    let mut tx = s.pool.begin_with("BEGIN IMMEDIATE").await?;
+    let Some((_, _, role)) = admin_db::load_user_status_tx(&mut tx, id).await? else {
         return Err(ApiError(StatusCode::NOT_FOUND, "not_found"));
+    };
+    if id != actor.user_id && (role == "owner" || (role == "admin" && !actor.is_owner())) {
+        return Err(ApiError(StatusCode::FORBIDDEN, "forbidden"));
     }
-    let revoked = admin_db::revoke_user_sessions(&s.pool, id, &auth::now()).await?;
+    let revoked = admin_db::revoke_user_sessions_tx(&mut tx, id, &auth::now()).await?;
+    tx.commit().await?;
     audit::record(
         &s.pool,
         Some(&actor.user_id),
@@ -3578,7 +3655,7 @@ pub(crate) async fn persist_login(
 #[cfg(test)]
 mod dispatch_gate_tests {
     use super::{
-        credential_lock_registered, dispatch_gate, mailbox_credential_lock,
+        credential_lock_registered, dispatch_gate, mailbox_address_lock, mailbox_credential_lock,
         release_credential_attempt, try_reserve_credential_attempt, DispatchGate,
     };
     use std::collections::HashMap;
@@ -3647,7 +3724,7 @@ mod dispatch_gate_tests {
 
     #[tokio::test]
     async fn idle_credential_lock_entries_are_removed() {
-        let key = "u-idle-test:mb-idle-test";
+        let key = "mailbox:u-idle-test:mb-idle-test";
         assert!(!credential_lock_registered(key));
         let guard = mailbox_credential_lock("u-idle-test", "mb-idle-test").await;
         assert!(credential_lock_registered(key));
@@ -3661,5 +3738,45 @@ mod dispatch_gate_tests {
         assert!(credential_lock_registered(key));
         drop(waiter_guard);
         assert!(!credential_lock_registered(key), "idle entry removed");
+    }
+
+    #[tokio::test]
+    async fn address_lock_serializes_same_email_across_users() {
+        // Two users linking the same address take the same key:
+        // the lock is the normalized email alone, no user part.
+        // Case and padding cannot split the domain.
+        let guard = mailbox_address_lock("Shared-Link@x.id").await;
+        assert!(credential_lock_registered("address:shared-link@x.id"));
+        let waiter = tokio::spawn(async { mailbox_address_lock(" shared-link@X.id ").await });
+        assert!(
+            tokio::time::timeout(std::time::Duration::from_millis(50), async {
+                // Poll the waiter without consuming it: it must
+                // still be waiting while the first guard lives.
+                while !waiter.is_finished() {
+                    tokio::task::yield_now().await;
+                }
+            })
+            .await
+            .is_err(),
+            "second link of the same address must wait"
+        );
+        // A different address is not blocked.
+        let other = tokio::time::timeout(
+            std::time::Duration::from_millis(50),
+            mailbox_address_lock("other-link@x.id"),
+        )
+        .await
+        .expect("different address must not wait");
+        drop(other);
+        drop(guard);
+        let waiter_guard = tokio::time::timeout(std::time::Duration::from_secs(5), waiter)
+            .await
+            .expect("waiter proceeds after release")
+            .unwrap();
+        drop(waiter_guard);
+        assert!(
+            !credential_lock_registered("address:shared-link@x.id"),
+            "idle address entry removed"
+        );
     }
 }

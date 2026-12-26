@@ -1454,10 +1454,11 @@ async fn mailboxes(State(s): S, Extension(u): Extension<CurrentUser>) -> ApiResu
 /// its address. Compose also needs the address for the From
 /// header; most handlers only need the account id (see
 /// `owned_account`). `kind` is 'personal' or 'shared' (Slice 3).
-/// `access_role` is the caller's role on it (migration 030,
+/// `access_role` is the caller's role on it (migration 032,
 /// bug-hunt L3): 'viewer' reads only, 'editor' also changes
 /// mail, 'owner' also manages booking pages and grants. A
-/// personal mailbox is always 'owner' for its user.
+/// personal mailbox is 'owner' for its user unless an explicit
+/// lesser grant says otherwise; unknown roles fail closed.
 pub(crate) struct OwnedMailbox {
     pub(crate) account_id: String,
     pub(crate) email: String,
@@ -1634,7 +1635,9 @@ pub(crate) async fn check_read_limit(s: &AppState, u: &CurrentUser) -> Result<()
 /// booking reserve-slot pattern): concurrent requests cannot both
 /// pass the cap, and a refused request writes no row, so a blocked
 /// flood cannot grow the table without bound. The slot is charged
-/// before the work runs, so a failed attempt still counts.
+/// before the work runs, so a failed attempt still counts, unless
+/// the caller refunds it through `refund_user_rate_limit` for a
+/// refusal that happened before any work ran.
 pub(crate) async fn check_user_rate_limit(
     s: &AppState,
     action: &'static str,
@@ -1643,8 +1646,26 @@ pub(crate) async fn check_user_rate_limit(
     window_minutes: i64,
     error_code: &'static str,
 ) -> Result<(), ApiError> {
+    charge_user_rate_limit(s, action, user_id, cap, window_minutes, error_code)
+        .await
+        .map(|_| ())
+}
+
+/// `check_user_rate_limit`, returning the charged event id so the
+/// caller can give the slot back with `refund_user_rate_limit`
+/// when a later pre-work check refuses the request (the image
+/// proxy's grant cap): no work ran, so no slot is spent.
+pub(crate) async fn charge_user_rate_limit(
+    s: &AppState,
+    action: &'static str,
+    user_id: &str,
+    cap: i64,
+    window_minutes: i64,
+    error_code: &'static str,
+) -> Result<String, ApiError> {
     let subject = auth::hash_token(&format!("{action}-user:{user_id}"));
     let since = (chrono::Utc::now() - chrono::Duration::minutes(window_minutes)).to_rfc3339();
+    let event_id = uuid::Uuid::new_v4().to_string();
     let inserted = sqlx::query(
         "INSERT INTO rate_limit_events (id, subject_hash, action, occurred_at, outcome) \
          SELECT ?, ?, ?, ?, 'allowed' \
@@ -1652,7 +1673,7 @@ pub(crate) async fn check_user_rate_limit(
                 WHERE subject_hash = ? AND action = ? AND outcome = 'allowed' \
                   AND occurred_at > ?) < ?",
     )
-    .bind(uuid::Uuid::new_v4().to_string())
+    .bind(&event_id)
     .bind(&subject)
     .bind(action)
     .bind(auth::now())
@@ -1663,10 +1684,28 @@ pub(crate) async fn check_user_rate_limit(
     .execute(&s.pool)
     .await?;
     if inserted.rows_affected() == 1 {
-        Ok(())
+        Ok(event_id)
     } else {
         Err(ApiError(StatusCode::TOO_MANY_REQUESTS, error_code))
     }
+}
+
+/// Give one slot charged by `charge_user_rate_limit` back: delete
+/// exactly that event row. Unknown or already-refunded ids are a
+/// no-op, so a double refund cannot free a slot twice. Best
+/// effort at the call site: a failed refund only leaves the slot
+/// spent, which is the pre-refund behaviour.
+pub(crate) async fn refund_user_rate_limit(
+    s: &AppState,
+    action: &'static str,
+    event_id: &str,
+) -> Result<(), ApiError> {
+    sqlx::query("DELETE FROM rate_limit_events WHERE id=? AND action=? AND outcome='allowed'")
+        .bind(event_id)
+        .bind(action)
+        .execute(&s.pool)
+        .await?;
+    Ok(())
 }
 
 #[derive(Deserialize)]
@@ -1882,6 +1921,17 @@ pub(crate) fn sanitized_filename(name: &str) -> String {
     }
 }
 
+/// `Content-Disposition` for one attachment download. The name is
+/// sender-controlled: `sanitized_filename` already maps it to
+/// header-safe ASCII, but the parse still falls back to a bare
+/// `attachment` instead of unwrapping, so a future sanitizer
+/// change can never turn a hostile name into a panic.
+pub(crate) fn attachment_disposition(name: &str) -> axum::http::HeaderValue {
+    format!("attachment; filename=\"{}\"", sanitized_filename(name))
+        .parse()
+        .unwrap_or_else(|_| axum::http::HeaderValue::from_static("attachment"))
+}
+
 /// View Original: the whole message blob, as plain text. Refused over
 /// `MAX_RAW_BYTES` instead of buffering an arbitrarily large message.
 pub(crate) async fn raw_response(
@@ -1950,11 +2000,10 @@ pub(crate) async fn attachment_response(
         .content_type
         .parse()
         .unwrap_or_else(|_| axum::http::HeaderValue::from_static("application/octet-stream"));
-    let disposition = format!("attachment; filename=\"{}\"", sanitized_filename(&a.name));
     Ok((
         [
             (header::CONTENT_TYPE, content_type),
-            (header::CONTENT_DISPOSITION, disposition.parse().unwrap()),
+            (header::CONTENT_DISPOSITION, attachment_disposition(&a.name)),
             (
                 header::X_CONTENT_TYPE_OPTIONS,
                 axum::http::HeaderValue::from_static("nosniff"),
@@ -3484,6 +3533,30 @@ mod error_mapping_tests {
                 "unexpected response: internal detail".into()
             ))),
             (StatusCode::BAD_GATEWAY, "mail_server_error")
+        );
+    }
+
+    #[test]
+    fn attachment_disposition_never_panics_on_sender_names() {
+        // Sender-controlled names: quotes, CRLF header injection,
+        // path separators, non-ASCII, and empty all map to a valid
+        // header value with no raw control bytes.
+        for name in [
+            "report.pdf",
+            "evil\"\r\nX-Injected: 1",
+            "../../etc/passwd",
+            "laporan-akhir-✓.pdf",
+            "",
+            "...",
+        ] {
+            let value = attachment_disposition(name);
+            let text = value.to_str().unwrap();
+            assert!(text.starts_with("attachment"), "{name:?} -> {text}");
+            assert!(!text.contains('\r') && !text.contains('\n'), "{text}");
+        }
+        assert_eq!(
+            attachment_disposition("report.pdf"),
+            "attachment; filename=\"report.pdf\""
         );
     }
 

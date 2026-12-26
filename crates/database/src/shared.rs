@@ -13,7 +13,7 @@
 //! A shared mailbox has no owner and no credential. Members open
 //! it with their own login; the JMAP account id is the group's.
 //!
-//! Grant roles (migration 030, bug-hunt L3): `viewer` reads only,
+//! Grant roles (migration 032, bug-hunt L3): `viewer` reads only,
 //! `editor` also changes mail, `owner` also manages booking pages
 //! and grants for this mailbox. The legacy roles map onto them:
 //! `member` (the old default) is `editor`, `manager` is `owner`,
@@ -51,21 +51,25 @@ pub struct SharedMember {
 const SHARED_COLS: &str = "id, email_address, display_name, mail_server_account_id, \
                            status, quota_bytes, created_at";
 
-/// Canonical access role for a mailbox the caller opens. A
-/// personal mailbox is always `owner` for its user. A shared
-/// grant keeps `viewer`/`editor`/`owner`; legacy `manager` reads
-/// as `owner` and legacy `member` (the old default), a missing
-/// role, or any unknown value reads as `editor`, matching the
-/// migration 030 mapping so code and data agree even on a row
-/// written before the migration ran.
+/// Canonical access role for a mailbox the caller opens. Legacy
+/// `manager` reads as `owner` and legacy `member` as `editor`,
+/// matching the migration 032 mapping. Everything else fails
+/// closed: migration 032 already rewrote every stored grant to
+/// `viewer`/`editor`/`owner`, so a missing or unknown shared
+/// role is a corrupt or future row and reads as `viewer`
+/// (read-only), never `editor`. A personal mailbox is `owner`
+/// for its user only when the role is absent (the normal
+/// no-grant load) or explicitly `owner`/`manager`; an explicit
+/// `viewer` or `editor` grant on a personal mailbox keeps that
+/// lesser role instead of being promoted to `owner`, and an
+/// unknown value reads as `viewer`.
 pub fn normalize_access_role(kind: &str, role: Option<&str>) -> &'static str {
-    if kind != "shared" {
-        return "owner";
-    }
     match role {
         Some("viewer") => "viewer",
+        Some("editor") | Some("member") => "editor",
         Some("owner") | Some("manager") => "owner",
-        _ => "editor",
+        None if kind != "shared" => "owner",
+        _ => "viewer",
     }
 }
 
@@ -73,7 +77,7 @@ pub fn normalize_access_role(kind: &str, role: Option<&str>) -> &'static str {
 /// is read-only. Legacy `manager` counts as owner, as in
 /// `normalize_access_role`.
 pub fn access_can_write(role: &str) -> bool {
-    matches!(role, "editor" | "owner" | "manager")
+    matches!(role, "editor" | "owner" | "manager" | "member")
 }
 
 /// True when the role may manage booking pages and grants for
@@ -374,26 +378,35 @@ mod tests {
         assert!(!access_can_manage("viewer"));
         assert!(access_can_write("editor"));
         assert!(!access_can_manage("editor"));
+        assert!(access_can_write("member"), "legacy member is editor");
         assert!(access_can_write("owner"));
         assert!(access_can_manage("owner"));
     }
 
     #[test]
     fn legacy_roles_normalize_to_editor_and_owner() {
-        // Migration 030 mapping, mirrored in code: the old
-        // default 'member' keeps mail write as editor, 'manager'
-        // becomes owner, unknown or missing shared roles fall
-        // back to editor, and a personal mailbox is always
-        // owner for its user.
+        // Migration 032 mapping, mirrored in code: the old
+        // default 'member' keeps mail write as editor and
+        // 'manager' becomes owner. Unknown or missing shared
+        // roles fail closed to viewer: migration 032 rewrote
+        // every stored grant, so such a row is corrupt or from
+        // the future. A personal mailbox is owner only with no
+        // grant role or an explicit owner/manager; an explicit
+        // viewer/editor grant is never promoted.
         assert_eq!(normalize_access_role("shared", Some("member")), "editor");
         assert_eq!(normalize_access_role("shared", Some("manager")), "owner");
         assert_eq!(normalize_access_role("shared", Some("viewer")), "viewer");
         assert_eq!(normalize_access_role("shared", Some("editor")), "editor");
         assert_eq!(normalize_access_role("shared", Some("owner")), "owner");
-        assert_eq!(normalize_access_role("shared", None), "editor");
-        assert_eq!(normalize_access_role("shared", Some("bogus")), "editor");
+        assert_eq!(normalize_access_role("shared", None), "viewer");
+        assert_eq!(normalize_access_role("shared", Some("bogus")), "viewer");
         assert_eq!(normalize_access_role("personal", None), "owner");
-        assert_eq!(normalize_access_role("personal", Some("viewer")), "owner");
+        assert_eq!(normalize_access_role("personal", Some("viewer")), "viewer");
+        assert_eq!(normalize_access_role("personal", Some("editor")), "editor");
+        assert_eq!(normalize_access_role("personal", Some("member")), "editor");
+        assert_eq!(normalize_access_role("personal", Some("owner")), "owner");
+        assert_eq!(normalize_access_role("personal", Some("manager")), "owner");
+        assert_eq!(normalize_access_role("personal", Some("bogus")), "viewer");
     }
 
     #[tokio::test]

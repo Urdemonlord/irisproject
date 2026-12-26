@@ -91,19 +91,28 @@ const MAX_SLOTS: usize = 10_000;
 /// Confirmed bookings one page may accept per rolling 24h.
 /// Bounds confirmation/notification mail (which draws on the
 /// owner's send quota) from an unverified guest. Cancelled
-/// bookings do not count: counting them let 20 spam bookings
-/// that the owner cancelled lock the page for a day. The
-/// per-IP attempt cap still bounds book/cancel cycling.
+/// bookings do not count toward this cap: counting them let
+/// 20 spam bookings that the owner cancelled lock the page
+/// for a day. The mail volume of a book/cancel cycle is
+/// bounded by the guest and global caps below instead, which
+/// do count cancelled bookings.
 const MAX_BOOKINGS_PER_PAGE_PER_DAY: i64 = 20;
-/// Confirmed bookings one guest email may hold per rolling
-/// 24h, across every page (M1). Bounds confirmation mail to
-/// one unverified address and slot locking under one identity,
-/// whatever IP the attempts come from.
+/// Bookings one guest email may create per rolling 24h,
+/// across every page (M1), cancelled ones included: each
+/// creation already sent confirmation and notification mail,
+/// so freeing the cap slot on cancel let a book/cancel cycle
+/// send mail without bound. Plus-address variants
+/// (`a+tag@x`) share the base address's cap. Tradeoff: an
+/// attacker booking under a victim's address can lock that
+/// address out for the rest of the 24h window; the lockout
+/// is bounded by this cap and window, and the alternative
+/// (counting only live bookings) is unbounded mail.
 const MAX_BOOKINGS_PER_GUEST_EMAIL_PER_DAY: i64 = 5;
-/// Confirmed bookings the whole install may accept per
-/// rolling 24h (M1). A backstop above the per-page and
-/// per-email caps so distributed attempts across many pages
-/// and addresses still cannot flood owners or lock every slot.
+/// Bookings the whole install may create per rolling 24h
+/// (M1), cancelled ones included, for the same mail-volume
+/// reason as the guest cap. A backstop above the per-page
+/// and per-email caps so distributed attempts across many
+/// pages and addresses still cannot flood owners.
 const MAX_BOOKINGS_GLOBAL_PER_DAY: i64 = 200;
 /// Booking pages one user may own (L4). Each page holds a
 /// 365-day app password and a global slug, so creation cannot
@@ -118,6 +127,29 @@ const SLOT_CACHE_TTL: StdDuration = StdDuration::from_secs(30);
 /// rather than grown by slug enumeration.
 const SLOT_CACHE_MAX_PAGES: usize = 512;
 const MAX_BOOKINGS_LISTED: i64 = 500;
+/// How long a write path waits for the per-calendar lock
+/// before answering a retryable 503. The holder's JMAP calls
+/// are bounded per request (15s in `JmapClient::new`) and
+/// few in sequence, so a wait past this means a hung or
+/// flooded calendar; queueing without bound would pile up
+/// tasks behind it. No state changes before the lock is
+/// held, so refusing is always safe to retry.
+const CALENDAR_LOCK_WAIT: StdDuration = StdDuration::from_secs(30);
+/// Shorter lock wait for the anonymous public slot read: a
+/// guest can retry, and the slot cache makes the retry cheap
+/// once the holder has filled it.
+const CALENDAR_LOCK_WAIT_PUBLIC_READ: StdDuration = StdDuration::from_secs(10);
+/// Overall bound on the busy-event fetch made under the
+/// lock. `list_events_detailed` pages through query/get
+/// calls, each with its own 15s request timeout, so without
+/// an overall bound a large calendar on a slow server could
+/// hold the lock for minutes. The fetch is read-only and
+/// runs before any write, so cancelling it at the deadline
+/// leaves nothing half-done. Mutation calls under the lock
+/// keep only the per-request bound: cancelling a create
+/// mid-flight could orphan a calendar event or a booking
+/// row, which a bounded wait does not.
+const BUSY_FETCH_TIMEOUT: StdDuration = StdDuration::from_secs(20);
 /// Public booking attempts per IP per hour.
 const BOOKING_ATTEMPTS_PER_HOUR: i64 = 10;
 /// Public slot-list reads per IP per hour. Each read hits the
@@ -763,36 +795,124 @@ async fn free_slots(s: &AppState, page: &PageRow) -> Result<Vec<DateTime<Utc>>, 
 /// itself. A static, not `AppState` fields: every test module
 /// builds its own `AppState`, and the lock identity is the
 /// calendar, not the state instance.
+///
+/// Idle entries are evicted when the last guard drops (the
+/// credential-lock pattern in `apply.rs`), so a calendar id
+/// taken from a request path cannot plant registry entries
+/// without bound. Acquisition is time-bounded
+/// (`CALENDAR_LOCK_WAIT`): the holder runs JMAP calls bounded
+/// per request (15s in `JmapClient::new`) with the busy fetch
+/// bounded overall (`BUSY_FETCH_TIMEOUT`), and a waiter past
+/// the bound gets a retryable 503 instead of queueing without
+/// limit behind a hung calendar.
 #[derive(Default)]
 struct BookingLocks {
     inner: Mutex<HashMap<String, Arc<tokio::sync::Mutex<()>>>>,
 }
 
 impl BookingLocks {
-    fn lock_for(&self, mailbox_id: &str, calendar_id: &str) -> Arc<tokio::sync::Mutex<()>> {
-        let key = format!("{mailbox_id}|{calendar_id}");
+    fn lock_for(&self, key: &str) -> Arc<tokio::sync::Mutex<()>> {
         let mut map = self.inner.lock().unwrap_or_else(|e| e.into_inner());
-        map.entry(key)
+        map.entry(key.to_string())
             .or_insert_with(|| Arc::new(tokio::sync::Mutex::new(())))
             .clone()
+    }
+
+    /// Remove `key` when only the map and the dropping guard
+    /// hold the lock: no waiter has cloned it. A waiter keeps
+    /// the count above two and its own drop removes the entry
+    /// instead. The map lock makes check-and-remove atomic
+    /// against a new caller cloning the entry.
+    fn evict_on_guard_drop(&self, key: &str) {
+        let mut map = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(lock) = map.get(key) {
+            if Arc::strong_count(lock) <= 2 {
+                map.remove(key);
+            }
+        }
+    }
+
+    /// Remove `key` when only the map holds the lock. Used by
+    /// a waiter that timed out: its clone is already gone, and
+    /// a count of one means the holder also released, so no
+    /// later drop would evict the entry. A count above one
+    /// means a holder or waiter still owns it; evicting then
+    /// would let a new caller mint a second mutex for the
+    /// same calendar and break mutual exclusion.
+    fn evict_if_idle(&self, key: &str) {
+        let mut map = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(lock) = map.get(key) {
+            if Arc::strong_count(lock) == 1 {
+                map.remove(key);
+            }
+        }
     }
 }
 
 static BOOKING_LOCKS: std::sync::OnceLock<BookingLocks> = std::sync::OnceLock::new();
 
-/// Take the per-calendar booking lock. Hold it across the slot
-/// recheck, the booking insert, and the calendar event create
-/// (booking path), or across the event mutation itself
-/// (calendar handlers). Never hold it across mail sends.
+fn booking_locks() -> &'static BookingLocks {
+    BOOKING_LOCKS.get_or_init(BookingLocks::default)
+}
+
+/// Held per-calendar lock; dropping it evicts the registry
+/// entry when nobody is waiting on it.
+pub(crate) struct CalendarLockGuard {
+    _guard: tokio::sync::OwnedMutexGuard<()>,
+    key: String,
+}
+
+impl Drop for CalendarLockGuard {
+    fn drop(&mut self) {
+        booking_locks().evict_on_guard_drop(&self.key);
+    }
+}
+
+/// Take the per-calendar booking lock, waiting at most
+/// `wait`. `None` means the wait expired; nothing was
+/// changed, so the caller answers a retryable 503. Hold the
+/// guard across the slot recheck, the booking insert, and
+/// the calendar event create (booking path), or across the
+/// event mutation itself (calendar handlers). Never hold it
+/// across mail sends.
+async fn calendar_lock_wait(
+    mailbox_id: &str,
+    calendar_id: &str,
+    wait: StdDuration,
+) -> Option<CalendarLockGuard> {
+    let key = format!("{mailbox_id}|{calendar_id}");
+    let lock = booking_locks().lock_for(&key);
+    match tokio::time::timeout(wait, lock.lock_owned()).await {
+        Ok(guard) => Some(CalendarLockGuard { _guard: guard, key }),
+        Err(_) => {
+            booking_locks().evict_if_idle(&key);
+            None
+        }
+    }
+}
+
+/// Write-path lock acquisition: bounded wait, retryable 503
+/// on expiry.
 pub(crate) async fn calendar_lock(
     mailbox_id: &str,
     calendar_id: &str,
-) -> tokio::sync::OwnedMutexGuard<()> {
-    BOOKING_LOCKS
-        .get_or_init(BookingLocks::default)
-        .lock_for(mailbox_id, calendar_id)
-        .lock_owned()
+) -> Result<CalendarLockGuard, ApiError> {
+    calendar_lock_wait(mailbox_id, calendar_id, CALENDAR_LOCK_WAIT)
         .await
+        .ok_or_else(calendar_busy)
+}
+
+fn calendar_busy() -> ApiError {
+    ApiError(StatusCode::SERVICE_UNAVAILABLE, "mail_server_unavailable")
+}
+
+#[cfg(test)]
+fn calendar_lock_registered(mailbox_id: &str, calendar_id: &str) -> bool {
+    booking_locks()
+        .inner
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .contains_key(&format!("{mailbox_id}|{calendar_id}"))
 }
 
 struct CachedSlots {
@@ -857,20 +977,43 @@ pub(crate) fn invalidate_slot_cache() {
     slot_cache().clear();
 }
 
+/// `free_slots` under the overall busy-fetch bound, for call
+/// sites holding the per-calendar lock. Read-only and before
+/// any write, so a deadline expiry is a retryable 503 with
+/// nothing half-done.
+async fn free_slots_bounded(s: &AppState, page: &PageRow) -> Result<Vec<DateTime<Utc>>, ApiError> {
+    match tokio::time::timeout(BUSY_FETCH_TIMEOUT, free_slots(s, page)).await {
+        Ok(slots) => slots,
+        Err(_) => {
+            tracing::warn!("booking busy-event fetch timed out under the calendar lock");
+            Err(calendar_busy())
+        }
+    }
+}
+
 /// Free slots for the public read: cache hit within the TTL,
 /// otherwise one fresh computation under the per-calendar lock
 /// (double-checked, so a read flood on a cold cache makes one
-/// mail-server query, not one per reader). Booking attempts do
+/// mail-server query, not one per reader). The anonymous read
+/// waits only `CALENDAR_LOCK_WAIT_PUBLIC_READ` for the lock
+/// and then answers a retryable 503, so readers cannot queue
+/// without bound behind a hung calendar. Booking attempts do
 /// not use this; they recompute fresh under the lock.
 async fn cached_free_slots(s: &AppState, page: &PageRow) -> Result<Vec<String>, ApiError> {
     if let Some(slots) = slot_cache().get(page, Instant::now()) {
         return Ok(slots);
     }
-    let _guard = calendar_lock(&page.mailbox_id, &page.calendar_id).await;
+    let _guard = calendar_lock_wait(
+        &page.mailbox_id,
+        &page.calendar_id,
+        CALENDAR_LOCK_WAIT_PUBLIC_READ,
+    )
+    .await
+    .ok_or_else(calendar_busy)?;
     if let Some(slots) = slot_cache().get(page, Instant::now()) {
         return Ok(slots);
     }
-    let slots: Vec<String> = free_slots(s, page)
+    let slots: Vec<String> = free_slots_bounded(s, page)
         .await?
         .into_iter()
         .map(fmt_utc)
@@ -1747,7 +1890,7 @@ async fn cancel_booking_row(
     actor: CancelActor<'_>,
     ip: Option<&str>,
 ) -> Result<BookingRow, ApiError> {
-    let guard = calendar_lock(&page.mailbox_id, &page.calendar_id).await;
+    let guard = calendar_lock(&page.mailbox_id, &page.calendar_id).await?;
     // Reload under the lock: event creation may have persisted an
     // event handle while this cancel waited, and the caller's
     // snapshot would skip deleting that event and then clear the
@@ -2036,16 +2179,38 @@ enum InsertOutcome {
     GlobalCap,
 }
 
+/// Cap key for a guest address: lowercased, plus-tag stripped
+/// from the local part, so `a+1@x`, `a+2@x`, and `A@x` share
+/// one daily cap. Only the cap counts by this key; the stored
+/// `guest_email` stays the address the guest gave. The guest
+/// cap query applies the same transform to stored addresses
+/// in SQL; keep the two in step.
+fn guest_cap_key(email: &str) -> String {
+    let email = email.trim().to_lowercase();
+    match email.split_once('@') {
+        Some((local, domain)) => {
+            let local = local.split('+').next().unwrap_or(local);
+            format!("{local}@{domain}")
+        }
+        None => email,
+    }
+}
+
 /// Insert a confirmed booking inside `BEGIN IMMEDIATE` so the
 /// checks and the insert serialize against every other
 /// booking: overlap with any confirmed booking on the same
 /// calendar (mailbox + calendar, across pages, any duration)
 /// refuses as slot-taken, and the rolling-24h caps (per page,
 /// per guest email, and global, M1) bound mail drawn on owner
-/// quotas and slot locking from unverified guests. The partial
-/// unique indexes remain the backstop if a writer bypasses
-/// this. `guest_cancel_token_hash` is the hash of the guest
-/// cancel token; the plain token never reaches the database.
+/// quotas and slot locking from unverified guests. The page
+/// cap counts live bookings only, so cancelling spam reopens
+/// the page; the guest and global caps count every booking
+/// created in the window, cancelled included, because each
+/// creation already sent mail and a book/cancel cycle must
+/// not reset them. The partial unique indexes remain the
+/// backstop if a writer bypasses this.
+/// `guest_cancel_token_hash` is the hash of the guest cancel
+/// token; the plain token never reaches the database.
 #[allow(clippy::too_many_arguments)]
 async fn insert_booking(
     pool: &sqlx::SqlitePool,
@@ -2061,8 +2226,10 @@ async fn insert_booking(
     guest_cancel_token_hash: Option<&str>,
 ) -> Result<InsertOutcome, sqlx::Error> {
     let mut tx = pool.begin_with("BEGIN IMMEDIATE").await?;
-    // Only live bookings count toward the cap (finding 18):
-    // a cancelled booking frees its cap slot again.
+    // Page cap, live bookings only (finding 18): a cancelled
+    // booking frees its page cap slot again, so spam the
+    // owner cancelled cannot lock the page for a day. Mail
+    // volume is bounded by the guest and global caps below.
     let recent: i64 = sqlx::query_scalar(
         "SELECT COUNT(*) FROM bookings WHERE page_id = ? AND created_at > ? \
          AND status IN ('confirmed', 'completed')",
@@ -2075,16 +2242,28 @@ async fn insert_booking(
         tx.rollback().await?;
         return Ok(InsertOutcome::DailyCap);
     }
-    // Per guest email cap (M1), case-insensitive, across every
-    // page: one unverified address cannot lock slots or draw
-    // confirmation mail under many IPs. Live bookings only,
-    // like the page cap.
+    // Per guest email cap (M1), across every page: one
+    // unverified address cannot lock slots or draw
+    // confirmation mail under many IPs. Every booking created
+    // in the window counts, cancelled included: creation
+    // already sent the mail, so a book/cancel cycle must not
+    // reset the cap. Stored addresses are normalized in SQL
+    // the same way `guest_cap_key` normalizes the candidate:
+    // lowercased, plus-tag stripped from the local part.
     let guest_recent: i64 = sqlx::query_scalar(
-        "SELECT COUNT(*) FROM bookings WHERE lower(guest_email) = lower(?) \
-         AND created_at > ? AND status IN ('confirmed', 'completed')",
+        "SELECT COUNT(*) FROM bookings WHERE created_at > ? AND \
+         (CASE \
+            WHEN instr(lower(guest_email), '@') = 0 THEN lower(guest_email) \
+            WHEN instr(substr(lower(guest_email), 1, \
+                              instr(lower(guest_email), '@') - 1), '+') > 0 \
+            THEN substr(lower(guest_email), 1, \
+                        instr(substr(lower(guest_email), 1, \
+                                     instr(lower(guest_email), '@') - 1), '+') - 1) \
+                 || substr(lower(guest_email), instr(lower(guest_email), '@')) \
+            ELSE lower(guest_email) END) = ?",
     )
-    .bind(email)
     .bind(cap_since)
+    .bind(guest_cap_key(email))
     .fetch_one(&mut *tx)
     .await?;
     if guest_recent >= MAX_BOOKINGS_PER_GUEST_EMAIL_PER_DAY {
@@ -2092,14 +2271,15 @@ async fn insert_booking(
         return Ok(InsertOutcome::GuestEmailCap);
     }
     // Global cap (M1): distributed attempts across pages and
-    // addresses still stop at one install-wide ceiling.
-    let global_recent: i64 = sqlx::query_scalar(
-        "SELECT COUNT(*) FROM bookings WHERE created_at > ? \
-         AND status IN ('confirmed', 'completed')",
-    )
-    .bind(cap_since)
-    .fetch_one(&mut *tx)
-    .await?;
+    // addresses still stop at one install-wide ceiling. Like
+    // the guest cap it counts every booking created in the
+    // window, cancelled included, or a distributed
+    // book/cancel cycle sends mail without bound.
+    let global_recent: i64 =
+        sqlx::query_scalar("SELECT COUNT(*) FROM bookings WHERE created_at > ?")
+            .bind(cap_since)
+            .fetch_one(&mut *tx)
+            .await?;
     if global_recent >= MAX_BOOKINGS_GLOBAL_PER_DAY {
         tx.rollback().await?;
         return Ok(InsertOutcome::GlobalCap);
@@ -2302,12 +2482,12 @@ pub(crate) async fn public_book(
     // Serialize against manual calendar mutations and other
     // booking attempts on this calendar from the recheck until
     // the event exists (M2). Released before the mail sends.
-    let guard = calendar_lock(&page.mailbox_id, &page.calendar_id).await;
+    let guard = calendar_lock(&page.mailbox_id, &page.calendar_id).await?;
     // The start must be exactly a currently generated slot: not
     // merely free, but aligned, inside working hours, past the
     // notice window, and not blocked. Outside the horizon is
     // its own error, not slot_taken.
-    let slots = free_slots(&s, &page).await?;
+    let slots = free_slots_bounded(&s, &page).await?;
     if !slots.contains(&start) {
         return Err(slot_rejection(&page, start, Utc::now()));
     }
@@ -2337,19 +2517,13 @@ pub(crate) async fn public_book(
     {
         InsertOutcome::Inserted => {}
         InsertOutcome::SlotTaken => return Err(slot_taken()),
-        InsertOutcome::DailyCap => {
-            return Err(ApiError(
-                StatusCode::TOO_MANY_REQUESTS,
-                "booking_page_daily_limit",
-            ))
-        }
-        InsertOutcome::GuestEmailCap => {
-            return Err(ApiError(
-                StatusCode::TOO_MANY_REQUESTS,
-                "booking_guest_daily_limit",
-            ))
-        }
-        InsertOutcome::GlobalCap => {
+        // One generic error for every daily cap: distinct
+        // codes told an unverified guest which cap refused,
+        // in particular whether a victim address had already
+        // reached its guest cap. The outcomes stay distinct
+        // internally for tests; the guest learns only that
+        // bookings are limited today.
+        InsertOutcome::DailyCap | InsertOutcome::GuestEmailCap | InsertOutcome::GlobalCap => {
             return Err(ApiError(
                 StatusCode::TOO_MANY_REQUESTS,
                 "booking_global_daily_limit",
@@ -3407,8 +3581,12 @@ mod tests {
         );
     }
 
-    /// Finding 18: cancelled bookings do not count toward the
-    /// daily cap, so cancelling spam reopens the page.
+    /// Finding 18, narrowed: cancelled bookings do not count
+    /// toward the page cap, so cancelling spam reopens the
+    /// page for other guests. They do count toward the guest
+    /// cap: each creation already sent mail, so the address
+    /// that cycled book/cancel stays capped for the window
+    /// even though the page itself is open again.
     #[tokio::test]
     async fn cancelled_bookings_free_daily_cap() {
         let pool = seeded_pool().await;
@@ -3426,10 +3604,12 @@ mod tests {
             .await
             .unwrap();
         }
+        // The cycling address is refused by the guest cap,
+        // not admitted by the freed page cap.
         assert_eq!(
             insert_booking(
                 &pool,
-                "real",
+                "cycle",
                 &page_row("p1", "cal-1"),
                 "G",
                 "g@x.id",
@@ -3442,8 +3622,206 @@ mod tests {
             )
             .await
             .unwrap(),
+            InsertOutcome::GuestEmailCap
+        );
+        // A different guest books: the page cap counts live
+        // bookings only, and 20 cancelled rows are under the
+        // global ceiling.
+        assert_eq!(
+            insert_booking(
+                &pool,
+                "real",
+                &page_row("p1", "cal-1"),
+                "G",
+                "real@x.id",
+                None,
+                utc("2026-12-01T09:00:00Z"),
+                utc("2026-12-01T09:30:00Z"),
+                "2026-10-01T01:00:00Z",
+                "2026-09-30T01:00:00Z",
+                None
+            )
+            .await
+            .unwrap(),
             InsertOutcome::Inserted
         );
+    }
+
+    /// A book/cancel cycle hits the guest cap: cancelling
+    /// each booking does not refund the creation, so the
+    /// mail each cycle sends stays bounded per address.
+    #[tokio::test]
+    async fn book_cancel_cycle_hits_guest_cap() {
+        let pool = seeded_pool().await;
+        let now = "2026-10-01T00:00:00Z";
+        let since = "2026-09-30T00:00:00Z";
+        for i in 0..MAX_BOOKINGS_PER_GUEST_EMAIL_PER_DAY {
+            let day = 2 + i;
+            let id = format!("cycle{i}");
+            assert_eq!(
+                insert_booking(
+                    &pool,
+                    &id,
+                    &page_row("p1", "cal-1"),
+                    "Guest",
+                    "cycle@example.com",
+                    None,
+                    utc(&format!("2026-10-{day:02}T09:00:00Z")),
+                    utc(&format!("2026-10-{day:02}T09:30:00Z")),
+                    now,
+                    since,
+                    None,
+                )
+                .await
+                .unwrap(),
+                InsertOutcome::Inserted,
+                "cycle {i}"
+            );
+            sqlx::query("UPDATE bookings SET status='cancelled' WHERE id=?")
+                .bind(&id)
+                .execute(&pool)
+                .await
+                .unwrap();
+        }
+        assert_eq!(
+            insert_booking(
+                &pool,
+                "cycle-over",
+                &page_row("p1", "cal-1"),
+                "Guest",
+                "cycle@example.com",
+                None,
+                utc("2026-10-20T09:00:00Z"),
+                utc("2026-10-20T09:30:00Z"),
+                now,
+                since,
+                None,
+            )
+            .await
+            .unwrap(),
+            InsertOutcome::GuestEmailCap
+        );
+    }
+
+    /// Plus-address variants share the base address's guest
+    /// cap, case-insensitively, while the stored guest email
+    /// keeps the variant the guest gave.
+    #[tokio::test]
+    async fn plus_address_variants_share_guest_cap() {
+        assert_eq!(guest_cap_key("A+Tag@Example.com"), "a@example.com");
+        assert_eq!(guest_cap_key("a@example.com"), "a@example.com");
+        assert_eq!(guest_cap_key("a+b+c@example.com"), "a@example.com");
+        let pool = seeded_pool().await;
+        let now = "2026-10-01T00:00:00Z";
+        let since = "2026-09-30T00:00:00Z";
+        let variants = [
+            "spam+1@example.com",
+            "Spam+2@Example.com",
+            "spam@example.com",
+            "spam+news@example.com",
+            "SPAM+3@example.com",
+        ];
+        for (i, email) in variants.iter().enumerate() {
+            let day = 2 + i as i64;
+            assert_eq!(
+                insert_booking(
+                    &pool,
+                    &format!("plus{i}"),
+                    &page_row("p1", "cal-1"),
+                    "Guest",
+                    email,
+                    None,
+                    utc(&format!("2026-10-{day:02}T09:00:00Z")),
+                    utc(&format!("2026-10-{day:02}T09:30:00Z")),
+                    now,
+                    since,
+                    None,
+                )
+                .await
+                .unwrap(),
+                InsertOutcome::Inserted,
+                "variant {email}"
+            );
+        }
+        let stored: String =
+            sqlx::query_scalar("SELECT guest_email FROM bookings WHERE id='plus0'")
+                .fetch_one(&pool)
+                .await
+                .unwrap();
+        assert_eq!(
+            stored, "spam+1@example.com",
+            "stored email is not normalized"
+        );
+        assert_eq!(
+            insert_booking(
+                &pool,
+                "plus-over",
+                &page_row("p3", "cal-2"),
+                "Guest",
+                "spam+other@example.com",
+                None,
+                utc("2026-10-20T09:00:00Z"),
+                utc("2026-10-20T09:30:00Z"),
+                now,
+                since,
+                None,
+            )
+            .await
+            .unwrap(),
+            InsertOutcome::GuestEmailCap
+        );
+        // A different base address is unaffected.
+        assert_eq!(
+            insert_booking(
+                &pool,
+                "plus-other",
+                &page_row("p3", "cal-2"),
+                "Guest",
+                "real+1@example.com",
+                None,
+                utc("2026-10-20T09:00:00Z"),
+                utc("2026-10-20T09:30:00Z"),
+                now,
+                since,
+                None,
+            )
+            .await
+            .unwrap(),
+            InsertOutcome::Inserted
+        );
+    }
+
+    /// Lock wait expiry refuses instead of queueing, and the
+    /// registry entry is evicted once the holder drops, so
+    /// path-supplied calendar ids cannot plant entries.
+    #[tokio::test]
+    async fn calendar_lock_timeout_and_eviction() {
+        let mailbox = format!("mb-{}", uuid::Uuid::new_v4());
+        let calendar = format!("cal-{}", uuid::Uuid::new_v4());
+        let guard = calendar_lock_wait(&mailbox, &calendar, StdDuration::from_secs(1))
+            .await
+            .expect("uncontended lock");
+        assert!(calendar_lock_registered(&mailbox, &calendar));
+        // A waiter past its bound gets None, not a queue slot.
+        assert!(
+            calendar_lock_wait(&mailbox, &calendar, StdDuration::from_millis(50))
+                .await
+                .is_none()
+        );
+        // Still held: the timed-out waiter must not evict the
+        // entry from under the holder.
+        assert!(calendar_lock_registered(&mailbox, &calendar));
+        drop(guard);
+        assert!(
+            !calendar_lock_registered(&mailbox, &calendar),
+            "idle lock entry evicted on guard drop"
+        );
+        // The calendar locks again after eviction.
+        let guard = calendar_lock_wait(&mailbox, &calendar, StdDuration::from_secs(1))
+            .await
+            .expect("lock after eviction");
+        drop(guard);
+        assert!(!calendar_lock_registered(&mailbox, &calendar));
     }
 
     /// Finding 1: event id persistence reports failure instead
@@ -3786,8 +4164,8 @@ mod tests {
         assert_eq!(cancelled, 1);
     }
 
-    /// M1: one guest email holds at most the per-email cap of
-    /// live bookings per rolling 24h across pages, counted
+    /// M1: one guest email creates at most the per-email cap
+    /// of bookings per rolling 24h across pages, counted
     /// case-insensitively; another address is unaffected, and
     /// the stored cancel credential is the token hash.
     #[tokio::test]
@@ -3867,7 +4245,9 @@ mod tests {
 
     /// M1: the global rolling-24h cap refuses new bookings on
     /// any page once the install-wide ceiling is reached, even
-    /// for a fresh page and a fresh guest address.
+    /// for a fresh page and a fresh guest address. Cancelled
+    /// bookings count: a distributed book/cancel cycle already
+    /// sent its mail and must not reset the ceiling.
     #[tokio::test]
     async fn global_daily_cap() {
         let pool = seeded_pool().await;
@@ -3876,7 +4256,7 @@ mod tests {
             let hour = i % 24;
             sqlx::query(
                 "INSERT INTO bookings (id,page_id,mailbox_id,calendar_id,guest_name,                 guest_email,start_utc,end_utc,status,created_at,updated_at) \
-                 VALUES (?,'p1','mb1','cal-1','G',?,?,?,'confirmed',                         '2026-10-01T00:00:00Z','2026-10-01T00:00:00Z')",
+                 VALUES (?,'p1','mb1','cal-1','G',?,?,?,'cancelled',                         '2026-10-01T00:00:00Z','2026-10-01T00:00:00Z')",
             )
             .bind(format!("seed{i}"))
             .bind(format!("seed{i}@x.id"))

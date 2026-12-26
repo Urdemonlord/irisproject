@@ -85,7 +85,7 @@ Alur saat origin terpisah aktif:
    langsung dari host pengirim: saat mint, server menulis ulang src
    gambar remote ke `.../html-body/img-proxy?g=<grant>&u=<url>` dan
    mencatat daftar URL gambar persis milik body itu sebagai image
-   grant. Grant aktif saat body di-claim, kedaluwarsa 10 menit,
+   grant. Grant aktif saat body di-claim, kedaluwarsa 5 menit,
    tiap URL maks 5 fetch, dan fetch-nya dibebankan ke rate limit
    serta slot konkurensi pengguna yang me-mint. Tanpa grant hidup
    route itu 404, jadi bukan proxy publik. CSP jawaban hanya
