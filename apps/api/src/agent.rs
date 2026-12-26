@@ -3757,7 +3757,10 @@ mod tests {
         let me = authenticate(&s, &bearer(&low_token), "127.0.0.1", ME_ENDPOINT, None, 0).await;
         assert!(me.is_ok());
         let me = authenticate(&s, &bearer(&low_token), "127.0.0.1", ME_ENDPOINT, None, 0).await;
-        assert_eq!(me.err().map(|e| e.status()), Some(StatusCode::TOO_MANY_REQUESTS));
+        assert_eq!(
+            me.err().map(|e| e.status()),
+            Some(StatusCode::TOO_MANY_REQUESTS)
+        );
     }
 
     #[tokio::test]
