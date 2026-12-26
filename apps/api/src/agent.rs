@@ -1549,8 +1549,9 @@ async fn authenticate(
     if endpoint == ME_ENDPOINT {
         // Free identity check, read-only: no BEGIN IMMEDIATE,
         // no quota, no event row. Per-key in-memory rate limit
-        // bounds a leaked key flooding this path.
-        if !me_rate_ok(&row.key.key_id, row.key.rate_per_minute.max(60)) {
+        // at the key's own rate_per_minute (floor 1 inside
+        // me_rate_ok) bounds a leaked key flooding this path.
+        if !me_rate_ok(&row.key.key_id, row.key.rate_per_minute) {
             return Err(too_many(60));
         }
         let cred_pass =
