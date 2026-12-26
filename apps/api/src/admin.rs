@@ -458,16 +458,13 @@ pub(crate) async fn revoke_user_sessions(
     Path(id): Path<String>,
 ) -> ApiResult {
     require_admin(&u)?;
-    // L7: a legacy admin must not sign out the owner or a peer
-    // admin. An owner may sign out an admin, never another owner.
-    // Self-revoke stays allowed.
-    if id != u.user_id {
-        if let Some((_, _, role)) = admin_db::load_user_status(&s.pool, &id).await? {
-            if role == "owner" || (role == "admin" && !u.is_owner()) {
-                return Err(ApiError(StatusCode::FORBIDDEN, "forbidden"));
-            }
-        }
-    }
+    // L7 peer rule (admin must not sign out a peer admin or the
+    // owner; owner never another owner; self-revoke allowed) is
+    // enforced in the apply path, rechecked against the
+    // target's fresh role inside the write transaction. Reading
+    // the role here, outside that transaction, was a TOCTOU: a
+    // promotion between this read and the session delete rode
+    // the stale member snapshot into a peer sign-out.
     let revoked = crate::apply::revoke_user_sessions(&s, &u, &id).await?;
     Ok(Json(json!({ "id": id, "revoked": revoked })).into_response())
 }
@@ -1174,6 +1171,44 @@ mod tests {
         revoke_user_sessions(State(s.clone()), Extension(admin()), Path("u-admin".into()))
             .await
             .expect("self-revoke stays allowed");
+    }
+
+    #[tokio::test]
+    async fn revoke_sessions_rechecks_promoted_target_inside_write_tx() {
+        let s = test_state(vec!["admin@example.test".into()]).await;
+        seed(&s).await;
+        // Alice was a member when any handler-side read could
+        // have happened; the promotion lands before the write.
+        // The in-transaction recheck must refuse the peer
+        // sign-out and leave her live session alone.
+        sqlx::query("UPDATE app_users SET role='admin' WHERE id='u-alice'")
+            .execute(&s.pool)
+            .await
+            .unwrap();
+        let err =
+            revoke_user_sessions(State(s.clone()), Extension(admin()), Path("u-alice".into()))
+                .await
+                .expect_err("promoted peer admin must not be signed out");
+        assert_eq!(err.0, StatusCode::FORBIDDEN);
+        let live: i64 = sqlx::query_scalar(
+            "SELECT COUNT(*) FROM auth_sessions WHERE user_id='u-alice' AND revoked_at IS NULL AND expires_at>?",
+        )
+        .bind(auth::now())
+        .fetch_one(&s.pool)
+        .await
+        .unwrap();
+        assert_eq!(live, 1, "refused revoke leaves the session live");
+        // Demoted back to member, the same call succeeds: the
+        // refusal was the fresh role, not a stuck state.
+        sqlx::query("UPDATE app_users SET role='member' WHERE id='u-alice'")
+            .execute(&s.pool)
+            .await
+            .unwrap();
+        let resp =
+            revoke_user_sessions(State(s.clone()), Extension(admin()), Path("u-alice".into()))
+                .await
+                .unwrap();
+        assert_eq!(body_json(resp).await["revoked"], 1);
     }
 
     #[tokio::test]

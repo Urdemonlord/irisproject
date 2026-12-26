@@ -73,6 +73,30 @@ const DEFAULT_LIST_LIMIT: u32 = 20;
 const MAX_TEXT_CHARS: usize = 20_000;
 const MAX_DRAFT_BODY_BYTES: usize = 100_000;
 const READ_COST: i64 = 5;
+/// List/search quota: 1 charged up front at admission, then an
+/// atomic top-up to `1 + ceil(summaries/10)` (max 6 for a full
+/// 50 page) once the result count is known. Summaries carry
+/// sender, recipients, subject and preview, so a full page must
+/// not cost the same as an empty one. If the top-up does not
+/// fit the daily limit the page is withheld with 429: data
+/// never leaves past the quota, and a small page is never
+/// refused just because a full page would not have fit.
+fn summary_cost(returned: usize) -> i64 {
+    1 + (returned as i64 + 9) / 10
+}
+/// Identity check endpoint: cost 0, excluded from the
+/// per-minute quota count, and writes no event row, so MCP
+/// tools/list (which calls it) is free and cannot flood the
+/// audit log. It returns only the key's own metadata.
+const ME_ENDPOINT: &str = "GET /agent/me";
+/// Rotation family: the key plus every key it rotated from and
+/// every key rotated from it. Quota counts the whole family, so
+/// rotating does not reset the daily or per-minute budget and
+/// the grace window does not double it. Bind the key_id once.
+const FAMILY_CTE: &str = "WITH RECURSIVE fam(key_id) AS (SELECT ? \
+    UNION SELECT k.rotated_from FROM agent_keys k JOIN fam ON k.key_id=fam.key_id \
+    WHERE k.rotated_from IS NOT NULL \
+    UNION SELECT k.key_id FROM agent_keys k JOIN fam ON k.rotated_from=fam.key_id) ";
 /// Live keys (active plus rotation grace) one owner may hold.
 /// Each live key owns a dedicated mail app password, so minting
 /// is capped like labels and folders.
@@ -97,6 +121,49 @@ fn not_found() -> ApiError {
 }
 fn invalid_key() -> Response {
     ApiError(StatusCode::UNAUTHORIZED, "invalid_key").into_response()
+}
+
+/// Retention prune throttle: at most one 90-day prune per key
+/// per hour per process, whichever path triggers it (accepted,
+/// denied, dead key, owner list). The delete itself is indexed
+/// by (key_id, created_at); the throttle keeps a denial flood
+/// from turning every refused call into a delete scan.
+fn prune_due(key_id: &str) -> bool {
+    use std::collections::HashMap;
+    use std::sync::Mutex;
+    use std::time::{Duration, Instant};
+    static LAST_PRUNE: std::sync::OnceLock<Mutex<HashMap<String, Instant>>> =
+        std::sync::OnceLock::new();
+    let map = LAST_PRUNE.get_or_init(|| Mutex::new(HashMap::new()));
+    let mut map = map.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+    let now = Instant::now();
+    if map.len() > 10_000 {
+        map.retain(|_, at| now.duration_since(*at) < Duration::from_secs(3600));
+    }
+    match map.get(key_id) {
+        Some(at) if now.duration_since(*at) < Duration::from_secs(3600) => false,
+        _ => {
+            map.insert(key_id.to_string(), now);
+            true
+        }
+    }
+}
+
+/// Delete this key's events older than 90 days, throttled.
+/// Runs inside the caller's transaction where there is one.
+async fn prune_events_tx(
+    tx: &mut iris_database::session::SqliteTx<'_>,
+    key_id: &str,
+    now: chrono::DateTime<chrono::Utc>,
+) {
+    if !prune_due(key_id) {
+        return;
+    }
+    let _ = sqlx::query("DELETE FROM agent_key_events WHERE key_id=? AND created_at<?")
+        .bind(key_id)
+        .bind((now - chrono::Duration::days(90)).to_rfc3339())
+        .execute(&mut **tx)
+        .await;
 }
 
 // ---------- validation (pure) ----------
@@ -714,15 +781,18 @@ pub(crate) async fn create_key(
         return Err(bad("invalid_limits"));
     }
     let (mailbox_email, creds) = bindable_mailbox(&s, &u, &body.mailbox_id).await?;
-    // Mint-to-insert under organize_lock, the same lock unlink
-    // holds: a key row can never land on a mailbox whose mirror
-    // is being deleted, which would orphan its app password.
-    let _guard = s.organize_lock.lock().await;
     let generated = auth::generate_agent_key();
     let expires_at = (chrono::Utc::now() + chrono::Duration::days(body.expires_days))
         .to_rfc3339_opts(chrono::SecondsFormat::Secs, true);
+    // Mint outside organize_lock: the mint is a network call to
+    // the mail server and must not block organize, unlink, and
+    // draft updates for every user while it runs. The lock is
+    // taken for insert only, where the transaction rechecks
+    // the binding against unlink; a lost race destroys the
+    // minted credential below instead of orphaning it.
     let minted = mint_agent_credential(&s, &creds, &generated.key_id, &expires_at).await?;
     let sealed = auth::seal_agent(&s.config.session_secret, &generated.token, &minted.secret);
+    let _guard = s.organize_lock.lock().await;
     let stored = async {
         let mut tx = s.pool.begin_with("BEGIN IMMEDIATE").await?;
         if live_key_count_tx(&mut tx, &u.user_id).await? >= MAX_LIVE_KEYS_PER_USER {
@@ -837,6 +907,22 @@ async fn sweep_dead_credentials(s: &AppState, u: &CurrentUser) {
 }
 
 pub(crate) async fn list_keys(State(s): S, Extension(u): Extension<CurrentUser>) -> ApiResult {
+    // Retention sweep for every key of this owner, dead ones
+    // included: a revoked key that never calls again still
+    // sheds events older than 90 days when the owner looks.
+    // Per-key index serves each key_id in the subquery.
+    let cutoff = (chrono::Utc::now() - chrono::Duration::days(90)).to_rfc3339();
+    if let Err(e) = sqlx::query(
+        "DELETE FROM agent_key_events WHERE created_at<? \
+         AND key_id IN (SELECT key_id FROM agent_keys WHERE user_id=?)",
+    )
+    .bind(&cutoff)
+    .bind(&u.user_id)
+    .execute(&s.pool)
+    .await
+    {
+        tracing::warn!("agent event retention sweep failed: {e}");
+    }
     sweep_dead_credentials(&s, &u).await;
     let rows: Vec<KeyRow> = sqlx::query_as(&format!(
         "SELECT {KEY_COLUMNS} FROM agent_keys WHERE user_id=? \
@@ -969,13 +1055,26 @@ pub(crate) async fn rotate_key(
     };
     let scopes = old.scopes();
     let allowlist = old.allowlist();
-    // Same mint-to-insert lock as create: unlink must not delete
-    // the mailbox mirror under a half-rotated key.
-    let _guard = s.organize_lock.lock().await;
+    // Mint outside organize_lock, same as create: network work
+    // must not hold the global lock. Insert rechecks the
+    // binding and claims the old key under the lock; a lost
+    // race destroys the minted credential below.
     let minted = mint_agent_credential(&s, &creds, &generated.key_id, &expires_at).await?;
     let sealed = auth::seal_agent(&s.config.session_secret, &generated.token, &minted.secret);
+    let _guard = s.organize_lock.lock().await;
     let stored = async {
         let mut tx = s.pool.begin_with("BEGIN IMMEDIATE").await?;
+        let still_bindable: Option<String> = sqlx::query_scalar(
+            "SELECT email_address FROM permanent_mailboxes \
+             WHERE id=? AND user_id=? AND kind='personal' AND status='active'",
+        )
+        .bind(&old.mailbox_id)
+        .bind(&u.user_id)
+        .fetch_optional(&mut *tx)
+        .await?;
+        if still_bindable.as_deref() != Some(mailbox_email.as_str()) {
+            return Err(not_found());
+        }
         // Claim the old key first: a racing rotate or revoke
         // makes this update miss, and the minted credential is
         // destroyed below instead of orphaned.
@@ -1009,6 +1108,15 @@ pub(crate) async fn rotate_key(
             Some(&key_id),
         )
         .await?;
+        // Draft ownership moves to the new key in the same
+        // transaction: the agent keeps editing its drafts after
+        // rotation, and the grace key can no longer touch them.
+        sqlx::query("UPDATE agent_drafts SET key_id=?, updated_at=? WHERE key_id=?")
+            .bind(&generated.key_id)
+            .bind(auth::now())
+            .bind(&key_id)
+            .execute(&mut *tx)
+            .await?;
         insert_event_tx(
             &mut tx,
             &generated.key_id,
@@ -1136,6 +1244,8 @@ struct Principal {
 /// folder/age denial.
 struct Call {
     event_id: String,
+    key_id: String,
+    daily_limit: i64,
 }
 
 impl Call {
@@ -1152,6 +1262,69 @@ impl Call {
         {
             tracing::warn!("agent event finish failed: {e}");
         }
+    }
+
+    /// List/search finish: top the admitted base cost of 1 up
+    /// to summary_cost(returned), atomically against the family
+    /// daily limit. If the top-up does not fit, the event flips
+    /// to denied (base cost kept, probing is not free) and the
+    /// caller withholds the page with 429 instead of returning
+    /// summaries past the quota.
+    async fn finish_summaries(&self, s: &AppState, returned: usize) -> Result<(), Response> {
+        let target = summary_cost(returned);
+        let extra = target - 1;
+        if extra <= 0 {
+            self.finish(s, returned as i64, None).await;
+            return Ok(());
+        }
+        let now = chrono::Utc::now();
+        let day_since = (now - chrono::Duration::days(1)).to_rfc3339();
+        let mut tx = s
+            .pool
+            .begin_with("BEGIN IMMEDIATE")
+            .await
+            .map_err(|e| ApiError::from(e).into_response())?;
+        let daily_cost: i64 = sqlx::query_scalar(&format!(
+            "{FAMILY_CTE}SELECT COALESCE(SUM(cost),0) FROM agent_key_events \
+             WHERE key_id IN (SELECT key_id FROM fam) AND event='call' AND created_at>?"
+        ))
+        .bind(&self.key_id)
+        .bind(&day_since)
+        .fetch_one(&mut *tx)
+        .await
+        .map_err(|e| ApiError::from(e).into_response())?;
+        if daily_cost + extra > self.daily_limit {
+            let _ = sqlx::query(
+                "UPDATE agent_key_events SET status='denied', detail_json=? WHERE id=?",
+            )
+            .bind(json!({ "reason": "quota_exceeded" }).to_string())
+            .bind(&self.event_id)
+            .execute(&mut *tx)
+            .await;
+            let oldest: Option<String> = sqlx::query_scalar(&format!(
+                "{FAMILY_CTE}SELECT MIN(created_at) FROM agent_key_events \
+                 WHERE key_id IN (SELECT key_id FROM fam) AND event='call' \
+                 AND created_at>? AND cost > 0"
+            ))
+            .bind(&self.key_id)
+            .bind(&day_since)
+            .fetch_one(&mut *tx)
+            .await
+            .unwrap_or(None);
+            let _ = tx.commit().await;
+            return Err(too_many(retry_after_secs(oldest.as_deref(), 86_400, now)));
+        }
+        sqlx::query("UPDATE agent_key_events SET cost=?, result_count=? WHERE id=?")
+            .bind(target)
+            .bind(returned as i64)
+            .bind(&self.event_id)
+            .execute(&mut *tx)
+            .await
+            .map_err(|e| ApiError::from(e).into_response())?;
+        tx.commit()
+            .await
+            .map_err(|e| ApiError::from(e).into_response())?;
+        Ok(())
     }
 
     /// Folder/age denial: audited as denied, daily cost kept.
@@ -1257,10 +1430,11 @@ async fn denied_events_day_tx(
     key_id: &str,
     day_since: &str,
 ) -> Result<i64, Response> {
-    sqlx::query_scalar(
-        "SELECT COUNT(*) FROM agent_key_events \
-         WHERE key_id=? AND event='call' AND status='denied' AND created_at>?",
-    )
+    sqlx::query_scalar(&format!(
+        "{FAMILY_CTE}SELECT COUNT(*) FROM agent_key_events \
+         WHERE key_id IN (SELECT key_id FROM fam) AND event='call' \
+         AND status='denied' AND created_at>?"
+    ))
     .bind(key_id)
     .bind(day_since)
     .fetch_one(&mut **tx)
@@ -1328,6 +1502,17 @@ async fn authenticate(
             .await;
         }
     }
+    // Retention for a dead or refused key: the real token
+    // proves the key_id is trustworthy enough to prune its old
+    // events even though the call itself will be refused. A
+    // forged token prunes nothing.
+    if auth::ct_eq(&parsed.token_hash, &row.key.token_hash) && prune_due(&row.key.key_id) {
+        let _ = sqlx::query("DELETE FROM agent_key_events WHERE key_id=? AND created_at<?")
+            .bind(&row.key.key_id)
+            .bind((now - chrono::Duration::days(90)).to_rfc3339())
+            .execute(&s.pool)
+            .await;
+    }
     validate_auth_row(&row, &parsed.token_hash, now)?;
     let mut scopes = row.key.scopes();
     if let Some(required) = required_scope {
@@ -1358,11 +1543,13 @@ async fn authenticate(
             } else {
                 let minute_since = (now - chrono::Duration::minutes(1)).to_rfc3339();
                 let day_since = (now - chrono::Duration::days(1)).to_rfc3339();
-                let minute_calls: i64 = sqlx::query_scalar(
-                    "SELECT COUNT(*) FROM agent_key_events \
-                     WHERE key_id=? AND event='call' AND created_at>?",
-                )
+                let minute_calls: i64 = sqlx::query_scalar(&format!(
+                    "{FAMILY_CTE}SELECT COUNT(*) FROM agent_key_events \
+                     WHERE key_id IN (SELECT key_id FROM fam) AND event='call' \
+                     AND endpoint IS NOT ? AND created_at>?"
+                ))
                 .bind(&fresh.key.key_id)
+                .bind(ME_ENDPOINT)
                 .bind(&minute_since)
                 .fetch_one(&mut *tx)
                 .await
@@ -1387,6 +1574,10 @@ async fn authenticate(
                     .execute(&mut *tx)
                     .await;
                 }
+                // Retention runs on the denial path too: a key
+                // that only ever gets refused still sheds its
+                // events older than 90 days.
+                prune_events_tx(&mut tx, &fresh.key.key_id, now).await;
                 let _ = tx.commit().await;
                 return Err(ApiError(StatusCode::FORBIDDEN, "scope_denied").into_response());
             }
@@ -1422,28 +1613,62 @@ async fn authenticate(
     }
     let cred_pass = auth::open_agent(&s.config.session_secret, token, &row.key.credential_sealed)
         .ok_or_else(invalid_key)?;
+    if endpoint == ME_ENDPOINT {
+        // Free identity check: revalidated under the write lock
+        // above, but no quota charge, no event row, no
+        // last_used touch. Retention still runs, throttled.
+        prune_events_tx(&mut tx, &row.key.key_id, now).await;
+        tx.commit()
+            .await
+            .map_err(|e| ApiError::from(e).into_response())?;
+        let mailbox_email = row.mailbox_email_fresh.clone();
+        return Ok((
+            Principal {
+                allowlist: row.key.allowlist(),
+                scopes,
+                cred_user: mailbox_email.clone(),
+                cred_pass,
+                account_id: row.account_id,
+                mailbox_email,
+                key: row.key,
+            },
+            Call {
+                event_id: String::new(),
+                key_id: parsed.key_id.clone(),
+                daily_limit: 0,
+            },
+        ));
+    }
     let minute_since = (now - chrono::Duration::minutes(1)).to_rfc3339();
     let day_since = (now - chrono::Duration::days(1)).to_rfc3339();
-    let minute_calls: i64 = sqlx::query_scalar(
-        "SELECT COUNT(*) FROM agent_key_events \
-         WHERE key_id=? AND event='call' AND created_at>?",
-    )
+    // Quota counts the rotation family, not just this key:
+    // grace must not double the budget and rotating must not
+    // reset it. Identity events from before this change are
+    // excluded from the minute count.
+    let minute_calls: i64 = sqlx::query_scalar(&format!(
+        "{FAMILY_CTE}SELECT COUNT(*) FROM agent_key_events \
+         WHERE key_id IN (SELECT key_id FROM fam) AND event='call' \
+         AND endpoint IS NOT ? AND created_at>?"
+    ))
     .bind(&row.key.key_id)
+    .bind(ME_ENDPOINT)
     .bind(&minute_since)
     .fetch_one(&mut *tx)
     .await
     .map_err(|e| ApiError::from(e).into_response())?;
-    let daily_cost: i64 = sqlx::query_scalar(
-        "SELECT COALESCE(SUM(cost),0) FROM agent_key_events \
-         WHERE key_id=? AND event='call' AND created_at>?",
-    )
+    let daily_cost: i64 = sqlx::query_scalar(&format!(
+        "{FAMILY_CTE}SELECT COALESCE(SUM(cost),0) FROM agent_key_events \
+         WHERE key_id IN (SELECT key_id FROM fam) AND event='call' AND created_at>?"
+    ))
     .bind(&row.key.key_id)
     .bind(&day_since)
     .fetch_one(&mut *tx)
     .await
     .map_err(|e| ApiError::from(e).into_response())?;
     let over_minute = minute_calls >= row.key.rate_per_minute;
-    let over_day = daily_cost + cost > row.key.daily_limit;
+    // Cost 0 (identity) stays admissible with the daily quota
+    // spent, so tools/list still answers who the key is.
+    let over_day = cost > 0 && daily_cost + cost > row.key.daily_limit;
     if over_minute || over_day {
         // Log the denial, but bound the rows by minute and by
         // day: past either bound the denial is answered without
@@ -1473,17 +1698,18 @@ async fn authenticate(
         } else {
             (day_since.as_str(), 86_400_i64)
         };
-        let oldest: Option<String> = sqlx::query_scalar(
-            "SELECT MIN(created_at) FROM agent_key_events \
-             WHERE key_id=? AND event='call' AND created_at>? \
-             AND (? = 60 OR cost > 0)",
-        )
+        let oldest: Option<String> = sqlx::query_scalar(&format!(
+            "{FAMILY_CTE}SELECT MIN(created_at) FROM agent_key_events \
+             WHERE key_id IN (SELECT key_id FROM fam) AND event='call' \
+             AND created_at>? AND (? = 60 OR cost > 0)"
+        ))
         .bind(&row.key.key_id)
         .bind(since)
         .bind(window_secs)
         .fetch_one(&mut *tx)
         .await
         .unwrap_or(None);
+        prune_events_tx(&mut tx, &row.key.key_id, now).await;
         let _ = tx.commit().await;
         return Err(too_many(retry_after_secs(
             oldest.as_deref(),
@@ -1506,16 +1732,12 @@ async fn authenticate(
     .execute(&mut *tx)
     .await
     .map_err(|e| ApiError::from(e).into_response())?;
-    // Retention: this key's events older than 90 days go, in the
-    // same transaction that admits the call. Per-key and indexed
-    // (idx_agent_key_events_key_created), so the delete stays
-    // small; a key that stops calling keeps its last 90 days
-    // until its next call or its row is removed.
-    let _ = sqlx::query("DELETE FROM agent_key_events WHERE key_id=? AND created_at<?")
-        .bind(&row.key.key_id)
-        .bind((now - chrono::Duration::days(90)).to_rfc3339())
-        .execute(&mut *tx)
-        .await;
+    // Retention in the same transaction that admits the call,
+    // throttled per key (see prune_due). Denial and dead-key
+    // paths prune too, and the owner list prunes every key of
+    // the owner, so a key that stops calling still sheds old
+    // events when the owner next looks.
+    prune_events_tx(&mut tx, &row.key.key_id, now).await;
     sqlx::query("UPDATE agent_keys SET last_used_at=?, last_used_ip=? WHERE key_id=?")
         .bind(auth::now())
         .bind(ip)
@@ -1528,6 +1750,8 @@ async fn authenticate(
         .map_err(|e| ApiError::from(e).into_response())?;
 
     let mailbox_email = row.mailbox_email_fresh.clone();
+    let principal_key_id = row.key.key_id.clone();
+    let principal_daily_limit = row.key.daily_limit;
     Ok((
         Principal {
             allowlist: row.key.allowlist(),
@@ -1538,7 +1762,11 @@ async fn authenticate(
             mailbox_email,
             key: row.key,
         },
-        Call { event_id },
+        Call {
+            event_id,
+            key_id: principal_key_id,
+            daily_limit: principal_daily_limit,
+        },
     ))
 }
 
@@ -1546,18 +1774,21 @@ async fn quota_used(s: &AppState, key_id: &str) -> (i64, i64) {
     let now = chrono::Utc::now();
     let minute_since = (now - chrono::Duration::minutes(1)).to_rfc3339();
     let day_since = (now - chrono::Duration::days(1)).to_rfc3339();
-    let minute: i64 = sqlx::query_scalar(
-        "SELECT COUNT(*) FROM agent_key_events WHERE key_id=? AND event='call' AND created_at>?",
-    )
+    let minute: i64 = sqlx::query_scalar(&format!(
+        "{FAMILY_CTE}SELECT COUNT(*) FROM agent_key_events \
+         WHERE key_id IN (SELECT key_id FROM fam) AND event='call' \
+         AND endpoint IS NOT ? AND created_at>?"
+    ))
     .bind(key_id)
+    .bind(ME_ENDPOINT)
     .bind(&minute_since)
     .fetch_one(&s.pool)
     .await
     .unwrap_or(0);
-    let daily: i64 = sqlx::query_scalar(
-        "SELECT COALESCE(SUM(cost),0) FROM agent_key_events \
-         WHERE key_id=? AND event='call' AND created_at>?",
-    )
+    let daily: i64 = sqlx::query_scalar(&format!(
+        "{FAMILY_CTE}SELECT COALESCE(SUM(cost),0) FROM agent_key_events \
+         WHERE key_id IN (SELECT key_id FROM fam) AND event='call' AND created_at>?"
+    ))
     .bind(key_id)
     .bind(&day_since)
     .fetch_one(&s.pool)
@@ -1592,7 +1823,7 @@ async fn me(
     headers: HeaderMap,
 ) -> Response {
     let ip = client_ip(peer, &headers);
-    let (principal, call) = match authenticate(&s, &headers, &ip, "GET /agent/me", None, 1).await {
+    let (principal, call) = match authenticate(&s, &headers, &ip, ME_ENDPOINT, None, 0).await {
         Ok(pair) => pair,
         Err(resp) => return resp,
     };
@@ -1830,7 +2061,7 @@ async fn list_inner(
         )
         .await
         .map_err(|e| ApiError::from(e).into_response())?;
-    call.finish(s, messages.len() as i64, None).await;
+    call.finish_summaries(s, messages.len()).await?;
     Ok(Json(page_json(&messages, total, position)).into_response())
 }
 
@@ -1926,10 +2157,10 @@ async fn search(
         )
         .await
     {
-        Ok((messages, total)) => {
-            call.finish(&s, messages.len() as i64, None).await;
-            Json(page_json(&messages, total, position)).into_response()
-        }
+        Ok((messages, total)) => match call.finish_summaries(&s, messages.len()).await {
+            Ok(()) => Json(page_json(&messages, total, position)).into_response(),
+            Err(resp) => resp,
+        },
         Err(error) => ApiError::from(error).into_response(),
     }
 }
@@ -2625,7 +2856,16 @@ mod tests {
         scope: Option<&'static str>,
         cost: i64,
     ) -> StatusCode {
-        match authenticate(s, &bearer(token), "127.0.0.1", "GET /agent/me", scope, cost).await {
+        match authenticate(
+            s,
+            &bearer(token),
+            "127.0.0.1",
+            "GET /agent/messages",
+            scope,
+            cost,
+        )
+        .await
+        {
             Ok(_) => StatusCode::OK,
             Err(resp) => resp.status(),
         }
@@ -2853,11 +3093,19 @@ mod tests {
         body.rate_per_minute = Some(1);
         let (_key_id, token) = mint(&s, body).await;
         assert_eq!(auth_status(&s, &token, None, 1).await, StatusCode::OK);
-        let resp =
-            match authenticate(&s, &bearer(&token), "127.0.0.1", "GET /agent/me", None, 1).await {
-                Ok(_) => panic!("second call inside the minute must be refused"),
-                Err(resp) => resp,
-            };
+        let resp = match authenticate(
+            &s,
+            &bearer(&token),
+            "127.0.0.1",
+            "GET /agent/messages",
+            None,
+            1,
+        )
+        .await
+        {
+            Ok(_) => panic!("second call inside the minute must be refused"),
+            Err(resp) => resp,
+        };
         assert_eq!(resp.status(), StatusCode::TOO_MANY_REQUESTS);
         assert!(resp.headers().contains_key(header::RETRY_AFTER));
         // Daily: a message read costs 5, so a limit of 5 admits
@@ -3153,8 +3401,19 @@ mod tests {
     /// Same fake, plus a count of app-password destroy calls, so
     /// orphan and lifecycle destroys are observable.
     async fn fake_jmap_counting() -> (String, Arc<std::sync::atomic::AtomicUsize>) {
+        let (url, destroys, _mints) = fake_jmap_mint_counting().await;
+        (url, destroys)
+    }
+
+    async fn fake_jmap_mint_counting() -> (
+        String,
+        Arc<std::sync::atomic::AtomicUsize>,
+        Arc<std::sync::atomic::AtomicUsize>,
+    ) {
         let destroys = Arc::new(std::sync::atomic::AtomicUsize::new(0));
         let fake_destroys = destroys.clone();
+        let mints = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let fake_mints = mints.clone();
         use tokio::io::{AsyncReadExt, AsyncWriteExt};
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let address = listener.local_addr().unwrap();
@@ -3203,6 +3462,7 @@ mod tests {
                             fake_destroys.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
                         }
                         if args["create"].is_object() {
+                            fake_mints.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
                             json!({"methodResponses": [["x:AppPassword/set",
                                 {"created": {"n": {"id": "cred-agent", "secret": "agent-app-secret"}}, "notCreated": {}}, "c"]]})
                         } else {
@@ -3247,7 +3507,7 @@ mod tests {
                 let _ = stream.shutdown().await;
             }
         });
-        (format!("http://{address}"), destroys)
+        (format!("http://{address}"), destroys, mints)
     }
 
     async fn credential_destroyed(s: &Arc<AppState>, key_id: &str) -> bool {
@@ -3345,6 +3605,201 @@ mod tests {
         assert!(credential_destroyed(&s, &key5).await);
     }
 
+    #[test]
+    fn summary_cost_scales_with_page_size() {
+        assert_eq!(summary_cost(0), 1);
+        assert_eq!(summary_cost(1), 2);
+        assert_eq!(summary_cost(10), 2);
+        assert_eq!(summary_cost(11), 3);
+        assert_eq!(summary_cost(50), 6);
+    }
+
+    #[tokio::test]
+    async fn list_top_up_charges_summaries_and_withholds_past_quota() {
+        let s = seeded(&fake_jmap().await).await;
+        // Daily limit 6 fits exactly one full 50 page.
+        let mut body = create_body(vec![SCOPE_READ]);
+        body.daily_limit = Some(6);
+        let (key_id, token) = mint(&s, body).await;
+        let (_principal, call) = authenticate(
+            &s,
+            &bearer(&token),
+            "127.0.0.1",
+            "GET /agent/messages",
+            Some(SCOPE_READ),
+            1,
+        )
+        .await
+        .unwrap_or_else(|_| panic!("admitted"));
+        call.finish_summaries(&s, 50).await.unwrap();
+        let (_minute, daily) = quota_used(&s, &key_id).await;
+        assert_eq!(daily, 6);
+        assert_eq!(
+            auth_status(&s, &token, Some(SCOPE_READ), 1).await,
+            StatusCode::TOO_MANY_REQUESTS
+        );
+        // Limit 5: the full page top-up does not fit, the page
+        // is withheld and only the base cost stays charged.
+        let mut body = create_body(vec![SCOPE_READ]);
+        body.daily_limit = Some(5);
+        let (key2, token2) = mint(&s, body).await;
+        let (_principal, call) = authenticate(
+            &s,
+            &bearer(&token2),
+            "127.0.0.1",
+            "GET /agent/messages",
+            Some(SCOPE_READ),
+            1,
+        )
+        .await
+        .unwrap_or_else(|_| panic!("admitted"));
+        let err = call.finish_summaries(&s, 50).await.unwrap_err();
+        assert_eq!(err.status(), StatusCode::TOO_MANY_REQUESTS);
+        assert!(err.headers().contains_key(header::RETRY_AFTER));
+        let (_minute, daily) = quota_used(&s, &key2).await;
+        assert_eq!(daily, 1);
+        // A small page still fits the remaining budget.
+        let (_principal, call) = authenticate(
+            &s,
+            &bearer(&token2),
+            "127.0.0.1",
+            "GET /agent/messages",
+            Some(SCOPE_READ),
+            1,
+        )
+        .await
+        .unwrap_or_else(|_| panic!("admitted"));
+        call.finish_summaries(&s, 10).await.unwrap();
+        let (_minute, daily) = quota_used(&s, &key2).await;
+        assert_eq!(daily, 3);
+    }
+
+    #[tokio::test]
+    async fn me_is_free_and_family_quota_survives_rotation() {
+        let s = seeded(&fake_jmap().await).await;
+        let mut body = create_body(vec![SCOPE_READ]);
+        body.rate_per_minute = Some(1);
+        body.daily_limit = Some(5);
+        let (_key_id, token) = mint(&s, body).await;
+        // Identity checks burn neither minute nor daily quota:
+        // one read still fits after them.
+        for _ in 0..3 {
+            let me = authenticate(&s, &bearer(&token), "127.0.0.1", ME_ENDPOINT, None, 0).await;
+            assert!(me.is_ok(), "me must stay free");
+        }
+        assert_eq!(
+            auth_status(&s, &token, Some(SCOPE_READ), READ_COST).await,
+            StatusCode::OK
+        );
+        // Daily quota spent, identity still answers.
+        let me = authenticate(&s, &bearer(&token), "127.0.0.1", ME_ENDPOINT, None, 0).await;
+        assert!(me.is_ok());
+        // Rotation does not reset the family budget: the new
+        // key inherits the spent 5 and is refused at once.
+        let resp = rotate_key(
+            State(s.clone()),
+            Extension(owner()),
+            Path(_key_id.clone()),
+            Some(Json(RotateBody { kill_now: false })),
+        )
+        .await
+        .unwrap();
+        let new_token = body_json(resp).await["token"].as_str().unwrap().to_string();
+        assert_eq!(
+            auth_status(&s, &new_token, Some(SCOPE_READ), 1).await,
+            StatusCode::TOO_MANY_REQUESTS
+        );
+        assert_eq!(
+            auth_status(&s, &token, Some(SCOPE_READ), 1).await,
+            StatusCode::TOO_MANY_REQUESTS
+        );
+    }
+
+    #[tokio::test]
+    async fn retention_prunes_on_denial_dead_key_and_owner_list() {
+        let s = seeded(&fake_jmap().await).await;
+        async fn seed_old(s: &Arc<AppState>, key_id: &str, id: &str) {
+            sqlx::query(
+                "INSERT INTO agent_key_events (id,key_id,user_id,event,endpoint,ip,status,cost,created_at) \
+                 VALUES (?,?,'u1','call','GET /agent/messages','127.0.0.1','allowed',0,'2020-01-01T00:00:00Z')",
+            )
+            .bind(id)
+            .bind(key_id)
+            .execute(&s.pool)
+            .await
+            .unwrap();
+        }
+        async fn old_left(s: &Arc<AppState>, id: &str) -> i64 {
+            sqlx::query_scalar("SELECT COUNT(*) FROM agent_key_events WHERE id=?")
+                .bind(id)
+                .fetch_one(&s.pool)
+                .await
+                .unwrap()
+        }
+        // Scope denial prunes.
+        let (key_id, token) = mint(&s, create_body(vec![SCOPE_READ])).await;
+        seed_old(&s, &key_id, "old-denied").await;
+        assert_eq!(
+            auth_status(&s, &token, Some(SCOPE_SEARCH), 1).await,
+            StatusCode::FORBIDDEN
+        );
+        assert_eq!(old_left(&s, "old-denied").await, 0);
+        // Dead key with its real token prunes; forged does not.
+        let (key2, token2) = mint(&s, create_body(vec![SCOPE_READ])).await;
+        seed_old(&s, &key2, "old-dead").await;
+        revoke_key(State(s.clone()), Extension(owner()), Path(key2.clone()))
+            .await
+            .unwrap();
+        let forged = format!("iris_agent_{key2}_{}", "0".repeat(64));
+        assert_eq!(
+            auth_status(&s, &forged, Some(SCOPE_READ), 1).await,
+            StatusCode::UNAUTHORIZED
+        );
+        assert_eq!(old_left(&s, "old-dead").await, 1);
+        assert_eq!(
+            auth_status(&s, &token2, Some(SCOPE_READ), 1).await,
+            StatusCode::UNAUTHORIZED
+        );
+        assert_eq!(old_left(&s, "old-dead").await, 0);
+        // Owner list prunes a key that never calls again.
+        let (key3, _token3) = mint(&s, create_body(vec![SCOPE_READ])).await;
+        seed_old(&s, &key3, "old-listed").await;
+        list_keys(State(s.clone()), Extension(owner()))
+            .await
+            .unwrap();
+        assert_eq!(old_left(&s, "old-listed").await, 0);
+    }
+
+    #[tokio::test]
+    async fn mint_runs_outside_organize_lock() {
+        let (url, _destroys, mints) = fake_jmap_mint_counting().await;
+        let s = seeded(&url).await;
+        let guard = s.organize_lock.lock().await;
+        let task_state = s.clone();
+        let task = tokio::spawn(async move {
+            create_key(
+                State(task_state),
+                Extension(owner()),
+                Json(create_body(vec![SCOPE_READ])),
+            )
+            .await
+        });
+        // The mint network call lands while the lock is held;
+        // only the insert waits for it.
+        let mut minted = false;
+        for _ in 0..200 {
+            if mints.load(std::sync::atomic::Ordering::SeqCst) == 1 {
+                minted = true;
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+        }
+        assert!(minted, "mint must not wait for organize_lock");
+        drop(guard);
+        let resp = task.await.unwrap().unwrap();
+        assert_eq!(resp.status(), StatusCode::CREATED);
+    }
+
     #[tokio::test]
     async fn draft_create_labels_and_only_own_key_updates() {
         let s = seeded(&fake_jmap().await).await;
@@ -3405,6 +3860,43 @@ mod tests {
                 to: vec!["klien@example.com".into()],
                 subject: "Re: Invoice v2".into(),
                 body_text: "Sudah kami terima.".into(),
+            }),
+        )
+        .await;
+        assert_eq!(resp.status(), StatusCode::OK);
+        // Rotation moves draft ownership: the new key edits the
+        // old key's draft, the grace key no longer can.
+        let resp = rotate_key(
+            State(s.clone()),
+            Extension(owner()),
+            Path(key_id.clone()),
+            Some(Json(RotateBody { kill_now: false })),
+        )
+        .await
+        .unwrap();
+        let rotated_token = body_json(resp).await["token"].as_str().unwrap().to_string();
+        let resp = update_draft(
+            State(s.clone()),
+            ConnectInfo(peer),
+            bearer(&token),
+            Path("draft-new".to_string()),
+            Json(DraftBody {
+                to: vec!["klien@example.com".into()],
+                subject: "Grace hijack".into(),
+                body_text: "x".into(),
+            }),
+        )
+        .await;
+        assert_eq!(resp.status(), StatusCode::NOT_FOUND);
+        let resp = update_draft(
+            State(s.clone()),
+            ConnectInfo(peer),
+            bearer(&rotated_token),
+            Path("draft-new".to_string()),
+            Json(DraftBody {
+                to: vec!["klien@example.com".into()],
+                subject: "Re: Invoice v3".into(),
+                body_text: "Sesudah rotasi.".into(),
             }),
         )
         .await;

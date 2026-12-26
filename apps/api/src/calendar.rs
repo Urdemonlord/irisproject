@@ -1449,7 +1449,7 @@ pub(crate) async fn create_event(
     // recheck to event create (M2): a manual event cannot land
     // inside that window and double-book a guest. Released
     // before the invite mail.
-    let guard = crate::booking::calendar_lock(&mailbox_id, &calendar_id).await;
+    let guard = crate::booking::calendar_lock(&mailbox_id, &calendar_id).await?;
     let (event, reread_ok) = s
         .jmap
         .create_event_detailed(
@@ -1507,7 +1507,7 @@ pub(crate) async fn update_event(
     // Per-calendar booking lock (M2), as in create: the read,
     // the mutation, and the slot-cache invalidation serialize
     // against a guest booking recheck on this calendar.
-    let guard = crate::booking::calendar_lock(&mailbox_id, &calendar_id).await;
+    let guard = crate::booking::calendar_lock(&mailbox_id, &calendar_id).await?;
     // Verify the event lives in the named calendar, and bind
     // any carried recurrence rule to the stored rule: an equal
     // rule round-trips, a different one is a swap, and no
@@ -1597,7 +1597,7 @@ pub(crate) async fn delete_event(
 ) -> ApiResult {
     let (mb, creds) = resolve(&s, &u, &mailbox_id, true).await?;
     // Per-calendar booking lock (M2), as in create.
-    let guard = crate::booking::calendar_lock(&mailbox_id, &calendar_id).await;
+    let guard = crate::booking::calendar_lock(&mailbox_id, &calendar_id).await?;
     let existing = s
         .jmap
         .get_event(

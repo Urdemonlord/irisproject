@@ -38,8 +38,9 @@ pub(crate) struct UnlockBody {
 /// and stores the mailbox row plus the sealed credential for this
 /// session. Refuses an address already linked to anyone (409), so one
 /// address always belongs to one IRIS user. The write runs through
-/// `apply::link_mailbox` (duplicate check under `organize_lock`,
-/// server first, mirror second, compensate on failure, audit last);
+/// `apply::link_mailbox` (duplicate check under the global
+/// per-address lock, server first, mirror second, compensate on
+/// failure, audit last);
 /// this handler only validates the input and renders the response.
 pub(crate) async fn link(
     State(s): S,

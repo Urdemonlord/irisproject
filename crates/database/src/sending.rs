@@ -40,6 +40,12 @@
 use sqlx::sqlite::SqlitePool;
 use sqlx::Error as SqlxError;
 
+/// Hard ceiling for one `reserve_send_slots` batch, independent
+/// of the caller's hourly cap. Real batches are one send's
+/// recipients (tens); this only stops a hostile count from
+/// generating an unbounded recursive sequence.
+pub const MAX_SEND_SLOTS_PER_BATCH: i64 = 1_000;
+
 /// One row of `pending_sends`: the whole PendingSend aggregate.
 /// Bounded size by construction: one row, no owned rows.
 #[derive(Debug, Clone, PartialEq, Eq, sqlx::FromRow)]
@@ -350,7 +356,12 @@ pub async fn reserve_send_slot(
 /// written and the result is `false`. The reservation rows get
 /// ids `<event_id>-1` to `<event_id>-<count>`, so
 /// `refund_send_slots` can give the whole batch back. A
-/// `count` below 1 reserves nothing and answers `false`.
+/// `count` below 1 reserves nothing and answers `false`. The
+/// count is also capped inside the function, not only by the
+/// caller: a batch larger than the hourly cap can never fit,
+/// and no batch may exceed `MAX_SEND_SLOTS_PER_BATCH`, so a
+/// hostile or buggy count cannot make the recursive sequence
+/// below generate unbounded rows before the cap check runs.
 pub async fn reserve_send_slots(
     pool: &SqlitePool,
     event_id: &str,
@@ -360,7 +371,7 @@ pub async fn reserve_send_slots(
     sends_per_hour: i64,
     count: i64,
 ) -> Result<bool, SqlxError> {
-    if count < 1 {
+    if count < 1 || count > sends_per_hour || count > MAX_SEND_SLOTS_PER_BATCH {
         return Ok(false);
     }
     let reserved = sqlx::query(
@@ -384,12 +395,22 @@ pub async fn reserve_send_slots(
 }
 
 /// Give a batch reserved by `reserve_send_slots` back: delete
-/// every `<event_id>-<n>` row. The event id is a caller-minted
-/// uuid, so the LIKE prefix cannot match another reservation.
-/// Unknown ids are a no-op, like `refund_send_slot`.
+/// every `<event_id>-<n>` row. The event id is escaped before it
+/// becomes a LIKE prefix: callers mint uuids today, but an id
+/// containing `%` or `_` must never wildcard-match (and refund)
+/// another reservation's rows. Unknown ids are a no-op, like
+/// `refund_send_slot`.
 pub async fn refund_send_slots(pool: &SqlitePool, event_id: &str) -> Result<(), SqlxError> {
-    sqlx::query("DELETE FROM rate_limit_events WHERE action='send' AND id LIKE ? || '-%'")
-        .bind(event_id)
+    let mut pattern = String::with_capacity(event_id.len() + 2);
+    for c in event_id.chars() {
+        if matches!(c, '%' | '_' | '\\') {
+            pattern.push('\\');
+        }
+        pattern.push(c);
+    }
+    pattern.push_str("-%");
+    sqlx::query("DELETE FROM rate_limit_events WHERE action='send' AND id LIKE ? ESCAPE '\\'")
+        .bind(pattern)
         .execute(pool)
         .await?;
     Ok(())
@@ -951,6 +972,59 @@ mod tests {
                 .await
                 .unwrap()
         );
+        // The count is capped inside the function: a batch larger
+        // than the hourly cap, or past the hard batch ceiling,
+        // reserves nothing and writes no rows, however large the
+        // caller's numbers are.
+        let rows_before: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM rate_limit_events")
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+        for (cap, count) in [
+            (5, 6),
+            (i64::MAX, i64::MAX),
+            (i64::MAX, MAX_SEND_SLOTS_PER_BATCH + 1),
+            (5, -1),
+        ] {
+            assert!(
+                !reserve_send_slots(&pool, "inv7", "subj-u9", now, since, cap, count)
+                    .await
+                    .unwrap(),
+                "cap {cap} count {count} must refuse"
+            );
+        }
+        let rows_after: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM rate_limit_events")
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+        assert_eq!(rows_after, rows_before, "capped batch must write nothing");
+    }
+
+    /// A refund id containing LIKE wildcards refunds only its own
+    /// batch: `%` and `_` in the id are literal, never a pattern
+    /// that frees another reservation.
+    #[tokio::test]
+    async fn refund_send_slots_escapes_like_wildcards() {
+        let pool = init_pool("sqlite::memory:").await.unwrap();
+        let now = "2026-01-01T00:30:00+00:00";
+        let since = "2025-12-31T23:30:00+00:00";
+        for id in ["a%b", "a_b", "aXb", "a\\b"] {
+            assert!(
+                reserve_send_slots(&pool, id, "subj-u1", now, since, 100, 2)
+                    .await
+                    .unwrap(),
+                "{id}"
+            );
+        }
+        refund_send_slots(&pool, "a%b").await.unwrap();
+        refund_send_slots(&pool, "a_b").await.unwrap();
+        refund_send_slots(&pool, "a\\b").await.unwrap();
+        let remaining: Vec<String> =
+            sqlx::query_scalar("SELECT id FROM rate_limit_events ORDER BY id")
+                .fetch_all(&pool)
+                .await
+                .unwrap();
+        assert_eq!(remaining, vec!["aXb-1".to_string(), "aXb-2".to_string()]);
     }
 
     #[tokio::test]

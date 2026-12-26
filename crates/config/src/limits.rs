@@ -223,8 +223,10 @@ pub const MAX_PENDING_HTML_BODY_BYTES_PER_MAILBOX: usize = 8 * 1024 * 1024;
 /// How long a claimed body's image grant stays valid, in seconds. The
 /// grant is bound to the exact remote image URLs of that one body and
 /// is only revealed inside the claimed HTML, so a short window after
-/// the claim is enough for the frame to load its images.
-pub const HTML_BODY_IMAGE_GRANT_TTL_SECS: u64 = 600;
+/// the claim is enough for the frame to load its images. Kept short
+/// because the grant travels in the image URL query string (an
+/// `<img src>` cannot set a header), where logs may record it.
+pub const HTML_BODY_IMAGE_GRANT_TTL_SECS: u64 = 300;
 /// Max distinct remote image URLs one image grant may carry. Images
 /// past the cap keep their original source and stay blocked by the
 /// body CSP; they never load directly.
@@ -417,7 +419,7 @@ mod tests {
         assert_eq!(MAX_PENDING_HTML_BODIES, 512);
         assert_eq!(MAX_PENDING_HTML_BODY_BYTES_TOTAL, 64 * 1024 * 1024);
         assert_eq!(MAX_PENDING_HTML_BODY_BYTES_PER_MAILBOX, 8 * 1024 * 1024);
-        assert_eq!(HTML_BODY_IMAGE_GRANT_TTL_SECS, 600);
+        assert_eq!(HTML_BODY_IMAGE_GRANT_TTL_SECS, 300);
         assert_eq!(MAX_HTML_BODY_IMAGE_URLS, 200);
         assert_eq!(MAX_HTML_BODY_IMAGE_FETCHES_PER_URL, 5);
         assert_eq!(MAX_HTML_BODY_IMAGE_GRANTS, 512);

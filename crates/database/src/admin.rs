@@ -360,15 +360,19 @@ pub async fn user_exists(pool: &SqlitePool, id: &str) -> Result<bool, SqlxError>
     Ok(found.is_some())
 }
 
-/// Revoke all of a user's live sessions, signing them out
-/// everywhere. Returns how many sessions were revoked. This only
-/// flips `revoked_at`: it cannot destroy the Stalwart app
-/// passwords behind the sessions (opening a sealed mail
-/// credential needs that user's session token, which the admin
-/// does not have). The passwords expire on their own and the
-/// sessions stop validating at once.
-pub async fn revoke_user_sessions(
-    pool: &SqlitePool,
+/// Revoke all of a user's live sessions inside the caller's
+/// write transaction, signing them out everywhere. Returns how
+/// many sessions were revoked. The transaction is the point:
+/// the orchestrator rechecks the target's role under the same
+/// write lock, so a promotion landing after the handler's gate
+/// cannot be signed out off a stale snapshot. This only flips
+/// `revoked_at`: it cannot destroy the Stalwart app passwords
+/// behind the sessions (opening a sealed mail credential needs
+/// that user's session token, which the admin does not have).
+/// The passwords expire on their own and the sessions stop
+/// validating at once.
+pub async fn revoke_user_sessions_tx(
+    tx: &mut SqliteTx<'_>,
     id: &str,
     now: &str,
 ) -> Result<u64, SqlxError> {
@@ -378,7 +382,7 @@ pub async fn revoke_user_sessions(
     .bind(now)
     .bind(id)
     .bind(now)
-    .execute(pool)
+    .execute(&mut **tx)
     .await?;
     Ok(revoked.rows_affected())
 }
@@ -511,19 +515,23 @@ mod tests {
             .unwrap();
         }
         // Exactly the one live session.
+        let mut tx = pool.begin_with("BEGIN IMMEDIATE").await.unwrap();
         assert_eq!(
-            revoke_user_sessions(&pool, "alice", "2026-01-01T12:00:00Z")
+            revoke_user_sessions_tx(&mut tx, "alice", "2026-01-01T12:00:00Z")
                 .await
                 .unwrap(),
             1
         );
+        tx.commit().await.unwrap();
         // Second revoke: nothing left, still a success with zero.
+        let mut tx = pool.begin_with("BEGIN IMMEDIATE").await.unwrap();
         assert_eq!(
-            revoke_user_sessions(&pool, "alice", "2026-01-01T12:00:00Z")
+            revoke_user_sessions_tx(&mut tx, "alice", "2026-01-01T12:00:00Z")
                 .await
                 .unwrap(),
             0
         );
+        tx.commit().await.unwrap();
         let live: i64 = sqlx::query_scalar(
             "SELECT COUNT(*) FROM auth_sessions WHERE user_id='alice' AND revoked_at IS NULL AND expires_at>?",
         )
