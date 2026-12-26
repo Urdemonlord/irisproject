@@ -357,7 +357,7 @@ all-day, location, description, attendees, daily/weekly/monthly
 recurrence, and a reminder. Creating an event with attendees
 sends them an invite mail from the mailbox address.
 
-Booking pages sit under the agenda: an owner creates a page (slug,
+Booking pages sit under the agenda: a mailbox owner creates a page (slug,
 duration, time zone, buffer, minimum notice, working hours) on one
 calendar and shares its `#/book/:slug` link. Guests book without an
 account, see slots grouped by day in their own time zone, and get a
@@ -386,9 +386,23 @@ and audit in one transaction; a failure after the Stalwart write
 is audited with `mirror_failed` and repeating the PATCH
 reconciles. Rename needs the Stalwart admin credential too, so
 the name cannot drift between IRIS and Stalwart.
-Admins add and remove member-role people; only the owner manages
-owner/admin access. Send-as-shared is audited with the member as
-actor. Aliases, unlock, and unlink stay personal-mailbox only.
+Each grant carries a role. A viewer reads mail and calendar only.
+An editor also changes mail (send, draft, move, seen, star, labels,
+folders, filters, signature, calendar events). An owner also
+manages booking pages, including guest bookings, and grants for
+that mailbox. Grants default to editor; re-granting a member with
+a new role changes it. Legacy grants migrate in place: the old
+default member role becomes editor, so a working team keeps
+changing mail, and manager becomes owner. Only booking-page and
+grant management move to owner. Company admins and grant owners
+add and remove member-role people; only the company owner manages
+company owner/admin access. Send-as-shared is audited with the
+member as actor, and a queued send re-checks the write role at
+dispatch, so a sender demoted to viewer does not send as the
+group. Aliases, unlock, and unlink stay personal-mailbox only.
+Stalwart membership itself has no role split, so direct IMAP/JMAP
+group access is not role-gated; the roles are enforced on every
+IRIS API path.
 
 ```text
 GET    /api/v1/company/shared-mailboxes                    -> list with members (owner/admin)
@@ -473,6 +487,8 @@ Every variable in [`.env.example`](.env.example) is read by the code
 | `IRIS_BREVO_API_URL` | (empty) | Local fake relay override; accepted only outside `production` and only on localhost |
 | `IRIS_PASSWORD_RESET_SERVICE_TOKEN`, `IRIS_PASSWORD_RESET_EMAIL_FROM`, `IRIS_PASSWORD_RESET_EMAIL_TO`, `IRIS_PASSWORD_RESET_PUBLIC_ORIGIN` | (empty) | Optional password-reset webhook for a trusted companion app; all must be set (plus a relay key, `RESEND_API_KEY` or `BREVO_API_KEY`) for the endpoint to answer. Deprecated `IRIS_TIMELESS_*` / `TIMELESS_PUBLIC_ORIGIN` names still work as fallback — see "Password-reset webhook" below |
 | `MAIL_CONTENT_ORIGIN` | (empty) | Separate origin serving HTML mail bodies (bare `https://host`, no path); empty = same-origin srcdoc frame |
+| `IRIS_HEARTBEAT_MAILBOX_USER`, `IRIS_HEARTBEAT_MAILBOX_PASSWORD` | (empty) | Dedicated mailbox for the `/heartbeat?roundtrip=true` mail roundtrip; while either is empty the roundtrip reports `disabled`. Never the demo mailbox: the probe deletes what it sends |
+| `IRIS_HEARTBEAT_TOKEN` | (empty) | Shared secret the monitor sends in the `x-heartbeat-token` header to authorize the heartbeat roundtrip; while empty the roundtrip never runs. The plain `/heartbeat` report stays public and is cached for 30 seconds; an authorized roundtrip runs at most once per five minutes |
 | `IRIS_ADMIN_EMAILS` | (empty) | Bootstrap only: comma-separated emails. While no active owner exists, the first listed email to sign in, or to use an already-live pre-upgrade session, becomes the company owner once; no relogin is needed after upgrading. Other listed emails keep their database role (member unless already admin) until the owner promotes them in Admin, People. Existing `admin` rows keep Admin access even when this list is empty. After changing the list before bootstrap, restart the API so it reloads the list. After bootstrap the list is inert. Changing it later grants and removes nothing |
 
 ### Login CAPTCHA (Cloudflare Turnstile)

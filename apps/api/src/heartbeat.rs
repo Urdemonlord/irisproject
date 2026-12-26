@@ -39,6 +39,18 @@
 //!   the roundtrip at the demo mailbox: the probe deletes what it
 //!   sends.
 //!
+//! Abuse bounds: the endpoint is public, so the database and JMAP
+//! checks are cached for 30 seconds and a flood of probes costs one
+//! admin login per cache window, not one per request. The roundtrip
+//! sends mail, so it runs only for a caller that presents the
+//! `x-heartbeat-token` header matching `IRIS_HEARTBEAT_TOKEN`; while
+//! that token is unset the roundtrip never runs. An authorized
+//! roundtrip also runs at most once per five minutes: sooner probes
+//! report the last roundtrip result instead of sending again. A
+//! missing or wrong token reports `disabled`, the same answer as an
+//! unconfigured roundtrip, so the endpoint is not a config oracle
+//! and an unauthenticated caller cannot force a 503.
+//!
 //! Alerting v1 is the HTTP status code plus one structured log line
 //! per failed check. There is no built-in push notification
 //! (email/Slack/Telegram); the external monitor owns alerting and
@@ -47,12 +59,12 @@
 use crate::{AppState, S};
 use axum::{
     extract::{Query, State},
-    http::StatusCode,
+    http::{HeaderMap, StatusCode},
     Json,
 };
 use iris_mail::{admin::AdminClient, Compose, JmapClient, ListPage, MailError};
 use serde::{Deserialize, Serialize};
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 use tokio::time::timeout;
 
@@ -79,6 +91,17 @@ const SENT_DELETE_RETRY_INTERVAL: Duration = Duration::from_secs(1);
 /// probe's own copy is always the newest; the bound only keeps a
 /// leaked backlog from turning the scan into a full-folder read.
 const SENT_SCAN_LIMIT: u32 = 10;
+/// How long the database + JMAP checks are reused. A monitor polling
+/// every few seconds still sees a failure within half a minute, and
+/// a public flood cannot turn each probe into an admin JMAP login.
+pub(crate) const REPORT_CACHE_TTL: Duration = Duration::from_secs(30);
+/// Minimum gap between two roundtrip runs, start to start. The
+/// monitor cadence is 15-30 minutes; this bound only stops an
+/// authorized caller (or a leaked token) from sending probe mail
+/// in a loop.
+pub(crate) const ROUNDTRIP_MIN_INTERVAL: Duration = Duration::from_secs(5 * 60);
+/// Header carrying the roundtrip shared secret.
+pub(crate) const HEARTBEAT_TOKEN_HEADER: &str = "x-heartbeat-token";
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "lowercase")]
@@ -156,32 +179,98 @@ pub(crate) struct HeartbeatQuery {
     roundtrip: bool,
 }
 
-/// `GET /heartbeat`, public like `/health` (no auth, no CSRF token
-/// needed for a GET): external monitors must be able to call it
-/// unauthenticated.
+/// Process-local heartbeat cache and roundtrip throttle. One
+/// instance lives in `AppState`; a restart resets both, which only
+/// means the next probe recomputes the checks and may run one
+/// roundtrip sooner than five minutes after the previous process.
+pub(crate) struct HeartbeatState {
+    /// Cached database + JMAP checks with the instant they were
+    /// computed. The async mutex doubles as a singleflight: probes
+    /// that arrive while one computes the checks wait for it and
+    /// then read the fresh cache instead of each logging in.
+    base: tokio::sync::Mutex<Option<(Instant, CheckResult, CheckResult)>>,
+    roundtrip: Mutex<RoundtripState>,
+}
+
+#[derive(Default)]
+struct RoundtripState {
+    /// Start of the last roundtrip run, for the minimum interval.
+    last_started: Option<Instant>,
+    /// Result of the last finished run, reported to authorized
+    /// probes that arrive inside the minimum interval.
+    last_result: Option<CheckResult>,
+    running: bool,
+}
+
+impl HeartbeatState {
+    pub(crate) fn new() -> Self {
+        Self {
+            base: tokio::sync::Mutex::new(None),
+            roundtrip: Mutex::new(RoundtripState::default()),
+        }
+    }
+
+    /// Claim the next roundtrip slot. `Ok(())` means the caller
+    /// runs the roundtrip and must report back through
+    /// `finish_roundtrip`. `Err(result)` is the answer to report
+    /// instead: the last result inside the minimum interval, or
+    /// `skipped` while the first run is still in flight.
+    fn claim_roundtrip(&self, now: Instant) -> Result<(), CheckResult> {
+        let mut state = self.roundtrip.lock().expect("heartbeat roundtrip lock");
+        let too_soon = state
+            .last_started
+            .is_some_and(|started| now.duration_since(started) < ROUNDTRIP_MIN_INTERVAL);
+        if state.running || too_soon {
+            return Err(state.last_result.unwrap_or_else(CheckResult::skipped));
+        }
+        state.running = true;
+        state.last_started = Some(now);
+        Ok(())
+    }
+
+    fn finish_roundtrip(&self, result: CheckResult) {
+        let mut state = self.roundtrip.lock().expect("heartbeat roundtrip lock");
+        state.running = false;
+        state.last_result = Some(result);
+    }
+}
+
+impl Default for HeartbeatState {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+/// True only when a roundtrip token is configured and the caller
+/// presented it exactly. An unset token never matches, not even an
+/// empty header: unconfigured means the roundtrip does not run.
+fn roundtrip_authorized(configured: &str, presented: Option<&str>) -> bool {
+    !configured.is_empty()
+        && presented.is_some_and(|value| iris_auth::ct_eq(configured, value.trim()))
+}
+
+/// `GET /heartbeat`, public like `/health` (no session, no CSRF
+/// token needed for a GET): external monitors must be able to call
+/// it unauthenticated. The plain report is cached; only the mail
+/// roundtrip needs the `x-heartbeat-token` header.
 pub(crate) async fn heartbeat(
     State(s): S,
+    headers: HeaderMap,
     Query(query): Query<HeartbeatQuery>,
 ) -> (StatusCode, Json<HeartbeatReport>) {
-    let database = check_database(&s.pool).await;
-    if database.status != CheckStatus::Ok {
-        // Error detail is deliberately not logged: mail errors can
-        // carry upstream text, and a probe log must never leak
-        // credentials or server internals.
-        tracing::warn!("heartbeat: database check failed");
-    }
-    let stalwart_jmap = check_stalwart_jmap(&s.config).await;
-    if stalwart_jmap.status != CheckStatus::Ok {
-        tracing::warn!("heartbeat: stalwart_jmap check failed");
-    }
-    let mail_roundtrip = check_mail_roundtrip(&s, query.roundtrip).await;
+    let (database, stalwart_jmap) = check_base(&s).await;
+    let presented = headers
+        .get(HEARTBEAT_TOKEN_HEADER)
+        .and_then(|value| value.to_str().ok());
+    let mail_roundtrip = check_mail_roundtrip(&s, query.roundtrip, presented).await;
     if mail_roundtrip.status == CheckStatus::Failed {
         tracing::warn!("heartbeat: mail_roundtrip check failed");
     }
 
-    // `disabled` (mailbox unconfigured) and `skipped` (roundtrip not
-    // requested on this probe) never fail the endpoint; `unavailable`
-    // (admin credential unset) does, fail-closed like the aliases.
+    // `disabled` (mailbox or token unconfigured, or token not
+    // presented) and `skipped` (roundtrip not requested on this
+    // probe) never fail the endpoint; `unavailable` (admin
+    // credential unset) does, fail-closed like the aliases.
     let healthy = database.status == CheckStatus::Ok
         && stalwart_jmap.status == CheckStatus::Ok
         && matches!(
@@ -205,6 +294,34 @@ pub(crate) async fn heartbeat(
             },
         }),
     )
+}
+
+/// Database + JMAP checks, cached for `REPORT_CACHE_TTL`. The lock
+/// is held while computing, so a burst of probes shares one admin
+/// login (singleflight) and the rest read the fresh cache. Failed
+/// results are cached too: a down Stalwart must not be hammered by
+/// every probe either, and half a minute of staleness is the price
+/// the cache promises a monitor.
+async fn check_base(s: &Arc<AppState>) -> (CheckResult, CheckResult) {
+    let mut cache = s.heartbeat.base.lock().await;
+    if let Some((computed, database, stalwart_jmap)) = *cache {
+        if computed.elapsed() < REPORT_CACHE_TTL {
+            return (database, stalwart_jmap);
+        }
+    }
+    let database = check_database(&s.pool).await;
+    if database.status != CheckStatus::Ok {
+        // Error detail is deliberately not logged: mail errors can
+        // carry upstream text, and a probe log must never leak
+        // credentials or server internals.
+        tracing::warn!("heartbeat: database check failed");
+    }
+    let stalwart_jmap = check_stalwart_jmap(&s.config).await;
+    if stalwart_jmap.status != CheckStatus::Ok {
+        tracing::warn!("heartbeat: stalwart_jmap check failed");
+    }
+    *cache = Some((Instant::now(), database, stalwart_jmap));
+    (database, stalwart_jmap)
 }
 
 async fn check_database(pool: &sqlx::SqlitePool) -> CheckResult {
@@ -250,23 +367,52 @@ async fn check_stalwart_jmap(config: &iris_config::Config) -> CheckResult {
     }
 }
 
-async fn check_mail_roundtrip(s: &Arc<AppState>, want_roundtrip: bool) -> CheckResult {
+async fn check_mail_roundtrip(
+    s: &Arc<AppState>,
+    want_roundtrip: bool,
+    presented_token: Option<&str>,
+) -> CheckResult {
     if !s.config.heartbeat_mailbox_configured() {
         return CheckResult::disabled();
     }
     if !want_roundtrip {
         return CheckResult::skipped();
     }
+    // The roundtrip sends mail, so it needs the shared secret. An
+    // unset token, a missing header, and a wrong header all answer
+    // `disabled`: no mail is sent, the endpoint does not fail, and
+    // the caller cannot tell which of the three happened.
+    if !roundtrip_authorized(&s.config.heartbeat_token, presented_token) {
+        return CheckResult::disabled();
+    }
+    if let Err(cached) = s.heartbeat.claim_roundtrip(Instant::now()) {
+        return cached;
+    }
+    // If the roundtrip panics, the guard still releases the slot
+    // and records a failure, so one panic cannot wedge every later
+    // roundtrip into `skipped`.
+    struct RoundtripGuard<'a>(&'a HeartbeatState, bool);
+    impl Drop for RoundtripGuard<'_> {
+        fn drop(&mut self) {
+            if !self.1 {
+                self.0.finish_roundtrip(CheckResult::failed(Duration::ZERO));
+            }
+        }
+    }
+    let mut guard = RoundtripGuard(&s.heartbeat, false);
     let start = Instant::now();
     let ok = matches!(
         timeout(ROUNDTRIP_TIMEOUT, run_roundtrip(s)).await,
         Ok(Ok(()))
     );
-    if ok {
+    let result = if ok {
         CheckResult::ok(start.elapsed())
     } else {
         CheckResult::failed(start.elapsed())
-    }
+    };
+    s.heartbeat.finish_roundtrip(result);
+    guard.1 = true;
+    result
 }
 
 /// Sends one test message from the heartbeat mailbox to itself,
@@ -414,6 +560,7 @@ mod tests {
             relay: None,
             registry: tokio::sync::RwLock::new(integration_apps::default_registry()),
             html_bodies: html_body::HtmlBodyStore::new(),
+            heartbeat: crate::heartbeat::HeartbeatState::new(),
             mail_watch: notify::MailWatch::from_limits(),
             config: Config {
                 env: "test".into(),
@@ -430,6 +577,7 @@ mod tests {
                 stalwart_admin_password: admin_pass.to_string(),
                 heartbeat_mailbox_user: hb_user.to_string(),
                 heartbeat_mailbox_password: hb_pass.to_string(),
+                heartbeat_token: "test-heartbeat-token".into(),
                 temp_inbox_domain: "example.test".into(),
                 temp_inbox_default_expiry_hours: 1,
                 temp_inbox_mail_user: String::new(),
@@ -755,8 +903,21 @@ mod tests {
     }
 
     async fn probe(s: Arc<AppState>, roundtrip: bool) -> (StatusCode, HeartbeatReport) {
+        probe_with_token(s, roundtrip, Some("test-heartbeat-token")).await
+    }
+
+    async fn probe_with_token(
+        s: Arc<AppState>,
+        roundtrip: bool,
+        token: Option<&str>,
+    ) -> (StatusCode, HeartbeatReport) {
         // Call the handler directly: no HTTP server, no CSRF layer.
-        let (code, Json(report)) = heartbeat(State(s), Query(HeartbeatQuery { roundtrip })).await;
+        let mut headers = HeaderMap::new();
+        if let Some(token) = token {
+            headers.insert(HEARTBEAT_TOKEN_HEADER, token.parse().unwrap());
+        }
+        let (code, Json(report)) =
+            heartbeat(State(s), headers, Query(HeartbeatQuery { roundtrip })).await;
         (code, report)
     }
 
@@ -875,5 +1036,108 @@ mod tests {
         // The other checks still pass: only the roundtrip fails.
         assert_eq!(report.checks.database.status, CheckStatus::Ok);
         assert_eq!(report.checks.stalwart_jmap.status, CheckStatus::Ok);
+    }
+
+    #[tokio::test]
+    async fn heartbeat_report_is_cached_for_30_seconds() {
+        let mgmt = fake_mgmt(false).await;
+        let s = state(mgmt, "http://127.0.0.1:9".into(), "admin", "secret", "", "").await;
+        let (code, report) = probe(s.clone(), false).await;
+        assert_eq!(code, StatusCode::OK);
+        assert_eq!(report.checks.database.status, CheckStatus::Ok);
+        // The database dies, but the cached report still answers:
+        // a probe flood inside the window costs no new checks.
+        s.pool.close().await;
+        let (code, report) = probe(s.clone(), false).await;
+        assert_eq!(code, StatusCode::OK);
+        assert_eq!(report.checks.database.status, CheckStatus::Ok);
+        // Age the cache past its TTL and the next probe recomputes.
+        {
+            let mut cache = s.heartbeat.base.lock().await;
+            let (computed, _, _) = cache.as_mut().unwrap();
+            *computed = Instant::now() - REPORT_CACHE_TTL - Duration::from_secs(1);
+        }
+        let (code, report) = probe(s, false).await;
+        assert_eq!(code, StatusCode::SERVICE_UNAVAILABLE);
+        assert_eq!(report.checks.database.status, CheckStatus::Failed);
+        assert_eq!(REPORT_CACHE_TTL, Duration::from_secs(30));
+    }
+
+    #[tokio::test]
+    async fn roundtrip_needs_the_token_header() {
+        let mgmt = fake_mgmt(false).await;
+        let (api, shared) = fake_jmap().await;
+        let s = state(mgmt, api, "admin", "secret", "hb@example.test", "secret").await;
+        // Missing and wrong tokens send no mail and do not fail the
+        // endpoint: both answer disabled, like an unconfigured
+        // roundtrip, so a public caller learns nothing and cannot
+        // force a 503.
+        for token in [None, Some("wrong-token"), Some("")] {
+            let (code, report) = probe_with_token(s.clone(), true, token).await;
+            assert_eq!(code, StatusCode::OK, "{token:?}");
+            assert_eq!(report.checks.mail_roundtrip.status, CheckStatus::Disabled);
+        }
+        assert!(!shared.lock().await.delivered, "no probe mail was sent");
+        // The right token runs it.
+        let (code, report) = probe(s, true).await;
+        assert_eq!(code, StatusCode::OK);
+        assert_eq!(report.checks.mail_roundtrip.status, CheckStatus::Ok);
+        assert!(shared.lock().await.delivered);
+    }
+
+    #[tokio::test]
+    async fn roundtrip_never_runs_while_token_unconfigured() {
+        let mgmt = fake_mgmt(false).await;
+        let (api, shared) = fake_jmap().await;
+        let mut s = state(mgmt, api, "admin", "secret", "hb@example.test", "secret").await;
+        Arc::get_mut(&mut s).unwrap().config.heartbeat_token = String::new();
+        // Even presenting the previously configured value sends
+        // nothing while the server token is unset.
+        let (code, report) = probe(s, true).await;
+        assert_eq!(code, StatusCode::OK);
+        assert_eq!(report.checks.mail_roundtrip.status, CheckStatus::Disabled);
+        assert!(!shared.lock().await.delivered);
+        assert!(!roundtrip_authorized("", Some("")));
+        assert!(!roundtrip_authorized("", None));
+        assert!(roundtrip_authorized("abc", Some("abc")));
+        assert!(!roundtrip_authorized("abc", Some("abd")));
+    }
+
+    #[tokio::test]
+    async fn roundtrip_runs_at_most_once_per_five_minutes() {
+        let mgmt = fake_mgmt(false).await;
+        let (api, shared) = fake_jmap().await;
+        let s = state(mgmt, api, "admin", "secret", "hb@example.test", "secret").await;
+        let (code, report) = probe(s.clone(), true).await;
+        assert_eq!(code, StatusCode::OK);
+        assert_eq!(report.checks.mail_roundtrip.status, CheckStatus::Ok);
+        // A second authorized probe inside the interval reports the
+        // cached result and sends no second message.
+        let (code, report) = probe(s, true).await;
+        assert_eq!(code, StatusCode::OK);
+        assert_eq!(report.checks.mail_roundtrip.status, CheckStatus::Ok);
+        assert_eq!(shared.lock().await.destroyed.len(), 2, "one roundtrip only");
+        // The throttle itself: a failed result is also cached for
+        // the interval, and the slot frees after five minutes.
+        let state = HeartbeatState::new();
+        let start = Instant::now();
+        assert!(state.claim_roundtrip(start).is_ok());
+        // While running, another claim reports skipped.
+        assert_eq!(
+            state.claim_roundtrip(start).unwrap_err().status,
+            CheckStatus::Skipped
+        );
+        state.finish_roundtrip(CheckResult::failed(Duration::from_secs(1)));
+        assert_eq!(
+            state
+                .claim_roundtrip(start + Duration::from_secs(60))
+                .unwrap_err()
+                .status,
+            CheckStatus::Failed
+        );
+        assert!(state
+            .claim_roundtrip(start + ROUNDTRIP_MIN_INTERVAL)
+            .is_ok());
+        assert_eq!(ROUNDTRIP_MIN_INTERVAL, Duration::from_secs(300));
     }
 }

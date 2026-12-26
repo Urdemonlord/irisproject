@@ -28,18 +28,28 @@
 //!   either direction is repaired by repeating the admin action,
 //!   never only by hand in Stalwart.
 //!
-//! Role rules follow Slice 2: members get 403 on this admin API.
-//! An admin manages shared mailboxes and may add or remove
-//! member-role people; adding or removing an owner/admin is
-//! owner-only, so an admin cannot revoke the owner's access.
-//! The owner manages anyone. `access_role` manager is stored for
-//! the UI and future gates; today member and manager open the
-//! mailbox the same way Stalwart does (full access).
+//! Role rules follow Slice 2, plus the grant roles of migration
+//! 030 (bug-hunt L3). Creating, listing, renaming, and requota
+//! stay company owner/admin work. Grant management (add, remove,
+//! change role) is open to the company owner, a company admin,
+//! and a member who holds an `owner` grant on that mailbox;
+//! `editor` and `viewer` grants cannot manage grants. An admin
+//! or grant owner may add or remove member-role people only;
+//! adding or removing a company owner/admin is company-owner
+//! only, so neither can revoke the owner's access. The company
+//! owner manages anyone.
+//!
+//! Grant roles: `viewer` reads mail and calendar only, `editor`
+//! also changes mail, `owner` also manages booking pages and
+//! grants. Legacy `member` reads as editor and `manager` as
+//! owner, in the migration and in code. Stalwart membership
+//! itself has no role split, so a viewer who connects over
+//! IMAP/JMAP directly still has group access there; the role
+//! gate is enforced on every IRIS API path, and that direct
+//! protocol limit is named, not hidden.
 
 use crate::admin::require_admin;
-use crate::company::{
-    actor_in_tx, actor_now, admin_client, may_act_on, valid_quota, DEFAULT_QUOTA_BYTES,
-};
+use crate::company::{actor_now, admin_client, may_act_on, valid_quota, DEFAULT_QUOTA_BYTES};
 use crate::email_address::valid_email_address;
 use crate::{audit, ApiError, ApiResult, AppState, CurrentUser, S};
 use axum::{
@@ -375,6 +385,102 @@ async fn load_member_target(
     Ok(person)
 }
 
+/// Parse a requested grant role. New roles are viewer, editor,
+/// and owner; the legacy spellings member and manager still map
+/// to editor and owner so an older client keeps working. No
+/// role means editor, the old default, so adding a member
+/// without choosing a role does not break a working team.
+fn parse_access_role(role: Option<&str>) -> Option<&'static str> {
+    match role {
+        None | Some("editor") | Some("member") => Some("editor"),
+        Some("viewer") => Some("viewer"),
+        Some("owner") | Some("manager") => Some("owner"),
+        Some(_) => None,
+    }
+}
+
+/// Who may manage grants on one shared mailbox, as the effective
+/// role `may_act_on` checks against the target: the company
+/// owner acts as owner, a company admin as admin, and a member
+/// holding an owner grant on this mailbox as admin (member-role
+/// targets only). Editor and viewer grants, nonmembers, and
+/// disabled actors get 403. Fresh from the database, so a
+/// demotion or role change denies the next request. An unknown
+/// mailbox answers the same 403 for a member, so existence does
+/// not leak; company owner/admin still get the handler's 404.
+async fn grant_manager_role(
+    s: &AppState,
+    u: &CurrentUser,
+    mailbox_id: &str,
+) -> Result<String, ApiError> {
+    let actor = admin_db::load_user_status(&s.pool, &u.user_id).await?;
+    let Some((_, status, role)) = actor else {
+        return Err(ApiError(StatusCode::FORBIDDEN, "forbidden"));
+    };
+    if status != "active" {
+        return Err(ApiError(StatusCode::FORBIDDEN, "forbidden"));
+    }
+    if role == "owner" || role == "admin" {
+        return Ok(role);
+    }
+    let grant: Option<String> = sqlx::query_scalar(
+        "SELECT access_role FROM mailbox_access WHERE mailbox_id = ? AND user_id = ?",
+    )
+    .bind(mailbox_id)
+    .bind(&u.user_id)
+    .fetch_optional(&s.pool)
+    .await?;
+    if shared_db::normalize_access_role("shared", grant.as_deref()) == "owner" && grant.is_some() {
+        return Ok("admin".to_string());
+    }
+    Err(ApiError(StatusCode::FORBIDDEN, "forbidden"))
+}
+
+/// Recheck actor and target inside a grant write transaction,
+/// the `grant_manager_role` rule under the write lock, so a
+/// demotion, disable, grant-role change, or target promotion
+/// landing after the handler gate cannot ride a stale snapshot
+/// into the mutation. Returns the target's fresh (status, role).
+async fn actor_in_tx_grant(
+    tx: &mut iris_database::session::SqliteTx<'_>,
+    u: &CurrentUser,
+    target_id: &str,
+    mailbox_id: &str,
+) -> Result<(String, String), ApiError> {
+    let actor = admin_db::load_user_status_tx(tx, &u.user_id).await?;
+    let Some((_, status, role)) = actor else {
+        return Err(ApiError(StatusCode::FORBIDDEN, "forbidden"));
+    };
+    if status != "active" {
+        return Err(ApiError(StatusCode::FORBIDDEN, "forbidden"));
+    }
+    let effective = if role == "owner" || role == "admin" {
+        role
+    } else {
+        let grant: Option<String> = sqlx::query_scalar(
+            "SELECT access_role FROM mailbox_access WHERE mailbox_id = ? AND user_id = ?",
+        )
+        .bind(mailbox_id)
+        .bind(&u.user_id)
+        .fetch_optional(&mut **tx)
+        .await?;
+        if grant.is_some()
+            && shared_db::normalize_access_role("shared", grant.as_deref()) == "owner"
+        {
+            "admin".to_string()
+        } else {
+            return Err(ApiError(StatusCode::FORBIDDEN, "forbidden"));
+        }
+    };
+    let target = admin_db::load_user_status_tx(tx, target_id)
+        .await?
+        .ok_or(ApiError(StatusCode::NOT_FOUND, "not_found"))?;
+    if !may_act_on(&effective, &target.2) {
+        return Err(ApiError(StatusCode::FORBIDDEN, "forbidden"));
+    }
+    Ok((target.1, target.2))
+}
+
 /// IRIS side of a grant, in one write transaction: actor and
 /// target role/status are reloaded inside it, so a target
 /// promoted to admin/owner or disabled after the handler loaded
@@ -390,7 +496,7 @@ async fn grant_mirror(
 ) -> Result<bool, ApiError> {
     let now = auth::now();
     let mut tx = s.pool.begin_with("BEGIN IMMEDIATE").await?;
-    let (target_status, _) = actor_in_tx(&mut tx, u, &person.id).await?;
+    let (target_status, _) = actor_in_tx_grant(&mut tx, u, &person.id, &mb.id).await?;
     if target_status != "active" {
         return Err(ApiError(StatusCode::CONFLICT, "user_not_active"));
     }
@@ -428,7 +534,7 @@ async fn revoke_mirror(
     person: &company_db::CompanyPerson,
 ) -> Result<bool, ApiError> {
     let mut tx = s.pool.begin_with("BEGIN IMMEDIATE").await?;
-    actor_in_tx(&mut tx, u, &person.id).await?;
+    actor_in_tx_grant(&mut tx, u, &person.id, &mb.id).await?;
     let removed = shared_db::revoke_tx(&mut tx, &mb.id, &person.id).await?;
     audit::record_tx(
         &mut tx,
@@ -450,7 +556,10 @@ async fn revoke_mirror(
 }
 
 /// `POST /api/v1/company/shared-mailboxes/:mailbox_id/members`:
-/// grant access. Stalwart membership first, IRIS grant second,
+/// grant access, or change an existing grant's role by granting
+/// again with a new `access_role` (default editor). Company
+/// owner/admin, or an owner grant on this mailbox; editor and
+/// viewer grants get 403. Stalwart membership first, IRIS grant second,
 /// rollback on IRIS failure. Re-grant is idempotent and
 /// re-asserts the Stalwart membership, so a grant row whose
 /// membership never landed (or was removed in Stalwart) is
@@ -461,12 +570,10 @@ pub(crate) async fn add_member(
     Path(mailbox_id): Path<String>,
     Json(body): Json<AddMemberBody>,
 ) -> ApiResult {
-    require_admin(&u)?;
-    let actor_role = actor_now(&s, &u).await?;
-    let access_role = body.access_role.as_deref().unwrap_or("member");
-    if !matches!(access_role, "member" | "manager") {
+    let actor_role = grant_manager_role(&s, &u, &mailbox_id).await?;
+    let Some(access_role) = parse_access_role(body.access_role.as_deref()) else {
         return Err(ApiError(StatusCode::BAD_REQUEST, "invalid_access_role"));
-    }
+    };
     let _guard = s.organize_lock.lock().await;
     let mb = load_shared_or_404(&s, &mailbox_id).await?;
     let person = load_member_target(&s, &actor_role, &body.user_id).await?;
@@ -479,7 +586,7 @@ pub(crate) async fn add_member(
     // Fresh actor before the Stalwart write; the mirror
     // transaction rechecks actor and target again and the
     // rollback below compensates if either changed meanwhile.
-    let fresh_role = actor_now(&s, &u).await?;
+    let fresh_role = grant_manager_role(&s, &u, &mailbox_id).await?;
     if !may_act_on(&fresh_role, &person.role) {
         return Err(ApiError(StatusCode::FORBIDDEN, "forbidden"));
     }
@@ -538,8 +645,7 @@ pub(crate) async fn remove_member(
     Extension(u): Extension<CurrentUser>,
     Path((mailbox_id, user_id)): Path<(String, String)>,
 ) -> ApiResult {
-    require_admin(&u)?;
-    let actor_role = actor_now(&s, &u).await?;
+    let actor_role = grant_manager_role(&s, &u, &mailbox_id).await?;
     let _guard = s.organize_lock.lock().await;
     let mb = load_shared_or_404(&s, &mailbox_id).await?;
     let person = load_member_target(&s, &actor_role, &user_id).await?;
@@ -584,7 +690,7 @@ pub(crate) async fn remove_member(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::{owned_mailbox, Creds};
+    use crate::{owned_mailbox, owned_mailbox_manage, owned_mailbox_write, Creds};
     use axum::body::to_bytes;
     use std::collections::HashMap;
     use std::sync::{
@@ -831,6 +937,7 @@ mod tests {
             relay: None,
             registry: tokio::sync::RwLock::new(crate::integration_apps::default_registry()),
             html_bodies: crate::html_body::HtmlBodyStore::new(),
+            heartbeat: crate::heartbeat::HeartbeatState::new(),
             mail_watch: crate::notify::MailWatch::from_limits(),
             config: iris_config::Config {
                 env: "test".into(),
@@ -847,6 +954,7 @@ mod tests {
                 stalwart_admin_password: ["admin-", "pass"].concat(),
                 heartbeat_mailbox_user: String::new(),
                 heartbeat_mailbox_password: String::new(),
+                heartbeat_token: String::new(),
                 temp_inbox_domain: "example.test".into(),
                 temp_inbox_default_expiry_hours: 1,
                 temp_inbox_mail_user: String::new(),
@@ -966,6 +1074,11 @@ mod tests {
         );
         let opened = owned_mailbox(&s, &member(), &mb_id).await.unwrap();
         assert!(opened.is_shared());
+        // No role chosen means editor, the legacy default: mail
+        // write yes, booking and grant management no.
+        assert_eq!(opened.access_role, "editor");
+        assert!(opened.can_write());
+        assert!(!opened.can_manage());
         assert_eq!(opened.account_id, "acct-hello");
         assert_eq!(opened.email, "hello@x.id");
         // Other member still locked out; personal mailbox unchanged.
@@ -1014,7 +1127,7 @@ mod tests {
             Path(mb_id.clone()),
             Json(AddMemberBody {
                 user_id: "u-member".into(),
-                access_role: Some("manager".into()),
+                access_role: Some("owner".into()),
             }),
         )
         .await
@@ -1200,7 +1313,7 @@ mod tests {
             .execute(&s.pool)
             .await
             .unwrap();
-        let err = grant_mirror(&s, &admin(), &mb, &stale, "member")
+        let err = grant_mirror(&s, &admin(), &mb, &stale, "editor")
             .await
             .unwrap_err();
         assert_eq!(err.0, StatusCode::FORBIDDEN);
@@ -1218,7 +1331,7 @@ mod tests {
         .execute(&s.pool)
         .await
         .unwrap();
-        let err = grant_mirror(&s, &admin(), &mb, &stale, "member")
+        let err = grant_mirror(&s, &admin(), &mb, &stale, "editor")
             .await
             .unwrap_err();
         assert_eq!(err.0, StatusCode::CONFLICT);
@@ -1312,6 +1425,121 @@ mod tests {
             .0,
             StatusCode::NOT_FOUND
         );
+    }
+
+    #[tokio::test]
+    async fn grant_roles_gate_write_manage_and_grant_management() {
+        let fake = fake_mgmt().await;
+        let s = test_state(&fake).await;
+        let mb_id = create_hello(&s).await;
+        let grant_as = |actor: CurrentUser, target: &'static str, role: Option<&'static str>| {
+            let s = s.clone();
+            let mb_id = mb_id.clone();
+            async move {
+                add_member(
+                    State(s),
+                    Extension(actor),
+                    Path(mb_id),
+                    Json(AddMemberBody {
+                        user_id: target.into(),
+                        access_role: role.map(str::to_string),
+                    }),
+                )
+                .await
+            }
+        };
+
+        // Invalid role is a 400, before any grant lands.
+        assert_eq!(
+            grant_as(owner(), "u-member", Some("bogus"))
+                .await
+                .err()
+                .unwrap()
+                .0,
+            StatusCode::BAD_REQUEST
+        );
+
+        // Viewer: reads, cannot write, cannot manage, cannot
+        // grant or revoke.
+        grant_as(owner(), "u-member", Some("viewer")).await.unwrap();
+        let opened = owned_mailbox(&s, &member(), &mb_id).await.unwrap();
+        assert_eq!(opened.access_role, "viewer");
+        assert!(owned_mailbox_write(&s, &member(), &mb_id).await.is_err());
+        assert_eq!(
+            owned_mailbox_write(&s, &member(), &mb_id)
+                .await
+                .err()
+                .unwrap()
+                .0,
+            StatusCode::FORBIDDEN
+        );
+        assert!(owned_mailbox_manage(&s, &member(), &mb_id).await.is_err());
+        assert_eq!(
+            grant_as(member(), "u-other", Some("editor"))
+                .await
+                .err()
+                .unwrap()
+                .0,
+            StatusCode::FORBIDDEN
+        );
+        assert_eq!(
+            remove_member(
+                State(s.clone()),
+                Extension(member()),
+                Path((mb_id.clone(), "u-member".to_string())),
+            )
+            .await
+            .err()
+            .unwrap()
+            .0,
+            StatusCode::FORBIDDEN
+        );
+
+        // Editor by re-grant (role change): writes mail, still
+        // cannot manage booking or grants.
+        grant_as(owner(), "u-member", Some("editor")).await.unwrap();
+        assert!(owned_mailbox_write(&s, &member(), &mb_id).await.is_ok());
+        assert!(owned_mailbox_manage(&s, &member(), &mb_id).await.is_err());
+        assert_eq!(
+            grant_as(member(), "u-other", Some("viewer"))
+                .await
+                .err()
+                .unwrap()
+                .0,
+            StatusCode::FORBIDDEN
+        );
+
+        // Owner grant: full manage, including granting and
+        // changing roles, but only over member-role people. The
+        // company owner stays out of reach.
+        grant_as(owner(), "u-member", Some("owner")).await.unwrap();
+        assert!(owned_mailbox_manage(&s, &member(), &mb_id).await.is_ok());
+        grant_as(member(), "u-other", Some("viewer")).await.unwrap();
+        assert_eq!(
+            owned_mailbox(&s, &other(), &mb_id)
+                .await
+                .unwrap()
+                .access_role,
+            "viewer"
+        );
+        grant_as(member(), "u-other", Some("editor")).await.unwrap();
+        assert!(owned_mailbox_write(&s, &other(), &mb_id).await.is_ok());
+        assert_eq!(
+            grant_as(member(), "u-owner", Some("viewer"))
+                .await
+                .err()
+                .unwrap()
+                .0,
+            StatusCode::FORBIDDEN
+        );
+        remove_member(
+            State(s.clone()),
+            Extension(member()),
+            Path((mb_id.clone(), "u-other".to_string())),
+        )
+        .await
+        .unwrap();
+        assert!(owned_mailbox(&s, &other(), &mb_id).await.is_err());
     }
 
     #[tokio::test]

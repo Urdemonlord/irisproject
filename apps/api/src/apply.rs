@@ -749,8 +749,9 @@ pub(crate) async fn set_catch_all(
 /// `rate_limit_events` table and with the same caps as login.
 /// Link and unlock share one bucket per target: both verify the
 /// same password, so separate buckets would double the guesses.
-/// Callers hold `organize_lock`, so the count-then-verify sequence
-/// cannot burst in parallel the way login can.
+/// Admission reserves a slot in every bucket before the JMAP
+/// check, so concurrent attempts against distinct targets cannot
+/// all spend the same shared user or IP allowance.
 fn mailbox_credential_subjects(u: &CurrentUser, email: &str) -> [String; 3] {
     [
         auth::hash_token(&format!("mailbox-cred:{email}")),
@@ -759,11 +760,82 @@ fn mailbox_credential_subjects(u: &CurrentUser, email: &str) -> [String; 3] {
     ]
 }
 
-async fn check_mailbox_credential_rate_limit(
+/// In-flight credential attempts per rate-limit subject, in this
+/// process (the same scope as the per-target credential lock).
+/// A reservation counts against the failure caps from admission
+/// until the outcome is recorded, so the shared user and IP
+/// budgets stay exact while link and unlock serialize per target
+/// instead of globally.
+fn credential_attempt_reservations() -> &'static std::sync::Mutex<HashMap<String, i64>> {
+    use std::sync::OnceLock;
+    static RESERVATIONS: OnceLock<std::sync::Mutex<HashMap<String, i64>>> = OnceLock::new();
+    RESERVATIONS.get_or_init(|| std::sync::Mutex::new(HashMap::new()))
+}
+
+/// Decide admission and reserve in one step. `checks` holds
+/// (subject index, recorded failures, cap) per bucket; the IP
+/// subject appears twice (15-minute and 1-minute caps) but is
+/// reserved once. Nothing is reserved when any bucket is full.
+fn try_reserve_credential_attempt(
+    map: &mut HashMap<String, i64>,
+    subjects: &[String; 3],
+    checks: &[(usize, i64, i64)],
+) -> bool {
+    let full = checks.iter().any(|(index, failures, cap)| {
+        failures + map.get(&subjects[*index]).copied().unwrap_or(0) >= *cap
+    });
+    if full {
+        return false;
+    }
+    for subject in subjects {
+        *map.entry(subject.clone()).or_insert(0) += 1;
+    }
+    true
+}
+
+fn release_credential_attempt(map: &mut HashMap<String, i64>, subjects: &[String; 3]) {
+    for subject in subjects {
+        if let Some(count) = map.get_mut(subject) {
+            *count -= 1;
+            if *count <= 0 {
+                map.remove(subject);
+            }
+        }
+    }
+}
+
+/// One admitted credential attempt. Dropping releases the
+/// reservation: on an auth failure the caller records the failure
+/// first, so the recorded count takes over from the reservation
+/// with no gap; on success or a non-auth error the slot frees.
+struct CredentialAttemptReservation {
+    subjects: [String; 3],
+}
+
+impl Drop for CredentialAttemptReservation {
+    fn drop(&mut self) {
+        let mut map = credential_attempt_reservations()
+            .lock()
+            .expect("credential reservation map");
+        release_credential_attempt(&mut map, &self.subjects);
+    }
+}
+
+/// Admit one credential attempt against the target, user, and IP
+/// failure budgets, reserving its slot before any JMAP I/O. The
+/// admission lock covers only the counts plus reservation, never
+/// the verification itself.
+async fn reserve_mailbox_credential_attempt(
     s: &AppState,
     u: &CurrentUser,
     email: &str,
-) -> Result<(), ApiError> {
+) -> Result<CredentialAttemptReservation, ApiError> {
+    use std::sync::OnceLock;
+    static ADMISSION: OnceLock<tokio::sync::Mutex<()>> = OnceLock::new();
+    let _admission = ADMISSION
+        .get_or_init(|| tokio::sync::Mutex::new(()))
+        .lock()
+        .await;
     let subjects = mailbox_credential_subjects(u, email);
     let caps = [
         MAX_FAILED_LOGINS,
@@ -771,7 +843,8 @@ async fn check_mailbox_credential_rate_limit(
         MAX_FAILED_LOGINS_PER_IP,
     ];
     let since = (chrono::Utc::now() - chrono::Duration::minutes(15)).to_rfc3339();
-    for (subject, cap) in subjects.iter().zip(caps) {
+    let mut checks: Vec<(usize, i64, i64)> = Vec::new();
+    for (index, (subject, cap)) in subjects.iter().zip(caps).enumerate() {
         let failures: i64 = sqlx::query_scalar(
             "SELECT COUNT(*) FROM rate_limit_events \
              WHERE subject_hash=? AND action='mailbox_cred' \
@@ -781,9 +854,7 @@ async fn check_mailbox_credential_rate_limit(
         .bind(&since)
         .fetch_one(&s.pool)
         .await?;
-        if failures >= cap {
-            return Err(ApiError(StatusCode::TOO_MANY_REQUESTS, "too_many_attempts"));
-        }
+        checks.push((index, failures, cap));
     }
     // Burst bucket, same shape as login: at most 5 failures per
     // minute per IP.
@@ -797,10 +868,17 @@ async fn check_mailbox_credential_rate_limit(
     .bind(&since_minute)
     .fetch_one(&s.pool)
     .await?;
-    if ip_failures_minute >= MAX_FAILED_LOGINS_PER_IP_PER_MINUTE {
+    checks.push((2, ip_failures_minute, MAX_FAILED_LOGINS_PER_IP_PER_MINUTE));
+    let reserved = {
+        let mut map = credential_attempt_reservations()
+            .lock()
+            .expect("credential reservation map");
+        try_reserve_credential_attempt(&mut map, &subjects, &checks)
+    };
+    if !reserved {
         return Err(ApiError(StatusCode::TOO_MANY_REQUESTS, "too_many_attempts"));
     }
-    Ok(())
+    Ok(CredentialAttemptReservation { subjects })
 }
 
 async fn record_mailbox_credential_failure(s: &AppState, u: &CurrentUser, email: &str) {
@@ -848,14 +926,21 @@ async fn verify_mailbox_credentials(
     email: &str,
     password: &str,
 ) -> Result<String, ApiError> {
-    check_mailbox_credential_rate_limit(s, u, email).await?;
+    let reservation = reserve_mailbox_credential_attempt(s, u, email).await?;
     match s.jmap.login(email, password).await {
-        Ok(account_id) => Ok(account_id),
+        Ok(account_id) => {
+            drop(reservation);
+            Ok(account_id)
+        }
         Err(iris_mail::MailError::Auth) => {
             record_mailbox_credential_failure(s, u, email).await;
+            drop(reservation);
             Err(ApiError(StatusCode::UNAUTHORIZED, "invalid_credentials"))
         }
-        Err(e) => Err(e.into()),
+        Err(e) => {
+            drop(reservation);
+            Err(e.into())
+        }
     }
 }
 
@@ -897,8 +982,64 @@ pub(crate) struct LinkedMailbox {
     pub email: String,
 }
 
+/// Per-target lock for mailbox credential work (L19): link,
+/// unlock, and unlink serialize per user plus target, not
+/// globally, so one member's slow JMAP login cannot stall
+/// organize work for everyone. Idle entries are removed when
+/// the last guard drops, so distinct nonexistent targets cannot
+/// grow the registry without bound.
+fn credential_locks(
+) -> &'static std::sync::Mutex<HashMap<String, std::sync::Arc<tokio::sync::Mutex<()>>>> {
+    use std::sync::OnceLock;
+    static LOCKS: OnceLock<
+        std::sync::Mutex<HashMap<String, std::sync::Arc<tokio::sync::Mutex<()>>>>,
+    > = OnceLock::new();
+    LOCKS.get_or_init(|| std::sync::Mutex::new(HashMap::new()))
+}
+
+struct MailboxCredentialGuard {
+    _guard: tokio::sync::OwnedMutexGuard<()>,
+    key: String,
+}
+
+impl Drop for MailboxCredentialGuard {
+    fn drop(&mut self) {
+        let mut map = credential_locks().lock().expect("credential lock map");
+        // The map and this guard hold the only references when no
+        // waiter has cloned the lock. A waiter keeps the count
+        // above two, and its own drop removes the entry instead.
+        // The map lock makes check-and-remove atomic against a
+        // new caller cloning the entry.
+        if let Some(lock) = map.get(&self.key) {
+            if std::sync::Arc::strong_count(lock) <= 2 {
+                map.remove(&self.key);
+            }
+        }
+    }
+}
+
+async fn mailbox_credential_lock(user_id: &str, target: &str) -> MailboxCredentialGuard {
+    let key = format!("{user_id}:{target}");
+    let lock = {
+        let mut map = credential_locks().lock().expect("credential lock map");
+        map.entry(key.clone())
+            .or_insert_with(|| std::sync::Arc::new(tokio::sync::Mutex::new(())))
+            .clone()
+    };
+    let guard = lock.lock_owned().await;
+    MailboxCredentialGuard { _guard: guard, key }
+}
+
+#[cfg(test)]
+fn credential_lock_registered(key: &str) -> bool {
+    credential_locks()
+        .lock()
+        .expect("credential lock map")
+        .contains_key(key)
+}
+
 /// Links a mail-server account to this login, through the apply
-/// path: under `organize_lock`, refuse an address already linked to
+/// path: under the per-target credential lock, refuse an address already linked to
 /// anyone (409), verify the credentials and mint a per-session app
 /// password on the server, mirror the mailbox row and the sealed
 /// credential in one repository transaction, destroy the minted
@@ -918,7 +1059,7 @@ pub(crate) async fn link_mailbox(
     email: &str,
     password: &str,
 ) -> Result<LinkedMailbox, ApiError> {
-    let _guard = s.organize_lock.lock().await;
+    let _guard = mailbox_credential_lock(&u.user_id, email).await;
     // Verify first, duplicate check second: answering 409 before
     // the password check told any caller which addresses are
     // already linked. A wrong password now answers the same 401
@@ -969,7 +1110,7 @@ pub(crate) async fn link_mailbox(
 }
 
 /// Unlocks a linked mailbox for this session, through the apply
-/// path: under `organize_lock`, snapshot the aggregate the caller
+/// path: under the per-target credential lock, snapshot the aggregate the caller
 /// owns (404 otherwise), refuse the primary (409) and an empty
 /// password (400), verify the password and mint a fresh app
 /// password, destroy the previous one first, store the new sealed
@@ -991,7 +1132,7 @@ pub(crate) async fn unlock_mailbox(
     mailbox_id: &str,
     password: &str,
 ) -> Result<(), ApiError> {
-    let _guard = s.organize_lock.lock().await;
+    let _guard = mailbox_credential_lock(&u.user_id, mailbox_id).await;
     let mb = mailbox::load_mailbox_for_user(&s.pool, mailbox_id, &u.user_id)
         .await?
         .ok_or(ApiError(StatusCode::NOT_FOUND, "not_found"))?;
@@ -1062,7 +1203,8 @@ pub(crate) async fn unlock_mailbox(
 }
 
 /// Unlinks a linked mailbox, through the apply path: under
-/// `organize_lock`, snapshot the aggregate the caller owns (404
+/// `organize_lock` plus the same per-mailbox credential lock
+/// unlock takes, snapshot the aggregate the caller owns (404
 /// otherwise), refuse the primary and any mailbox that still owns
 /// aliases (409, decided purely from the snapshot), destroy this
 /// session's server-side app password (best effort), delete the
@@ -1081,7 +1223,12 @@ pub(crate) async fn unlink_mailbox(
     u: &CurrentUser,
     mailbox_id: &str,
 ) -> Result<(), ApiError> {
-    let _guard = s.organize_lock.lock().await;
+    let _organize_guard = s.organize_lock.lock().await;
+    // Same lock as unlock, held through credential cleanup and
+    // mirror deletion: a concurrent unlock cannot mint a
+    // replacement credential whose reference unlink then deletes
+    // without a revocation attempt.
+    let _credential_guard = mailbox_credential_lock(&u.user_id, mailbox_id).await;
     let mb = mailbox::load_mailbox_for_user(&s.pool, mailbox_id, &u.user_id)
         .await?
         .ok_or(ApiError(StatusCode::NOT_FOUND, "not_found"))?;
@@ -1171,6 +1318,9 @@ pub(crate) async fn create_label(
     let mb = mailbox::load_mailbox_for_user(&s.pool, mailbox_id, &u.user_id)
         .await?
         .ok_or(ApiError(StatusCode::NOT_FOUND, "not_found"))?;
+    if !mb.can_write() {
+        return Err(ApiError(StatusCode::FORBIDDEN, "forbidden"));
+    }
     let name = organize::clean_label(name)?;
     match mb
         .plan_create_label(&name, MAX_LABELS)
@@ -1220,6 +1370,9 @@ pub(crate) async fn delete_label(
     let mb = mailbox::load_mailbox_for_user(&s.pool, mailbox_id, &u.user_id)
         .await?
         .ok_or(ApiError(StatusCode::NOT_FOUND, "not_found"))?;
+    if !mb.can_write() {
+        return Err(ApiError(StatusCode::FORBIDDEN, "forbidden"));
+    }
     let name = organize::clean_label(name)?;
     let creds = mailbox_creds(u, mailbox_id)?;
     if mb.find_label(&name).is_none() {
@@ -1313,6 +1466,9 @@ pub(crate) async fn create_filter(
     let mb = mailbox::load_mailbox_for_user(&s.pool, mailbox_id, &u.user_id)
         .await?
         .ok_or(ApiError(StatusCode::NOT_FOUND, "not_found"))?;
+    if !mb.can_write() {
+        return Err(ApiError(StatusCode::FORBIDDEN, "forbidden"));
+    }
     let creds = mailbox_creds(u, mailbox_id)?;
     mb.plan_create_filter(
         field,
@@ -1418,6 +1574,9 @@ pub(crate) async fn delete_filter(
     let mb = mailbox::load_mailbox_for_user(&s.pool, mailbox_id, &u.user_id)
         .await?
         .ok_or(ApiError(StatusCode::NOT_FOUND, "not_found"))?;
+    if !mb.can_write() {
+        return Err(ApiError(StatusCode::FORBIDDEN, "forbidden"));
+    }
     let creds = mailbox_creds(u, mailbox_id)?;
     if mb.find_filter(filter_id).is_none() {
         return Err(ApiError(StatusCode::NOT_FOUND, "not_found"));
@@ -1460,9 +1619,12 @@ pub(crate) async fn set_signature(
     text: &str,
     html: &str,
 ) -> Result<crate::signatures::SignatureBody, ApiError> {
-    mailbox::load_mailbox_for_user(&s.pool, mailbox_id, &u.user_id)
+    let mb = mailbox::load_mailbox_for_user(&s.pool, mailbox_id, &u.user_id)
         .await?
         .ok_or(ApiError(StatusCode::NOT_FOUND, "not_found"))?;
+    if !mb.can_write() {
+        return Err(ApiError(StatusCode::FORBIDDEN, "forbidden"));
+    }
     let (text, html) = crate::signatures::derive_forms(text, html);
     let cleared = text.is_empty() && html.trim().is_empty();
     if cleared {
@@ -2075,8 +2237,10 @@ async fn mark_failed_or_release(s: &AppState, row: &sending_db::PendingSend, rea
 /// Dispatch decision for the shared-access re-check. Anything
 /// that cannot confirm access blocks the send: `CheckFailed`
 /// defers for retry, the rest fail the row. Only a confirmed
-/// personal mailbox, or a shared mailbox the sender still holds
-/// a grant for, proceeds.
+/// personal mailbox, or a shared mailbox where the sender still
+/// holds an editor or owner grant, proceeds: a sender demoted
+/// to viewer (or revoked) after queueing must not send as the
+/// group (bug-hunt L3).
 #[derive(Debug, PartialEq, Eq)]
 enum DispatchGate {
     Proceed,
@@ -2085,11 +2249,18 @@ enum DispatchGate {
     CheckFailed,
 }
 
-fn dispatch_gate(state: &Result<Option<(String, i64)>, sqlx::Error>) -> DispatchGate {
+fn dispatch_gate(state: &Result<Option<(String, Option<String>)>, sqlx::Error>) -> DispatchGate {
     match state {
         Err(_) => DispatchGate::CheckFailed,
         Ok(None) => DispatchGate::MailboxMissing,
-        Ok(Some((kind, has))) if kind == "shared" && *has == 0 => DispatchGate::SharedAccessRevoked,
+        Ok(Some((kind, role)))
+            if kind == "shared"
+                && !role
+                    .as_deref()
+                    .is_some_and(iris_database::shared::access_can_write) =>
+        {
+            DispatchGate::SharedAccessRevoked
+        }
         Ok(Some(_)) => DispatchGate::Proceed,
     }
 }
@@ -2114,6 +2285,18 @@ async fn deliver_pending_send(s: &AppState, row: &sending_db::PendingSend) -> Re
         defer_pending_send(s, &row.id, row.attempts).await;
         return Err("credential_unsealed".into());
     };
+    // L14: a user disabled after queueing must not send.
+    match admin_db::load_user_status(&s.pool, &row.user_id).await {
+        Ok(Some((_, status, _))) if status == "active" => {}
+        Ok(_) => {
+            mark_failed_or_release(s, row, "user_not_active").await;
+            return Err("user_not_active".into());
+        }
+        Err(e) => {
+            defer_pending_send(s, &row.id, row.attempts).await;
+            return Err(e.to_string());
+        }
+    }
     let Ok(body) = serde_json::from_str::<ComposeBody>(&row.payload) else {
         mark_failed_or_release(s, row, "payload_unreadable").await;
         return Err("payload_unreadable".into());
@@ -2123,10 +2306,12 @@ async fn deliver_pending_send(s: &AppState, row: &sending_db::PendingSend) -> Re
     // Fail closed: a query error defers for retry and a missing
     // mailbox row fails the send, because neither can confirm
     // the sender still holds the mailbox it claims to send as.
-    let shared_state: Result<Option<(String, i64)>, sqlx::Error> = sqlx::query_as(
-        "SELECT pm.kind, EXISTS (SELECT 1 FROM mailbox_access ma \
-                                 WHERE ma.mailbox_id = pm.id AND ma.user_id = ?) \
-         FROM permanent_mailboxes pm WHERE pm.id = ?",
+    let shared_state: Result<Option<(String, Option<String>)>, sqlx::Error> = sqlx::query_as(
+        "SELECT pm.kind, ma.access_role \
+         FROM permanent_mailboxes pm \
+         LEFT JOIN mailbox_access ma \
+                ON ma.mailbox_id = pm.id AND ma.user_id = ? \
+         WHERE pm.id = ?",
     )
     .bind(&row.user_id)
     .bind(&row.mailbox_id)
@@ -3392,16 +3577,24 @@ pub(crate) async fn persist_login(
 
 #[cfg(test)]
 mod dispatch_gate_tests {
-    use super::{dispatch_gate, DispatchGate};
+    use super::{
+        credential_lock_registered, dispatch_gate, mailbox_credential_lock,
+        release_credential_attempt, try_reserve_credential_attempt, DispatchGate,
+    };
+    use std::collections::HashMap;
 
     #[test]
     fn confirmed_access_proceeds() {
         assert_eq!(
-            dispatch_gate(&Ok(Some(("personal".into(), 0)))),
+            dispatch_gate(&Ok(Some(("personal".into(), None)))),
             DispatchGate::Proceed
         );
         assert_eq!(
-            dispatch_gate(&Ok(Some(("shared".into(), 1)))),
+            dispatch_gate(&Ok(Some(("shared".into(), Some("editor".into()))))),
+            DispatchGate::Proceed
+        );
+        assert_eq!(
+            dispatch_gate(&Ok(Some(("shared".into(), Some("owner".into()))))),
             DispatchGate::Proceed
         );
     }
@@ -3409,7 +3602,12 @@ mod dispatch_gate_tests {
     #[test]
     fn revoked_shared_access_fails_the_send() {
         assert_eq!(
-            dispatch_gate(&Ok(Some(("shared".into(), 0)))),
+            dispatch_gate(&Ok(Some(("shared".into(), None)))),
+            DispatchGate::SharedAccessRevoked
+        );
+        // Demoted to viewer after queueing: same refusal.
+        assert_eq!(
+            dispatch_gate(&Ok(Some(("shared".into(), Some("viewer".into()))))),
             DispatchGate::SharedAccessRevoked
         );
     }
@@ -3423,5 +3621,45 @@ mod dispatch_gate_tests {
             DispatchGate::CheckFailed
         );
         assert_eq!(dispatch_gate(&Ok(None)), DispatchGate::MailboxMissing);
+    }
+
+    #[test]
+    fn credential_reservation_holds_shared_budgets_across_targets() {
+        let mut map: HashMap<String, i64> = HashMap::new();
+        // Four recorded failures against a five-attempt user cap:
+        // the first distinct target is admitted, the second is
+        // not, even though its own target bucket is empty.
+        let first = ["target-a".to_string(), "user".to_string(), "ip".to_string()];
+        let checks = [(0, 0, 5), (1, 4, 5), (2, 0, 20), (2, 0, 5)];
+        assert!(try_reserve_credential_attempt(&mut map, &first, &checks));
+        assert_eq!(map["ip"], 1, "the burst check must not double-count the IP");
+        let second = ["target-b".to_string(), "user".to_string(), "ip".to_string()];
+        assert!(!try_reserve_credential_attempt(&mut map, &second, &checks));
+        assert!(
+            !map.contains_key("target-b"),
+            "a refused attempt reserves nothing"
+        );
+        // Releasing the first slot admits the second.
+        release_credential_attempt(&mut map, &first);
+        assert!(map.is_empty(), "idle reservation entries are removed");
+        assert!(try_reserve_credential_attempt(&mut map, &second, &checks));
+    }
+
+    #[tokio::test]
+    async fn idle_credential_lock_entries_are_removed() {
+        let key = "u-idle-test:mb-idle-test";
+        assert!(!credential_lock_registered(key));
+        let guard = mailbox_credential_lock("u-idle-test", "mb-idle-test").await;
+        assert!(credential_lock_registered(key));
+        // A waiter keeps the entry alive past the first drop and
+        // still gets exclusion.
+        let waiter =
+            tokio::spawn(async { mailbox_credential_lock("u-idle-test", "mb-idle-test").await });
+        tokio::task::yield_now().await;
+        drop(guard);
+        let waiter_guard = waiter.await.unwrap();
+        assert!(credential_lock_registered(key));
+        drop(waiter_guard);
+        assert!(!credential_lock_registered(key), "idle entry removed");
     }
 }

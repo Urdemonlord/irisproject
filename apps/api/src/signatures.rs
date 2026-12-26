@@ -3,7 +3,7 @@
 //! (plain text and HTML): the editor saves whichever form the user
 //! edited, and the server derives the other, so the composer can append
 //! the right form for its mode without converting at send time.
-use crate::{apply, owned_account, ApiError, ApiResult, CurrentUser, S};
+use crate::{apply, owned_account, owned_account_write, ApiError, ApiResult, CurrentUser, S};
 use axum::{
     extract::{Path, State},
     response::IntoResponse,
@@ -80,7 +80,7 @@ pub(crate) async fn set(
     Path(mailbox_id): Path<String>,
     Json(b): Json<SignatureBody>,
 ) -> ApiResult {
-    let _account = owned_account(&s, &u, &mailbox_id).await?;
+    let _account = owned_account_write(&s, &u, &mailbox_id).await?;
     if b.text.chars().count() > MAX_SIGNATURE_CHARS || b.html.chars().count() > MAX_SIGNATURE_CHARS
     {
         return Err(ApiError(
@@ -148,6 +148,7 @@ mod tests {
             stalwart_admin_password: String::new(),
             heartbeat_mailbox_user: String::new(),
             heartbeat_mailbox_password: String::new(),
+            heartbeat_token: String::new(),
             temp_inbox_domain: "example.test".into(),
             temp_inbox_default_expiry_hours: 1,
             temp_inbox_mail_user: String::new(),
@@ -176,6 +177,7 @@ mod tests {
             relay: None,
             registry: tokio::sync::RwLock::new(crate::integration_apps::default_registry()),
             html_bodies: crate::html_body::HtmlBodyStore::new(),
+            heartbeat: crate::heartbeat::HeartbeatState::new(),
             mail_watch: crate::notify::MailWatch::from_limits(),
             config,
         })

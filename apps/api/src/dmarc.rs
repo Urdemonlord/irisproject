@@ -12,8 +12,8 @@
 //! another user. The scan only ever uses the signed-in user's own JMAP
 //! credentials, like every other mailbox read.
 use crate::{
-    check_read_limit, mailbox_creds, owned_account, sanitized_filename, ApiError, ApiResult,
-    AppState, Creds, CurrentUser, S,
+    check_read_limit, mailbox_creds, owned_account, owned_account_write, sanitized_filename,
+    ApiError, ApiResult, AppState, Creds, CurrentUser, S,
 };
 use axum::{
     extract::{Path, State},
@@ -171,7 +171,9 @@ pub(crate) async fn scan(
     Extension(u): Extension<CurrentUser>,
     Path(mailbox_id): Path<String>,
 ) -> ApiResult {
-    let account = owned_account(&s, &u, &mailbox_id).await?;
+    // Scan imports and stores reports: a write, so a shared
+    // viewer cannot run it.
+    let account = owned_account_write(&s, &u, &mailbox_id).await?;
     let creds = mailbox_creds(&u, &mailbox_id)?;
     check_read_limit(&s, &u).await?;
     let known: HashSet<String> =

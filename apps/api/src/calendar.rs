@@ -930,13 +930,19 @@ fn invalid() -> ApiError {
 }
 
 /// Resolve one mailbox for a calendar handler: access check plus
-/// the credential that opens its calendars.
+/// the credential that opens its calendars. `write` handlers
+/// (create, update, delete event) require editor or owner on a
+/// shared mailbox; a viewer reads events only (bug-hunt L3).
 async fn resolve(
     s: &AppState,
     u: &CurrentUser,
     mailbox_id: &str,
+    write: bool,
 ) -> Result<(OwnedMailbox, Creds), ApiError> {
     let mb = owned_mailbox(s, u, mailbox_id).await?;
+    if write {
+        mb.require_write()?;
+    }
     let creds = if mb.is_shared() {
         u.creds.clone()
     } else {
@@ -1043,7 +1049,7 @@ pub(crate) async fn list_events(
     Path((mailbox_id, calendar_id)): Path<(String, String)>,
     Query(q): Query<EventsQuery>,
 ) -> ApiResult {
-    let (mb, creds) = resolve(&s, &u, &mailbox_id).await?;
+    let (mb, creds) = resolve(&s, &u, &mailbox_id, false).await?;
     let (Some(after_raw), Some(before_raw)) = (&q.after, &q.before) else {
         return Err(invalid());
     };
@@ -1342,19 +1348,22 @@ async fn send_invite(
         tracing::warn!("calendar invite not sent: external sending disabled");
         return false;
     }
-    // Reserve one hourly send slot, exactly like dispatch does, so
-    // invites cannot bypass the send quota. A refused or failed
-    // reservation means no invite.
+    // Reserve one hourly send slot per attendee (L4), exactly
+    // like dispatch reserves per send, so a 50-attendee invite
+    // cannot draw one slot and deliver 50 mails, and a
+    // create/delete cycle burns quota per recipient. All or
+    // nothing: a refused or failed reservation means no invite.
     let subject = iris_auth::hash_token(&format!("send:{}", u.user_id));
     let slot_id = uuid::Uuid::new_v4().to_string();
     let now = chrono::Utc::now();
-    let reserved = iris_database::sending::reserve_send_slot(
+    let reserved = iris_database::sending::reserve_send_slots(
         &s.pool,
         &slot_id,
         &subject,
         &crate::temp::ts(now),
         &crate::temp::ts(now - chrono::Duration::hours(1)),
         SENDS_PER_HOUR,
+        input.attendees.len() as i64,
     )
     .await;
     if !matches!(reserved, Ok(true)) {
@@ -1385,7 +1394,7 @@ async fn send_invite(
     };
     if let Err(e) = sent {
         tracing::warn!("calendar invite send failed: {e}");
-        if let Err(e) = iris_database::sending::refund_send_slot(&s.pool, &slot_id).await {
+        if let Err(e) = iris_database::sending::refund_send_slots(&s.pool, &slot_id).await {
             tracing::warn!("calendar invite send-slot refund failed: {e}");
         }
         return false;
@@ -1431,11 +1440,16 @@ pub(crate) async fn create_event(
     Path((mailbox_id, calendar_id)): Path<(String, String)>,
     Json(b): Json<EventBody>,
 ) -> ApiResult {
-    let (mb, creds) = resolve(&s, &u, &mailbox_id).await?;
+    let (mb, creds) = resolve(&s, &u, &mailbox_id, true).await?;
     let input = validate(b)?;
     if input.recurrence_rule.is_some() {
         return Err(invalid());
     }
+    // Same per-calendar lock the booking path holds from slot
+    // recheck to event create (M2): a manual event cannot land
+    // inside that window and double-book a guest. Released
+    // before the invite mail.
+    let guard = crate::booking::calendar_lock(&mailbox_id, &calendar_id).await;
     let (event, reread_ok) = s
         .jmap
         .create_event_detailed(
@@ -1456,6 +1470,8 @@ pub(crate) async fn create_event(
         input.attendees.len(),
     )
     .await;
+    crate::booking::invalidate_slot_cache();
+    drop(guard);
     let invite_sent = if input.attendees.is_empty() {
         false
     } else {
@@ -1485,9 +1501,13 @@ pub(crate) async fn update_event(
     Path((mailbox_id, calendar_id, event_id)): Path<(String, String, String)>,
     Json(b): Json<EventBody>,
 ) -> ApiResult {
-    let (mb, creds) = resolve(&s, &u, &mailbox_id).await?;
+    let (mb, creds) = resolve(&s, &u, &mailbox_id, true).await?;
     let recurrence_changed = b.recurrence_changed;
     let input = validate(b)?;
+    // Per-calendar booking lock (M2), as in create: the read,
+    // the mutation, and the slot-cache invalidation serialize
+    // against a guest booking recheck on this calendar.
+    let guard = crate::booking::calendar_lock(&mailbox_id, &calendar_id).await;
     // Verify the event lives in the named calendar, and bind
     // any carried recurrence rule to the stored rule: an equal
     // rule round-trips, a different one is a swap, and no
@@ -1537,6 +1557,8 @@ pub(crate) async fn update_event(
         input.attendees.len(),
     )
     .await;
+    crate::booking::invalidate_slot_cache();
+    drop(guard);
     // Per-recipient kind: added attendees get an invitation,
     // continuing attendees the update, removed the cancel.
     let (added, continuing, removed) = update_recipients(&existing.attendees, &input.attendees);
@@ -1573,7 +1595,9 @@ pub(crate) async fn delete_event(
     Extension(u): Extension<CurrentUser>,
     Path((mailbox_id, calendar_id, event_id)): Path<(String, String, String)>,
 ) -> ApiResult {
-    let (mb, creds) = resolve(&s, &u, &mailbox_id).await?;
+    let (mb, creds) = resolve(&s, &u, &mailbox_id, true).await?;
+    // Per-calendar booking lock (M2), as in create.
+    let guard = crate::booking::calendar_lock(&mailbox_id, &calendar_id).await;
     let existing = s
         .jmap
         .get_event(
@@ -1607,6 +1631,8 @@ pub(crate) async fn delete_event(
         existing.attendees.len(),
     )
     .await;
+    crate::booking::invalidate_slot_cache();
+    drop(guard);
     if existing.attendees.is_empty() {
         return Ok(StatusCode::NO_CONTENT.into_response());
     }

@@ -6,7 +6,7 @@
 //! at delivery time, even while nobody is signed in. If installing fails,
 //! the database change is undone, so the stored rules and the running
 //! script stay the same.
-use crate::{apply, organize, owned_account, ApiResult, CurrentUser, S};
+use crate::{apply, organize, owned_account, owned_account_write, ApiResult, CurrentUser, S};
 use axum::{
     extract::{Path, State},
     http::StatusCode,
@@ -151,6 +151,7 @@ pub(crate) async fn create(
         )?),
         _ => b.target,
     };
+    owned_account_write(&s, &u, &mailbox_id).await?;
     let rule =
         apply::create_filter(&s, &u, &mailbox_id, &b.field, &value, &b.action, target).await?;
     Ok((StatusCode::CREATED, Json(json!({ "filter": rule }))).into_response())
@@ -161,6 +162,7 @@ pub(crate) async fn delete(
     Extension(u): Extension<CurrentUser>,
     Path((mailbox_id, id)): Path<(String, String)>,
 ) -> ApiResult {
+    owned_account_write(&s, &u, &mailbox_id).await?;
     apply::delete_filter(&s, &u, &mailbox_id, &id).await?;
     Ok(StatusCode::NO_CONTENT.into_response())
 }

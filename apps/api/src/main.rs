@@ -96,6 +96,9 @@ pub(crate) struct AppState {
     /// One-time HTML bodies minted for the separate mail-content origin.
     /// Process-local; entries expire after `HTML_BODY_TOKEN_TTL_SECS`.
     html_bodies: html_body::HtmlBodyStore,
+    /// Heartbeat report cache and roundtrip throttle. Process-local:
+    /// a restart only means the next probe recomputes the checks.
+    heartbeat: heartbeat::HeartbeatState,
 }
 
 #[derive(Clone)]
@@ -310,6 +313,7 @@ async fn main() {
         pool,
         organize_lock: tokio::sync::Mutex::new(()),
         html_bodies: html_body::HtmlBodyStore::new(),
+        heartbeat: crate::heartbeat::HeartbeatState::new(),
         jmap: JmapClient::new(config.stalwart_api_url.clone()),
         http: reqwest::Client::builder()
             .timeout(std::time::Duration::from_secs(10))
@@ -682,6 +686,7 @@ async fn main() {
             "/api/v1/book/:slug",
             get(booking::public_get).post(booking::public_book),
         )
+        .route("/api/v1/book/:slug/cancel", post(booking::public_cancel))
         .route("/api/v1/temp-inboxes", post(temp::create))
         .route("/api/v1/temp-inboxes/:id", get(temp::status))
         .route("/api/v1/temp-inboxes/:id/extend", post(temp::extend))
@@ -698,6 +703,10 @@ async fn main() {
         .route(
             "/api/v1/mailboxes/:mailbox_id/messages/:message_id/html-body",
             get(get_html_body),
+        )
+        .route(
+            "/api/v1/mailboxes/:mailbox_id/messages/:message_id/html-body/img-proxy",
+            get(img_proxy::html_body_img_proxy),
         )
         .route(
             "/api/v1/temp-inboxes/:id/messages/:message_id/attachments/:attachment_id",
@@ -896,7 +905,9 @@ pub(crate) const CSP_HEADER_VALUE: &str = "default-src 'self'; script-src 'self'
 /// otherwise overwrite.
 async fn csp_headers(req: Request, next: Next) -> Response {
     let path = req.uri().path();
-    let own_csp = path.ends_with("/html-body") || path == "/api/v1/img-proxy";
+    let own_csp = path.ends_with("/html-body")
+        || path.ends_with("/html-body/img-proxy")
+        || path == "/api/v1/img-proxy";
     let mut res = next.run(req).await;
     if !own_csp {
         res.headers_mut().insert(
@@ -1400,13 +1411,13 @@ async fn mailboxes(State(s): S, Extension(u): Extension<CurrentUser>) -> ApiResu
     // Own personal mailboxes plus shared mailboxes the user holds
     // a grant for (Slice 3). A shared mailbox is never primary
     // and is always unlocked: the member's own login opens it.
-    let rows: Vec<(String, String, String, String, String)> = sqlx::query_as(
-        "SELECT id,email_address,status,kind,display_name FROM permanent_mailboxes \
-         WHERE user_id=? \
-            OR (kind='shared' AND EXISTS (SELECT 1 FROM mailbox_access ma \
-                                          WHERE ma.mailbox_id=permanent_mailboxes.id \
-                                            AND ma.user_id=?)) \
-         ORDER BY created_at",
+    let rows: Vec<(String, String, String, String, String, Option<String>)> = sqlx::query_as(
+        "SELECT pm.id,pm.email_address,pm.status,pm.kind,pm.display_name,ma.access_role \
+         FROM permanent_mailboxes pm \
+         LEFT JOIN mailbox_access ma \
+                ON ma.mailbox_id=pm.id AND ma.user_id=? \
+         WHERE pm.user_id=? OR (pm.kind='shared' AND ma.user_id IS NOT NULL) \
+         ORDER BY pm.created_at",
     )
     .bind(&u.user_id)
     .bind(&u.user_id)
@@ -1414,13 +1425,20 @@ async fn mailboxes(State(s): S, Extension(u): Extension<CurrentUser>) -> ApiResu
     .await?;
     let list: Vec<_> = rows
         .into_iter()
-        .map(|(id, email, status, kind, display_name)| {
+        .map(|(id, email, status, kind, display_name, grant_role)| {
+            // The caller's role on this mailbox (viewer, editor,
+            // or owner), so the web can show it and hide write
+            // actions a viewer cannot use. The server gates
+            // every write regardless.
+            let access_role =
+                iris_database::shared::normalize_access_role(&kind, grant_role.as_deref());
             json!({
                 "id": id,
                 "email_address": email,
                 "status": status,
                 "kind": kind,
                 "display_name": display_name,
+                "access_role": access_role,
                 // The primary is the mailbox this login signed in with;
                 // it can never be unlinked. `unlocked` tells the web
                 // whether this session holds the mailbox's app password.
@@ -1436,15 +1454,49 @@ async fn mailboxes(State(s): S, Extension(u): Extension<CurrentUser>) -> ApiResu
 /// its address. Compose also needs the address for the From
 /// header; most handlers only need the account id (see
 /// `owned_account`). `kind` is 'personal' or 'shared' (Slice 3).
+/// `access_role` is the caller's role on it (migration 030,
+/// bug-hunt L3): 'viewer' reads only, 'editor' also changes
+/// mail, 'owner' also manages booking pages and grants. A
+/// personal mailbox is always 'owner' for its user.
 pub(crate) struct OwnedMailbox {
     pub(crate) account_id: String,
     pub(crate) email: String,
     pub(crate) kind: String,
+    pub(crate) access_role: String,
 }
 
 impl OwnedMailbox {
     pub(crate) fn is_shared(&self) -> bool {
         self.kind == "shared"
+    }
+
+    pub(crate) fn can_write(&self) -> bool {
+        iris_database::shared::access_can_write(&self.access_role)
+    }
+
+    pub(crate) fn can_manage(&self) -> bool {
+        iris_database::shared::access_can_manage(&self.access_role)
+    }
+
+    /// 403 when the caller is a viewer on this mailbox. A viewer
+    /// may open it, so the refusal is a plain forbidden, not the
+    /// nonmember 404.
+    pub(crate) fn require_write(&self) -> Result<(), ApiError> {
+        if self.can_write() {
+            Ok(())
+        } else {
+            Err(ApiError(StatusCode::FORBIDDEN, "forbidden"))
+        }
+    }
+
+    /// 403 when the caller is not an owner of this mailbox
+    /// (booking pages and grants are owner-only).
+    pub(crate) fn require_manage(&self) -> Result<(), ApiError> {
+        if self.can_manage() {
+            Ok(())
+        } else {
+            Err(ApiError(StatusCode::FORBIDDEN, "forbidden"))
+        }
     }
 }
 
@@ -1452,42 +1504,83 @@ impl OwnedMailbox {
 /// the user's own active personal mailbox, or an active shared
 /// mailbox they hold a `mailbox_access` grant for. A nonmember
 /// gets the same 404 as a missing mailbox, so existence and
-/// content never leak. Read fresh per request: revocation
-/// denies the next request, no cache to go stale.
+/// content never leak. Read fresh per request: revocation and
+/// role changes deny the next request, no cache to go stale.
+/// This is the read gate; write handlers use
+/// `owned_mailbox_write`, booking and grant management use
+/// `owned_mailbox_manage`.
 pub(crate) async fn owned_mailbox(
     s: &AppState,
     u: &CurrentUser,
     mailbox_id: &str,
 ) -> Result<OwnedMailbox, ApiError> {
-    sqlx::query_as::<_, (String, String, String)>(
-        "SELECT mail_server_account_id, email_address, kind FROM permanent_mailboxes \
-         WHERE id=? AND status='active' \
-           AND (user_id=? \
-                OR EXISTS (SELECT 1 FROM mailbox_access ma \
-                           WHERE ma.mailbox_id=permanent_mailboxes.id \
-                             AND ma.user_id=?))",
+    sqlx::query_as::<_, (String, String, String, Option<String>)>(
+        "SELECT pm.mail_server_account_id, pm.email_address, pm.kind, ma.access_role \
+         FROM permanent_mailboxes pm \
+         LEFT JOIN mailbox_access ma \
+                ON ma.mailbox_id=pm.id AND ma.user_id=? \
+         WHERE pm.id=? AND pm.status='active' \
+           AND (pm.user_id=? OR ma.user_id IS NOT NULL)",
     )
-    .bind(mailbox_id)
     .bind(&u.user_id)
+    .bind(mailbox_id)
     .bind(&u.user_id)
     .fetch_optional(&s.pool)
     .await?
-    .map(|(account_id, email, kind)| OwnedMailbox {
-        account_id,
-        email,
-        kind,
+    .map(|(account_id, email, kind, grant_role)| {
+        let access_role =
+            iris_database::shared::normalize_access_role(&kind, grant_role.as_deref()).to_string();
+        OwnedMailbox {
+            account_id,
+            email,
+            kind,
+            access_role,
+        }
     })
     .ok_or(ApiError(StatusCode::NOT_FOUND, "not_found"))
 }
 
-/// Access check: returns the mail-server account id only if the
-/// user owns the mailbox or holds a shared grant for it.
+/// Read gate, account id only.
 pub(crate) async fn owned_account(
     s: &AppState,
     u: &CurrentUser,
     mailbox_id: &str,
 ) -> Result<String, ApiError> {
     Ok(owned_mailbox(s, u, mailbox_id).await?.account_id)
+}
+
+/// Write gate: like `owned_mailbox`, plus the caller must be an
+/// editor or owner. A viewer gets 403; a nonmember still 404.
+pub(crate) async fn owned_mailbox_write(
+    s: &AppState,
+    u: &CurrentUser,
+    mailbox_id: &str,
+) -> Result<OwnedMailbox, ApiError> {
+    let mb = owned_mailbox(s, u, mailbox_id).await?;
+    mb.require_write()?;
+    Ok(mb)
+}
+
+/// Write gate, account id only.
+pub(crate) async fn owned_account_write(
+    s: &AppState,
+    u: &CurrentUser,
+    mailbox_id: &str,
+) -> Result<String, ApiError> {
+    Ok(owned_mailbox_write(s, u, mailbox_id).await?.account_id)
+}
+
+/// Manage gate: like `owned_mailbox`, plus the caller must be an
+/// owner. Booking pages (including guest bookings) and grants
+/// are owner-only; editor and viewer get 403, nonmember 404.
+pub(crate) async fn owned_mailbox_manage(
+    s: &AppState,
+    u: &CurrentUser,
+    mailbox_id: &str,
+) -> Result<OwnedMailbox, ApiError> {
+    let mb = owned_mailbox(s, u, mailbox_id).await?;
+    mb.require_manage()?;
+    Ok(mb)
 }
 
 /// Fixed-window limiter for authenticated message reads, reusing the same
@@ -1534,6 +1627,46 @@ pub(crate) async fn check_read_limit(s: &AppState, u: &CurrentUser) -> Result<()
         .execute(&s.pool)
         .await?;
     Ok(())
+}
+
+/// Per-user fixed-window limiter on the same `rate_limit_events`
+/// table, one atomic INSERT ... WHERE count < cap statement (the
+/// booking reserve-slot pattern): concurrent requests cannot both
+/// pass the cap, and a refused request writes no row, so a blocked
+/// flood cannot grow the table without bound. The slot is charged
+/// before the work runs, so a failed attempt still counts.
+pub(crate) async fn check_user_rate_limit(
+    s: &AppState,
+    action: &'static str,
+    user_id: &str,
+    cap: i64,
+    window_minutes: i64,
+    error_code: &'static str,
+) -> Result<(), ApiError> {
+    let subject = auth::hash_token(&format!("{action}-user:{user_id}"));
+    let since = (chrono::Utc::now() - chrono::Duration::minutes(window_minutes)).to_rfc3339();
+    let inserted = sqlx::query(
+        "INSERT INTO rate_limit_events (id, subject_hash, action, occurred_at, outcome) \
+         SELECT ?, ?, ?, ?, 'allowed' \
+         WHERE (SELECT COUNT(*) FROM rate_limit_events \
+                WHERE subject_hash = ? AND action = ? AND outcome = 'allowed' \
+                  AND occurred_at > ?) < ?",
+    )
+    .bind(uuid::Uuid::new_v4().to_string())
+    .bind(&subject)
+    .bind(action)
+    .bind(auth::now())
+    .bind(&subject)
+    .bind(action)
+    .bind(&since)
+    .bind(cap)
+    .execute(&s.pool)
+    .await?;
+    if inserted.rows_affected() == 1 {
+        Ok(())
+    } else {
+        Err(ApiError(StatusCode::TOO_MANY_REQUESTS, error_code))
+    }
 }
 
 #[derive(Deserialize)]
@@ -1694,10 +1827,18 @@ async fn get_message(
         return Err(ApiError(StatusCode::BAD_REQUEST, "invalid_request"));
     }
     check_read_limit(&s, &u).await?;
-    let m = s
+    let mut m = s
         .jmap
         .get_message(&creds.user, &creds.pass, &account, &message_id)
         .await?;
+    // Draft HTML goes into the editor innerHTML on the app origin
+    // (M4): a draft planted by another client must pass the same
+    // allowlist sanitizer as compose and signatures.
+    if m.summary.is_draft {
+        if let Some(html) = &m.html_body {
+            m.html_body = Some(iris_mail::html::sanitize_html(html));
+        }
+    }
     Ok(Json(json!({ "message": m })).into_response())
 }
 
@@ -1763,8 +1904,18 @@ pub(crate) async fn raw_response(
         .await?;
     Ok((
         [
-            (header::CONTENT_TYPE, "text/plain; charset=utf-8"),
-            (header::CONTENT_DISPOSITION, "inline"),
+            (
+                header::CONTENT_TYPE,
+                axum::http::HeaderValue::from_static("text/plain; charset=utf-8"),
+            ),
+            (
+                header::CONTENT_DISPOSITION,
+                axum::http::HeaderValue::from_static("inline"),
+            ),
+            (
+                header::X_CONTENT_TYPE_OPTIONS,
+                axum::http::HeaderValue::from_static("nosniff"),
+            ),
         ],
         bytes,
     )
@@ -1795,15 +1946,19 @@ pub(crate) async fn attachment_response(
             &sanitized_filename(&a.name),
         )
         .await?;
-    let content_type = a
+    let content_type: axum::http::HeaderValue = a
         .content_type
         .parse()
-        .unwrap_or_else(|_| "application/octet-stream".parse().unwrap());
+        .unwrap_or_else(|_| axum::http::HeaderValue::from_static("application/octet-stream"));
     let disposition = format!("attachment; filename=\"{}\"", sanitized_filename(&a.name));
     Ok((
         [
             (header::CONTENT_TYPE, content_type),
-            (header::CONTENT_DISPOSITION, disposition),
+            (header::CONTENT_DISPOSITION, disposition.parse().unwrap()),
+            (
+                header::X_CONTENT_TYPE_OPTIONS,
+                axum::http::HeaderValue::from_static("nosniff"),
+            ),
         ],
         bytes,
     )
@@ -1892,7 +2047,11 @@ struct HtmlBodyQuery {
 /// a random token (never in the URL), so the render origin never needs
 /// the session cookie — it stays host-only on the app origin. Without a
 /// configured `MAIL_CONTENT_ORIGIN` this is refused with 409 and the web
-/// keeps the srcdoc frame.
+/// keeps the srcdoc frame. With remote images allowed, minting rewrites
+/// remote image sources to the grant-bound proxy under this message
+/// (see `html_body`), so the content-origin frame never loads an image
+/// directly from a sender host. The store refuses with 429 past its
+/// entry, total-byte, or per-mailbox-byte caps.
 async fn mint_html_body_token(
     State(s): S,
     Extension(u): Extension<CurrentUser>,
@@ -1924,7 +2083,14 @@ async fn mint_html_body_token(
     }
     let token = s
         .html_bodies
-        .mint(&mailbox_id, &message_id, body.allow_remote, body.dark, html)
+        .mint(
+            &u.user_id,
+            &mailbox_id,
+            &message_id,
+            body.allow_remote,
+            body.dark,
+            html,
+        )
         .ok_or(ApiError(
             StatusCode::TOO_MANY_REQUESTS,
             "too_many_pending_bodies",
@@ -1958,7 +2124,12 @@ async fn get_html_body(
     } else {
         html
     };
-    let csp = html_body::mail_body_csp(allow_remote);
+    let csp = html_body::mail_body_csp(
+        allow_remote,
+        &s.config.mail_content_origin,
+        &mailbox_id,
+        &message_id,
+    );
     Ok((
         [
             (header::CONTENT_TYPE, "text/html; charset=utf-8"),
@@ -2119,6 +2290,7 @@ mod password_reset_webhook_tests {
             relay: relay.map(|client| RelayChain::new(vec![Relay::Resend(client)])),
             registry: tokio::sync::RwLock::new(integration_apps::default_registry()),
             html_bodies: html_body::HtmlBodyStore::new(),
+            heartbeat: crate::heartbeat::HeartbeatState::new(),
             mail_watch: notify::MailWatch::from_limits(),
             config: Config {
                 env: "test".into(),
@@ -2135,6 +2307,7 @@ mod password_reset_webhook_tests {
                 stalwart_admin_password: String::new(),
                 heartbeat_mailbox_user: String::new(),
                 heartbeat_mailbox_password: String::new(),
+                heartbeat_token: String::new(),
                 temp_inbox_domain: "example.test".into(),
                 temp_inbox_default_expiry_hours: 1,
                 temp_inbox_mail_user: String::new(),
@@ -3174,6 +3347,7 @@ mod read_limit_tests {
             relay: None,
             registry: tokio::sync::RwLock::new(integration_apps::default_registry()),
             html_bodies: html_body::HtmlBodyStore::new(),
+            heartbeat: crate::heartbeat::HeartbeatState::new(),
             mail_watch: notify::MailWatch::from_limits(),
             config: Config {
                 env: "test".into(),
@@ -3190,6 +3364,7 @@ mod read_limit_tests {
                 stalwart_admin_password: String::new(),
                 heartbeat_mailbox_user: String::new(),
                 heartbeat_mailbox_password: String::new(),
+                heartbeat_token: String::new(),
                 temp_inbox_domain: "example.test".into(),
                 temp_inbox_default_expiry_hours: 1,
                 temp_inbox_mail_user: String::new(),
@@ -3725,6 +3900,7 @@ mod handler_integration_tests {
             relay: relay.map(|client| RelayChain::new(vec![Relay::Resend(client)])),
             registry: tokio::sync::RwLock::new(integration_apps::default_registry()),
             html_bodies: html_body::HtmlBodyStore::new(),
+            heartbeat: crate::heartbeat::HeartbeatState::new(),
             mail_watch: notify::MailWatch::from_limits(),
             config: Config {
                 env: "test".into(),
@@ -3741,6 +3917,7 @@ mod handler_integration_tests {
                 stalwart_admin_password: String::new(),
                 heartbeat_mailbox_user: String::new(),
                 heartbeat_mailbox_password: String::new(),
+                heartbeat_token: String::new(),
                 temp_inbox_domain: "example.test".into(),
                 temp_inbox_default_expiry_hours: 1,
                 temp_inbox_mail_user: String::new(),
@@ -5534,6 +5711,21 @@ mod handler_integration_tests {
         let v = body_json(resp).await;
         assert_eq!(v["booking"]["start_utc"], slot9);
         assert_eq!(v["confirmation_sent"], true);
+        // M1: the response carries the guest cancel token once;
+        // only its hash is stored.
+        let cancel_token = v["booking"]["cancel_token"].as_str().unwrap().to_string();
+        assert!(!cancel_token.is_empty());
+        let stored_hash: Option<String> =
+            sqlx::query_scalar("SELECT guest_cancel_token_hash FROM bookings WHERE start_utc = ?")
+                .bind(&slot9)
+                .fetch_one(&s.pool)
+                .await
+                .unwrap();
+        assert_eq!(
+            stored_hash.as_deref(),
+            Some(auth::hash_token(&cancel_token).as_str())
+        );
+        assert_ne!(stored_hash.as_deref(), Some(cancel_token.as_str()));
 
         let err = booking::public_book(
             State(s.clone()),
@@ -5645,6 +5837,104 @@ mod handler_integration_tests {
         )
         .await
         .expect_err("unknown slug must 404");
+        assert_eq!(err.0, StatusCode::NOT_FOUND);
+
+        // Guest cancel (M1): re-enable, book 11:00, wrong token
+        // 404s, the real token cancels and frees the slot, and a
+        // repeat cancel is an idempotent success.
+        let resp = booking::update_page(
+            State(s.clone()),
+            Extension(user()),
+            Path(page_id.clone()),
+            Json(serde_json::from_value(json!({ "enabled": true })).unwrap()),
+        )
+        .await
+        .unwrap();
+        assert_eq!(resp.status(), StatusCode::OK);
+        let resp = booking::public_book(
+            State(s.clone()),
+            peer(),
+            HeaderMap::new(),
+            Path("alice-intro".into()),
+            book_body(&slot11),
+        )
+        .await
+        .unwrap();
+        assert_eq!(resp.status(), StatusCode::CREATED);
+        let v = body_json(resp).await;
+        let guest_token = v["booking"]["cancel_token"].as_str().unwrap().to_string();
+        let err = booking::public_cancel(
+            State(s.clone()),
+            peer(),
+            HeaderMap::new(),
+            Path("alice-intro".into()),
+            Json(serde_json::from_value(json!({ "token": "wrong-token" })).unwrap()),
+        )
+        .await
+        .expect_err("wrong cancel token must 404");
+        assert_eq!(err.0, StatusCode::NOT_FOUND);
+        for _ in 0..2 {
+            let resp = booking::public_cancel(
+                State(s.clone()),
+                peer(),
+                HeaderMap::new(),
+                Path("alice-intro".into()),
+                Json(serde_json::from_value(json!({ "token": guest_token })).unwrap()),
+            )
+            .await
+            .unwrap();
+            assert_eq!(resp.status(), StatusCode::OK);
+            let v = body_json(resp).await;
+            assert_eq!(v["booking"]["status"], "cancelled");
+            assert!(
+                !v.to_string().contains("bob@example.com"),
+                "guest cancel leaks: {v}"
+            );
+        }
+        let resp = booking::public_get(
+            State(s.clone()),
+            peer(),
+            HeaderMap::new(),
+            Path("alice-intro".into()),
+        )
+        .await
+        .unwrap();
+        let v = body_json(resp).await;
+        let slots: Vec<&str> = v["slots"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter_map(Value::as_str)
+            .collect();
+        assert!(
+            slots.contains(&slot11.as_str()),
+            "cancelled slot must reopen: {slots:?}"
+        );
+
+        // M7: disabling the owner kills the public page even
+        // though the page and mailbox stay enabled/active.
+        sqlx::query("UPDATE app_users SET status = 'disabled' WHERE id = 'u-alice'")
+            .execute(&s.pool)
+            .await
+            .unwrap();
+        let err = booking::public_get(
+            State(s.clone()),
+            peer(),
+            HeaderMap::new(),
+            Path("alice-intro".into()),
+        )
+        .await
+        .expect_err("disabled owner page must 404");
+        assert_eq!(err.0, StatusCode::NOT_FOUND);
+        let err = booking::public_book(
+            State(s.clone()),
+            peer(),
+            HeaderMap::new(),
+            Path("alice-intro".into()),
+            book_body(&slot11),
+        )
+        .await
+        .expect_err("disabled owner booking must 404");
         assert_eq!(err.0, StatusCode::NOT_FOUND);
 
         // Audit: ids only, no guest email anywhere in detail.

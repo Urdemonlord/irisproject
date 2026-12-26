@@ -6,7 +6,9 @@
 //! sees their own contacts. No JMAP is involved: the mail server never
 //! learns about the address book, and reads skip the JMAP read limiter
 //! (`check_read_limit` only guards reads about to hit the mail server).
-use crate::{email_address::valid_email_address, ApiError, ApiResult, CurrentUser, S};
+use crate::{
+    check_user_rate_limit, email_address::valid_email_address, ApiError, ApiResult, CurrentUser, S,
+};
 use axum::{
     extract::{Path, Query, State},
     http::StatusCode,
@@ -15,6 +17,7 @@ use axum::{
 };
 use iris_config::limits::{
     DEFAULT_CONTACTS_LIMIT, MAX_CONTACTS_LIMIT, MAX_CONTACT_NAME_CHARS, MAX_CONTACT_SEARCH_CHARS,
+    MAX_DIRECTORY_SEARCHES_PER_MINUTE,
 };
 use iris_database::contacts as contacts_db;
 use serde::{Deserialize, Serialize};
@@ -118,7 +121,10 @@ pub(crate) async fn list(
 /// mailboxes, searchable by every signed-in member. Names and addresses
 /// only, never roles or status beyond the active filter. A search term
 /// is required and results cap at 8, so the endpoint cannot dump the
-/// whole company address book in one call.
+/// whole company address book in one call, and searches are rate
+/// limited per user so a script cannot enumerate it query by query
+/// either. An empty term answers empty without charging the budget:
+/// it reads nothing.
 pub(crate) async fn directory(
     State(s): S,
     Extension(u): Extension<CurrentUser>,
@@ -133,6 +139,15 @@ pub(crate) async fn directory(
     let Some(q) = q else {
         return Ok(Json(json!({ "people": [] })).into_response());
     };
+    check_user_rate_limit(
+        &s,
+        "directory",
+        &u.user_id,
+        MAX_DIRECTORY_SEARCHES_PER_MINUTE,
+        1,
+        "too_many_directory_searches",
+    )
+    .await?;
     let pattern = like_pattern(&q.to_lowercase());
     let rows: Vec<(String, String)> = sqlx::query_as(
         "SELECT name, email FROM ( \
@@ -238,6 +253,7 @@ mod tests {
             relay: None,
             registry: tokio::sync::RwLock::new(crate::integration_apps::default_registry()),
             html_bodies: html_body::HtmlBodyStore::new(),
+            heartbeat: crate::heartbeat::HeartbeatState::new(),
             mail_watch: crate::notify::MailWatch::from_limits(),
             config: Config {
                 env: "test".into(),
@@ -255,6 +271,7 @@ mod tests {
                 stalwart_admin_password: String::new(),
                 heartbeat_mailbox_user: String::new(),
                 heartbeat_mailbox_password: String::new(),
+                heartbeat_token: String::new(),
                 temp_inbox_domain: "example.test".into(),
                 temp_inbox_default_expiry_hours: 1,
                 temp_inbox_mail_user: String::new(),
@@ -603,5 +620,42 @@ mod tests {
             .await
             .unwrap_err();
         assert_eq!(e.0, StatusCode::NOT_FOUND);
+    }
+
+    #[tokio::test]
+    async fn directory_searches_are_rate_limited_per_user() {
+        let s = test_state().await;
+        // Fill Alice's per-minute directory budget.
+        let subject = iris_auth::hash_token("directory-user:alice");
+        for _ in 0..MAX_DIRECTORY_SEARCHES_PER_MINUTE {
+            sqlx::query(
+                "INSERT INTO rate_limit_events (id,subject_hash,action,occurred_at,outcome) \
+                 VALUES (?,?,'directory',?,'allowed')",
+            )
+            .bind(uuid::Uuid::new_v4().to_string())
+            .bind(&subject)
+            .bind(iris_auth::now())
+            .execute(&s.pool)
+            .await
+            .unwrap();
+        }
+        let search = |who: &str, q: Option<&str>| {
+            directory(
+                State(s.clone()),
+                Extension(user(who)),
+                Query(ListQuery {
+                    q: q.map(str::to_string),
+                    limit: None,
+                }),
+            )
+        };
+        let e = search("alice", Some("example")).await.unwrap_err();
+        assert_eq!(e.0, StatusCode::TOO_MANY_REQUESTS);
+        assert_eq!(e.1, "too_many_directory_searches");
+        // Bob has his own budget, and an empty term reads nothing
+        // so it is not charged even for a capped user.
+        assert!(search("bob", Some("example")).await.is_ok());
+        assert!(search("alice", None).await.is_ok());
+        assert_eq!(MAX_DIRECTORY_SEARCHES_PER_MINUTE, 60);
     }
 }

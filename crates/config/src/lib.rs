@@ -76,6 +76,12 @@ pub struct Config {
     /// browser.
     pub heartbeat_mailbox_user: String,
     pub heartbeat_mailbox_password: String,
+    /// Shared secret that authorizes the heartbeat mail roundtrip.
+    /// Read from `IRIS_HEARTBEAT_TOKEN` (trimmed). The monitor sends
+    /// it in the `x-heartbeat-token` header; while this is empty the
+    /// roundtrip never runs, so a public probe cannot make IRIS send
+    /// mail. Never shipped to the browser.
+    pub heartbeat_token: String,
     pub temp_inbox_domain: String,
     pub temp_inbox_default_expiry_hours: u32,
     /// Catch-all sink mailbox for the temp domain (not an admin account).
@@ -178,6 +184,9 @@ impl Config {
                 .map(|v| v.trim().to_owned())
                 .unwrap_or_default(),
             heartbeat_mailbox_password: std::env::var("IRIS_HEARTBEAT_MAILBOX_PASSWORD")
+                .unwrap_or_default(),
+            heartbeat_token: std::env::var("IRIS_HEARTBEAT_TOKEN")
+                .map(|v| v.trim().to_owned())
                 .unwrap_or_default(),
             temp_inbox_domain: std::env::var("TEMP_INBOX_DOMAIN")
                 .unwrap_or_else(|_| "inbox.example.com".to_string()),

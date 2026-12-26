@@ -272,7 +272,7 @@ pub(crate) async fn cancel_job(
     Extension(u): Extension<CurrentUser>,
     Path((mailbox_id, job_id)): Path<(String, String)>,
 ) -> ApiResult {
-    owned_mailbox(&s, &u, &mailbox_id).await?;
+    crate::owned_mailbox_write(&s, &u, &mailbox_id).await?;
     let job = owned_job(&s, &u, &mailbox_id, &job_id).await?;
     if !import_db::request_cancel(&s.pool, &job.id).await? {
         return Err(ApiError(StatusCode::CONFLICT, "import_not_running"));
@@ -1105,6 +1105,7 @@ mod tests {
             relay: None,
             registry: tokio::sync::RwLock::new(crate::integration_apps::default_registry()),
             html_bodies: crate::html_body::HtmlBodyStore::new(),
+            heartbeat: crate::heartbeat::HeartbeatState::new(),
             mail_watch: crate::notify::MailWatch::from_limits(),
             config: Config {
                 env: "test".into(),
@@ -1121,6 +1122,7 @@ mod tests {
                 stalwart_admin_password: String::new(),
                 heartbeat_mailbox_user: String::new(),
                 heartbeat_mailbox_password: String::new(),
+                heartbeat_token: String::new(),
                 temp_inbox_domain: "example.test".into(),
                 temp_inbox_default_expiry_hours: 1,
                 temp_inbox_mail_user: String::new(),
@@ -1977,7 +1979,7 @@ mod tests {
         .await
         .unwrap();
         sqlx::query(
-            "INSERT INTO mailbox_access (mailbox_id,user_id,access_role,created_at)              VALUES ('mb-shared','u1','member','2026-01-01T00:00:00Z')",
+            "INSERT INTO mailbox_access (mailbox_id,user_id,access_role,created_at)              VALUES ('mb-shared','u1','editor','2026-01-01T00:00:00Z')",
         )
         .execute(&state.pool)
         .await

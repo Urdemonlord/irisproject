@@ -5,7 +5,8 @@
 //! Only the list of label names is kept in SQLite (`mailbox_labels`), so a
 //! label with no messages still exists.
 use crate::{
-    apply, mailbox_creds, owned_account, valid_message_id, ApiError, ApiResult, CurrentUser, S,
+    apply, mailbox_creds, owned_account, owned_account_write, valid_message_id, ApiError,
+    ApiResult, CurrentUser, S,
 };
 use axum::{
     extract::{Path, State},
@@ -83,9 +84,11 @@ pub(crate) async fn create_label(
     Path(mailbox_id): Path<String>,
     Json(b): Json<LabelBody>,
 ) -> ApiResult {
-    // The name is cleaned inside the orchestrator, after the
-    // ownership snapshot, so a bad name on someone else's mailbox
-    // answers 404, as the handler did before.
+    // Write gate first: a viewer on a shared mailbox gets 403,
+    // a nonmember 404. The name is cleaned inside the
+    // orchestrator, after the ownership snapshot, so a bad name
+    // on someone else's mailbox answers 404, as before.
+    owned_account_write(&s, &u, &mailbox_id).await?;
     let name = apply::create_label(&s, &u, &mailbox_id, &b.name).await?;
     Ok((
         StatusCode::CREATED,
@@ -103,6 +106,7 @@ pub(crate) async fn delete_label(
 ) -> ApiResult {
     // The name is cleaned inside the orchestrator, after the
     // ownership snapshot: see create_label above.
+    owned_account_write(&s, &u, &mailbox_id).await?;
     apply::delete_label(&s, &u, &mailbox_id, &name).await?;
     Ok(StatusCode::NO_CONTENT.into_response())
 }
@@ -120,7 +124,7 @@ pub(crate) async fn set_star(
     Path((mailbox_id, id)): Path<(String, String)>,
     Json(b): Json<StarBody>,
 ) -> ApiResult {
-    let account = owned_account(&s, &u, &mailbox_id).await?;
+    let account = owned_account_write(&s, &u, &mailbox_id).await?;
     let creds = mailbox_creds(&u, &mailbox_id)?;
     message_id(&id)?;
     s.jmap
@@ -148,7 +152,7 @@ pub(crate) async fn set_message_label(
     Path((mailbox_id, id)): Path<(String, String)>,
     Json(b): Json<MessageLabelBody>,
 ) -> ApiResult {
-    let account = owned_account(&s, &u, &mailbox_id).await?;
+    let account = owned_account_write(&s, &u, &mailbox_id).await?;
     let creds = mailbox_creds(&u, &mailbox_id)?;
     message_id(&id)?;
     let name = clean_label(&b.label)?;
@@ -180,7 +184,7 @@ pub(crate) async fn create_folder(
     Path(mailbox_id): Path<String>,
     Json(b): Json<FolderBody>,
 ) -> ApiResult {
-    let account = owned_account(&s, &u, &mailbox_id).await?;
+    let account = owned_account_write(&s, &u, &mailbox_id).await?;
     let creds = mailbox_creds(&u, &mailbox_id)?;
     let name = clean_folder_name(&b.name)?;
     let folders = s.jmap.folders(&creds.user, &creds.pass, &account).await?;
@@ -207,7 +211,7 @@ pub(crate) async fn rename_folder(
     Path((mailbox_id, folder_id)): Path<(String, String)>,
     Json(b): Json<FolderBody>,
 ) -> ApiResult {
-    let account = owned_account(&s, &u, &mailbox_id).await?;
+    let account = owned_account_write(&s, &u, &mailbox_id).await?;
     let creds = mailbox_creds(&u, &mailbox_id)?;
     message_id(&folder_id)?;
     let name = clean_folder_name(&b.name)?;
@@ -238,7 +242,7 @@ pub(crate) async fn delete_folder(
     Extension(u): Extension<CurrentUser>,
     Path((mailbox_id, folder_id)): Path<(String, String)>,
 ) -> ApiResult {
-    let account = owned_account(&s, &u, &mailbox_id).await?;
+    let account = owned_account_write(&s, &u, &mailbox_id).await?;
     let creds = mailbox_creds(&u, &mailbox_id)?;
     // Held across the in-use check and the delete: a filter created
     // between them would otherwise keep moving mail into a folder that

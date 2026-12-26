@@ -539,12 +539,12 @@ pub(crate) struct OwnerResetBody {
     /// the two is required: step-up auth, so a stolen owner
     /// session alone cannot strip another person's factor.
     #[serde(default)]
-    password: Option<String>,
+    pub(crate) password: Option<String>,
     /// A current code from the owner's own authenticator (or one
     /// of the owner's recovery codes), when the owner has TOTP
     /// active. Accepted instead of the password.
     #[serde(default)]
-    code: Option<String>,
+    pub(crate) code: Option<String>,
 }
 
 /// Step-up check for owner reset: the owner's password, or a
@@ -554,7 +554,7 @@ pub(crate) struct OwnerResetBody {
 /// transaction when the step-up was a recovery code, so a reset
 /// that then fails (missing or already-reset target) does not
 /// burn the owner's code.
-async fn verify_step_up(
+pub(crate) async fn verify_step_up(
     s: &AppState,
     u: &CurrentUser,
     body: &OwnerResetBody,
@@ -835,6 +835,7 @@ mod tests {
             relay: None,
             registry: tokio::sync::RwLock::new(crate::integration_apps::default_registry()),
             html_bodies: crate::html_body::HtmlBodyStore::new(),
+            heartbeat: crate::heartbeat::HeartbeatState::new(),
             mail_watch: crate::notify::MailWatch::from_limits(),
             config: iris_config::Config {
                 env: "test".into(),
@@ -851,6 +852,7 @@ mod tests {
                 stalwart_admin_password: String::new(),
                 heartbeat_mailbox_user: String::new(),
                 heartbeat_mailbox_password: String::new(),
+                heartbeat_token: String::new(),
                 temp_inbox_domain: "example.test".into(),
                 temp_inbox_default_expiry_hours: 1,
                 temp_inbox_mail_user: String::new(),

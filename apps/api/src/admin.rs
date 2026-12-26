@@ -458,6 +458,16 @@ pub(crate) async fn revoke_user_sessions(
     Path(id): Path<String>,
 ) -> ApiResult {
     require_admin(&u)?;
+    // L7: a legacy admin must not sign out the owner or a peer
+    // admin. An owner may sign out an admin, never another owner.
+    // Self-revoke stays allowed.
+    if id != u.user_id {
+        if let Some((_, _, role)) = admin_db::load_user_status(&s.pool, &id).await? {
+            if role == "owner" || (role == "admin" && !u.is_owner()) {
+                return Err(ApiError(StatusCode::FORBIDDEN, "forbidden"));
+            }
+        }
+    }
     let revoked = crate::apply::revoke_user_sessions(&s, &u, &id).await?;
     Ok(Json(json!({ "id": id, "revoked": revoked })).into_response())
 }
@@ -716,6 +726,7 @@ mod tests {
             relay: None,
             registry: tokio::sync::RwLock::new(crate::integration_apps::default_registry()),
             html_bodies: crate::html_body::HtmlBodyStore::new(),
+            heartbeat: crate::heartbeat::HeartbeatState::new(),
             mail_watch: crate::notify::MailWatch::from_limits(),
             config: Config {
                 env: "test".into(),
@@ -732,6 +743,7 @@ mod tests {
                 stalwart_admin_password: String::new(),
                 heartbeat_mailbox_user: String::new(),
                 heartbeat_mailbox_password: String::new(),
+                heartbeat_token: String::new(),
                 temp_inbox_domain: "example.test".into(),
                 temp_inbox_default_expiry_hours: 1,
                 temp_inbox_mail_user: String::new(),
@@ -1113,6 +1125,55 @@ mod tests {
         .await
         .expect_err("unknown user must be 404");
         assert_eq!(err.0, StatusCode::NOT_FOUND);
+    }
+
+    #[tokio::test]
+    async fn revoke_sessions_peer_admin_rule_binds_admins_not_owners() {
+        let s = test_state(vec!["admin@example.test".into()]).await;
+        seed(&s).await;
+        let now = auth::now();
+        for (id, email, role) in [
+            ("u-peer", "peer@example.test", "admin"),
+            ("u-owner", "owner@example.test", "owner"),
+        ] {
+            sqlx::query("INSERT INTO app_users (id,email,display_name,created_at,updated_at,role,status) VALUES (?,?,?,?,?,?,'active')")
+                .bind(id).bind(email).bind(email).bind(&now).bind(&now).bind(role)
+                .execute(&s.pool).await.unwrap();
+        }
+        let mut owner = admin();
+        owner.user_id = "u-owner".into();
+        owner.email = "owner@example.test".into();
+        owner.role = "owner".into();
+        // A legacy admin cannot revoke a peer admin or the owner.
+        for target in ["u-peer", "u-owner"] {
+            let err =
+                revoke_user_sessions(State(s.clone()), Extension(admin()), Path(target.into()))
+                    .await
+                    .expect_err("admin must not revoke peer admin or owner");
+            assert_eq!(err.0, StatusCode::FORBIDDEN);
+        }
+        // The owner can revoke an admin.
+        revoke_user_sessions(
+            State(s.clone()),
+            Extension(owner.clone()),
+            Path("u-peer".into()),
+        )
+        .await
+        .expect("owner may revoke an admin");
+        // Nobody revokes another owner; self-revoke stays allowed.
+        let mut other_owner = owner.clone();
+        other_owner.user_id = "u-owner-2".into();
+        let err = revoke_user_sessions(
+            State(s.clone()),
+            Extension(other_owner),
+            Path("u-owner".into()),
+        )
+        .await
+        .expect_err("owner target stays protected");
+        assert_eq!(err.0, StatusCode::FORBIDDEN);
+        revoke_user_sessions(State(s.clone()), Extension(admin()), Path("u-admin".into()))
+            .await
+            .expect("self-revoke stays allowed");
     }
 
     #[tokio::test]

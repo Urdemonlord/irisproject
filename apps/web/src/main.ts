@@ -2548,6 +2548,8 @@ type LinkedMailbox = {
   unlocked: boolean
   kind?: string
   display_name?: string
+  /** Caller's role on this mailbox: viewer, editor, or owner. */
+  access_role?: string
 }
 
 /** Signed-in account, kept while switching folders so each switch skips two requests. `is_admin` only decides whether the Admin nav link shows; the server gates the admin endpoints. `boxes` is every mailbox linked to this login, primary first; `mb` is the active one. */
@@ -3877,7 +3879,7 @@ async function manageMailboxes() {
                 : 'Locked'
         const label =
           isShared && b.display_name
-            ? `${b.display_name} <${b.email_address}>`
+            ? `${b.display_name} <${b.email_address}>${b.access_role ? ` (${b.access_role})` : ''}`
             : b.email_address
         const row = h(
           'div',
@@ -8749,6 +8751,14 @@ const bookingErrors: Record<string, string> = {
   not_found: 'That booking page no longer exists. Reload and try again.',
   forbidden: 'You do not have access to that booking page.',
   too_many_attempts: 'Too many attempts. Wait a bit and try again.',
+  booking_page_daily_limit:
+    'This page has reached its booking limit for today. Try again tomorrow.',
+  booking_guest_daily_limit:
+    'That email address has reached its booking limit for today. Try again tomorrow.',
+  booking_global_daily_limit:
+    'Bookings are paused for today. Try again tomorrow.',
+  booking_page_limit:
+    'You have reached the booking page limit. Delete a page first.',
   turnstile_failed: errorText.turnstile_failed,
   turnstile_unavailable: errorText.turnstile_unavailable,
   mail_server_unavailable: errorText.mail_server_unavailable,
@@ -9355,6 +9365,76 @@ async function renderBook(slug: string) {
   const card = h('section', { className: 'auth-card book-card' }, skeleton(3))
   simplePage('auth-main book-main', card)
 
+  // Guest cancel stands alone: the token is the whole credential
+  // and cancelling needs no availability scan, so the section
+  // renders even when the page is disabled or slots fail to load.
+  // `refreshSlots` is wired up only on the loaded view.
+  let refreshSlots: (() => Promise<void>) | null = null
+  const makeCancelSection = () => {
+    const cancelTokenInput = h('input', {
+      id: 'book-cancel-token',
+      type: 'text',
+      className: 'cal-input',
+      autocomplete: 'off',
+      spellcheck: false,
+      placeholder: 'Cancel token from your confirmation',
+    }) as HTMLInputElement
+    const cancelStatus = h('p', {
+      className: 'muted book-cancel-status',
+      role: 'status',
+    })
+    const cancelButton = h(
+      'button',
+      { type: 'button', className: 'btn btn-secondary' },
+      h('span', { className: 'btn-label' }, 'Cancel my booking'),
+    ) as HTMLButtonElement
+    cancelButton.onclick = async () => {
+      const token = cancelTokenInput.value.trim()
+      if (!token) {
+        cancelStatus.textContent = 'Enter the cancel token first.'
+        return
+      }
+      const restore = busy(cancelButton, 'Cancelling…')
+      try {
+        await api(`/api/v1/book/${encodeURIComponent(slug)}/cancel`, {
+          method: 'POST',
+          body: JSON.stringify({ token }),
+        })
+      } catch (err) {
+        cancelStatus.textContent =
+          (err as HttpError).status === 404
+            ? 'That cancel token does not match a booking on this page.'
+            : bookingError(err)
+        restore()
+        return
+      }
+      cancelTokenInput.value = ''
+      cancelStatus.textContent = 'Your booking is cancelled.'
+      restore()
+      // Refreshing the slot list is best effort: its failure
+      // (page just disabled, network) must not replace the
+      // cancellation success with an error.
+      try {
+        await refreshSlots?.()
+      } catch {
+        // Keep the success message; slots refresh on reload.
+      }
+    }
+    return h(
+      'div',
+      { className: 'book-cancel' },
+      h('h3', {}, 'Already booked?'),
+      h(
+        'div',
+        { className: 'field' },
+        h('label', { htmlFor: 'book-cancel-token' }, 'Cancel token'),
+        cancelTokenInput,
+      ),
+      cancelButton,
+      cancelStatus,
+    )
+  }
+
   let page: PublicBookingPage
   let slots: string[] = []
   try {
@@ -9380,12 +9460,14 @@ async function renderBook(slug: string) {
               onclick: () => void renderBook(slug),
             }),
           ]),
+      makeCancelSection(),
     )
     return
   }
+  const ownerLabel = page.owner_name || 'the host'
   setPage({
     title: `${page.title} · Book`,
-    description: `Book ${page.duration_minutes} minutes with ${page.owner_name}.`,
+    description: `Book ${page.duration_minutes} minutes with ${ownerLabel}.`,
     path: `/#/book/${slug}`,
     noindex: true,
   })
@@ -9474,7 +9556,7 @@ async function renderBook(slug: string) {
 
   const drawSummary = () => {
     summary.textContent = selectedSlot
-      ? `${formatBookingWhen(selectedSlot, null, zone)} (${zone}) · ${page.duration_minutes} minutes with ${page.owner_name}`
+      ? `${formatBookingWhen(selectedSlot, null, zone)} (${zone}) · ${page.duration_minutes} minutes with ${ownerLabel}`
       : ''
   }
   function drawDays() {
@@ -9556,7 +9638,7 @@ async function renderBook(slug: string) {
     const restore = busy(submit, 'Booking…')
     try {
       const r = await api<{
-        booking: { start_utc: string; end_utc: string }
+        booking: { start_utc: string; end_utc: string; cancel_token: string }
         confirmation_sent: boolean
       }>(`/api/v1/book/${encodeURIComponent(slug)}`, {
         method: 'POST',
@@ -9569,11 +9651,43 @@ async function renderBook(slug: string) {
         }),
       })
       turnstile?.reset()
+      const cancelNow = h(
+        'button',
+        { type: 'button', className: 'btn btn-secondary' },
+        h('span', { className: 'btn-label' }, 'Cancel this booking'),
+      ) as HTMLButtonElement
+      // The booking form and its status element are replaced by
+      // this confirmation view, so cancellation errors need a
+      // status element that lives here.
+      const cancelError = h('div', { className: 'form-error', role: 'alert' })
+      cancelNow.onclick = async () => {
+        cancelError.replaceChildren()
+        const restoreCancel = busy(cancelNow, 'Cancelling…')
+        try {
+          await api(`/api/v1/book/${encodeURIComponent(slug)}/cancel`, {
+            method: 'POST',
+            body: JSON.stringify({ token: r.booking.cancel_token }),
+          })
+          card.replaceChildren(
+            emptyState(
+              'check',
+              'Booking cancelled',
+              `${page.title} with ${ownerLabel}`,
+            ),
+          )
+        } catch (err) {
+          restoreCancel()
+          cancelError.replaceChildren(
+            icon('alert'),
+            h('span', {}, bookingError(err)),
+          )
+        }
+      }
       card.replaceChildren(
         emptyState(
           'check',
           'You’re booked',
-          `${page.title} with ${page.owner_name}`,
+          `${page.title} with ${ownerLabel}`,
         ),
         h(
           'p',
@@ -9587,6 +9701,14 @@ async function renderBook(slug: string) {
             ? `A confirmation email is on its way to ${email.value.trim()}.`
             : 'No confirmation email was sent. Note the time above.',
         ),
+        h(
+          'p',
+          { className: 'muted book-success-note' },
+          'Save your cancel token. It is shown once here and in the confirmation email:',
+        ),
+        h('p', { className: 'book-cancel-token' }, r.booking.cancel_token),
+        cancelNow,
+        cancelError,
       )
       window.scrollTo(0, 0)
     } catch (err) {
@@ -9620,8 +9742,19 @@ async function renderBook(slug: string) {
     }
   }
 
+  refreshSlots = async () => {
+    const r = await api<{ page: PublicBookingPage; slots: string[] }>(
+      `/api/v1/book/${encodeURIComponent(slug)}`,
+    )
+    slots = r.slots ?? []
+    drawDays()
+  }
+  const cancelSection = makeCancelSection()
+
   card.replaceChildren(
-    h('p', { className: 'book-owner' }, page.owner_name),
+    ...(page.owner_name
+      ? [h('p', { className: 'book-owner' }, page.owner_name)]
+      : []),
     h('h1', { className: 'book-title' }, page.title),
     h(
       'p',
@@ -9636,6 +9769,7 @@ async function renderBook(slug: string) {
     ),
     daysWrap,
     form,
+    cancelSection,
   )
   drawDays()
 }
@@ -10979,21 +11113,35 @@ async function renderAdmin() {
             r.invite_expires_at,
           )
         } else {
-          if (
-            !(await confirmDialog(
-              `Reset password for ${u.email}?`,
-              'A one-hour reset link is created. Their current password keeps working until they use it.',
-              'Create reset link',
-            ))
-          )
-            return
-          const r = await api<{
-            reset_token: string
-            reset_expires_at: string
-          }>(
-            `/api/v1/company/people/${encodeURIComponent(u.id)}/password-reset`,
-            { method: 'POST' },
-          )
+          let issued: { reset_token: string; reset_expires_at: string } | null =
+            null
+          const confirmed = await promptDialog({
+            title: `Reset password for ${u.email}?`,
+            label: 'Your password',
+            type: 'password',
+            confirm: 'Create reset link',
+            hint: 'A one-hour reset link is created. Their current password keeps working until they use it.',
+            submit: async (password) => {
+              if (!password) return 'Enter your password.'
+              try {
+                issued = await api<{
+                  reset_token: string
+                  reset_expires_at: string
+                }>(
+                  `/api/v1/company/people/${encodeURIComponent(u.id)}/password-reset`,
+                  {
+                    method: 'POST',
+                    body: JSON.stringify({ password }),
+                  },
+                )
+                return null
+              } catch (err) {
+                return adminError(err)
+              }
+            },
+          })
+          if (!confirmed || !issued) return
+          const r = issued as { reset_token: string; reset_expires_at: string }
           showLink(
             `Password reset link for ${u.email}.`,
             resetLink(r.reset_token),
@@ -11121,18 +11269,25 @@ async function renderAdmin() {
               btn('btn btn-ghost btn-sm', 'Quota', undefined, {
                 onclick: () => void editQuota(u),
               }),
-              btn('btn btn-ghost btn-sm', 'Revoke sessions', undefined, {
-                onclick: () =>
-                  void adminAction(
-                    [
-                      `Revoke sessions for ${u.email}?`,
-                      'The account is signed out everywhere at once.',
-                      'Revoke sessions',
-                    ],
-                    `/api/v1/admin/users/${u.id}/revoke-sessions`,
-                    `Sessions revoked for ${u.email}`,
-                  ),
-              }),
+              // Nobody revokes an owner's sessions; a non-owner
+              // admin cannot revoke a peer admin's either. Hide
+              // the action the server would refuse.
+              ...(u.role === 'owner' || (!isOwner && u.role === 'admin')
+                ? []
+                : [
+                    btn('btn btn-ghost btn-sm', 'Revoke sessions', undefined, {
+                      onclick: () =>
+                        void adminAction(
+                          [
+                            `Revoke sessions for ${u.email}?`,
+                            'The account is signed out everywhere at once.',
+                            'Revoke sessions',
+                          ],
+                          `/api/v1/admin/users/${u.id}/revoke-sessions`,
+                          `Sessions revoked for ${u.email}`,
+                        ),
+                    }),
+                  ]),
             )
       const roleCell = isOwner
         ? (() => {
@@ -12002,6 +12157,19 @@ async function renderAdmin() {
           ),
         ),
       ) as HTMLSelectElement
+      // Grant role: viewer reads only, editor changes mail,
+      // owner also manages booking pages and grants. Editor is
+      // the default, matching the old member default.
+      const rolePick = h(
+        'select',
+        {
+          className: 'org-select',
+          'aria-label': `Role in ${mb.email_address}`,
+        },
+        ...['viewer', 'editor', 'owner'].map((role) =>
+          h('option', { value: role, selected: role === 'editor' }, role),
+        ),
+      ) as HTMLSelectElement
       const addBtn = btn('btn btn-secondary btn-sm', 'Add member', undefined, {
         disabled: candidates.length === 0,
         onclick: async () => {
@@ -12010,7 +12178,10 @@ async function renderAdmin() {
               `/api/v1/company/shared-mailboxes/${encodeURIComponent(mb.id)}/members`,
               {
                 method: 'POST',
-                body: JSON.stringify({ user_id: pick.value }),
+                body: JSON.stringify({
+                  user_id: pick.value,
+                  access_role: rolePick.value,
+                }),
               },
             )
             toast('Member added.')
@@ -12024,23 +12195,36 @@ async function renderAdmin() {
         'span',
         { className: 'admin-actions' },
         ...(mb.members.length
-          ? mb.members.flatMap((m) => [
-              h(
-                'span',
-                {},
-                `${m.display_name} <${m.email}> (${m.access_role})`,
-              ),
-              btn('btn btn-ghost btn-sm', 'Remove', undefined, {
+          ? mb.members.flatMap((m) => {
+              const roleSelect = h(
+                'select',
+                {
+                  className: 'org-select',
+                  'aria-label': `Role of ${m.email} in ${mb.email_address}`,
+                },
+                ...['viewer', 'editor', 'owner'].map((role) =>
+                  h(
+                    'option',
+                    { value: role, selected: role === m.access_role },
+                    role,
+                  ),
+                ),
+              ) as HTMLSelectElement
+              const removeBtn = btn('btn btn-ghost btn-sm', 'Remove', undefined, {
                 onclick: async () => {
-                  if (
-                    !(await confirmDialog(
-                      `Remove ${m.email} from ${mb.email_address}?`,
-                      'They lose access to this shared mailbox right away. Their own mailbox is untouched.',
-                      'Remove member',
-                    ))
-                  )
-                    return
+                  // Serialize with role changes for this member: a
+                  // delayed role POST landing after removal would
+                  // recreate the grant.
+                  setMemberBusy(true)
                   try {
+                    if (
+                      !(await confirmDialog(
+                        `Remove ${m.email} from ${mb.email_address}?`,
+                        'They lose access to this shared mailbox right away. Their own mailbox is untouched.',
+                        'Remove member',
+                      ))
+                    )
+                      return
                     await api(
                       `/api/v1/company/shared-mailboxes/${encodeURIComponent(mb.id)}/members/${encodeURIComponent(m.user_id)}`,
                       { method: 'DELETE' },
@@ -12049,10 +12233,47 @@ async function renderAdmin() {
                     void renderAdmin()
                   } catch (err) {
                     toast(adminError(err))
+                  } finally {
+                    setMemberBusy(false)
                   }
                 },
-              }),
-            ])
+              }) as HTMLButtonElement
+              function setMemberBusy(busyNow: boolean) {
+                roleSelect.disabled = busyNow
+                removeBtn.disabled = busyNow
+              }
+              roleSelect.onchange = async () => {
+                setMemberBusy(true)
+                try {
+                  await api(
+                    `/api/v1/company/shared-mailboxes/${encodeURIComponent(mb.id)}/members`,
+                    {
+                      method: 'POST',
+                      body: JSON.stringify({
+                        user_id: m.user_id,
+                        access_role: roleSelect.value,
+                      }),
+                    },
+                  )
+                  toast('Role updated.')
+                  void renderAdmin()
+                } catch (err) {
+                  toast(adminError(err))
+                  void renderAdmin()
+                } finally {
+                  setMemberBusy(false)
+                }
+              }
+              return [
+                h(
+                  'span',
+                  {},
+                  `${m.display_name} <${m.email}> (${m.access_role})`,
+                ),
+                roleSelect,
+                removeBtn,
+              ]
+            })
           : [h('span', { className: 'muted' }, 'No members yet.')]),
       )
       const editBtn = btn('btn btn-ghost btn-sm', 'Name & quota', undefined, {
@@ -12104,7 +12325,14 @@ async function renderAdmin() {
         `${mb.display_name} <${mb.email_address}>`,
         fmtBytes(mb.quota_bytes),
         memberCell,
-        h('span', { className: 'admin-actions' }, pick, addBtn, editBtn),
+        h(
+          'span',
+          { className: 'admin-actions' },
+          pick,
+          rolePick,
+          addBtn,
+          editBtn,
+        ),
       ]
     })
 

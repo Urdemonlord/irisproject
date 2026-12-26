@@ -30,20 +30,36 @@
 //! connections and buffered bodies. The client never uses an
 //! environment proxy: a proxy would resolve and connect on
 //! our behalf and silently bypass the address pinning.
+//!
+//! Fairness bounds: fetches are rate limited per user and at most
+//! two run concurrently per user (extra images queue inside the
+//! deadline), so one reader cannot occupy the whole fetch pool or
+//! use the proxy as an unbounded fetch service. The separate
+//! mail-content origin has no session, so its frame uses the
+//! grant-bound route under the message instead: the grant (see
+//! `html_body`) binds the exact image URLs of one claimed body to
+//! the minting user, and that user pays the same rate and
+//! concurrency budget. Without a live grant the route is a 404,
+//! never a public proxy.
 
-use crate::{ApiError, ApiResult, CurrentUser};
+use crate::{
+    check_user_rate_limit, valid_message_id, ApiError, ApiResult, AppState, CurrentUser, S,
+};
 use axum::{
-    extract::Query,
+    extract::{Path, Query, State},
     http::{header, StatusCode},
     response::IntoResponse,
     Extension, Json,
 };
+use iris_config::limits::{MAX_IMG_PROXY_CONCURRENT_PER_USER, MAX_IMG_PROXY_FETCHES_PER_MINUTE};
 use iris_mail::imap::{is_public_ip, resolve_public, validate_host};
 use serde::Deserialize;
 use serde_json::json;
+use std::collections::HashMap;
 use std::net::{IpAddr, SocketAddr};
+use std::sync::{Arc, Mutex, OnceLock};
 use std::time::Duration;
-use tokio::sync::Semaphore;
+use tokio::sync::{OwnedSemaphorePermit, Semaphore};
 
 const MAX_IMAGE_BYTES: usize = 5 * 1024 * 1024;
 const MAX_REDIRECTS: usize = 3;
@@ -59,6 +75,33 @@ const TOTAL_DEADLINE: Duration = Duration::from_secs(15);
 /// so this also bounds proxy body memory at about 40 MiB.
 const MAX_CONCURRENT_FETCHES: usize = 8;
 static FETCH_SEMAPHORE: Semaphore = Semaphore::const_new(MAX_CONCURRENT_FETCHES);
+/// Per-user fetch semaphores, created on first use. Entries are
+/// kept for the process lifetime: one small semaphore per user id
+/// that ever loaded a remote image, bounded by the user count.
+/// Removing an entry while another request holds a clone would
+/// split one user across two semaphores and break the cap, so
+/// entries are never removed.
+static USER_SEMAPHORES: OnceLock<Mutex<HashMap<String, Arc<Semaphore>>>> = OnceLock::new();
+
+fn user_semaphore(user_id: &str) -> Arc<Semaphore> {
+    let map = USER_SEMAPHORES.get_or_init(|| Mutex::new(HashMap::new()));
+    let mut guard = map.lock().expect("img proxy user semaphore lock");
+    guard
+        .entry(user_id.to_string())
+        .or_insert_with(|| Arc::new(Semaphore::new(MAX_IMG_PROXY_CONCURRENT_PER_USER)))
+        .clone()
+}
+
+/// Wait for one of this user's fetch slots. Queueing (instead of
+/// refusing) keeps a mail with many images loading: the browser
+/// asks for more than two at once, and the rest start as slots
+/// free, inside the total deadline.
+async fn acquire_user_permit(user_id: &str) -> Result<OwnedSemaphorePermit, ProxyError> {
+    user_semaphore(user_id)
+        .acquire_owned()
+        .await
+        .map_err(|_| ProxyError::Upstream)
+}
 /// Inert even if navigated to directly (an SVG must not run
 /// script on the app origin). Success and error responses
 /// both carry it; csp_headers in main.rs leaves this route's
@@ -80,6 +123,7 @@ enum ProxyError {
     NotImage,
     TooManyRedirects,
     Upstream,
+    RateLimited,
 }
 
 impl From<ProxyError> for ApiError {
@@ -93,6 +137,9 @@ impl From<ProxyError> for ApiError {
                 ApiError(StatusCode::BAD_GATEWAY, "image_too_many_redirects")
             }
             ProxyError::Upstream => ApiError(StatusCode::BAD_GATEWAY, "image_fetch_failed"),
+            ProxyError::RateLimited => {
+                ApiError(StatusCode::TOO_MANY_REQUESTS, "too_many_image_requests")
+            }
         }
     }
 }
@@ -197,12 +244,16 @@ fn push_capped(buf: &mut Vec<u8>, chunk: &[u8]) -> Result<(), ProxyError> {
     Ok(())
 }
 
-/// Fetch under the total deadline and the concurrency cap.
-/// The deadline covers waiting for a fetch slot too: a queue
-/// that never drains answers 502 in bounded time instead of
-/// piling up requests, each holding a buffered body.
-async fn fetch_image(raw: &str) -> Result<(String, Vec<u8>), ProxyError> {
+/// Fetch under the total deadline and both concurrency caps.
+/// The per-user slot is taken before the global slot, so a user
+/// queueing many images holds no global capacity while waiting,
+/// and at most two of their fetches compete for the global pool.
+/// The deadline covers waiting for both slots too: a queue that
+/// never drains answers 502 in bounded time instead of piling up
+/// requests, each holding a buffered body.
+async fn fetch_image(user_id: &str, raw: &str) -> Result<(String, Vec<u8>), ProxyError> {
     fetch_with_deadline(TOTAL_DEADLINE, async {
+        let _user_permit = acquire_user_permit(user_id).await?;
         let _permit = FETCH_SEMAPHORE
             .acquire()
             .await
@@ -210,6 +261,28 @@ async fn fetch_image(raw: &str) -> Result<(String, Vec<u8>), ProxyError> {
         fetch_image_inner(raw).await
     })
     .await
+}
+
+/// Charge one fetch to a user's per-minute budget. A refusal
+/// answers with the proxy error shape (sandbox headers included);
+/// a bookkeeping failure stays a 500.
+async fn charge_user(s: &AppState, user_id: &str) -> Result<(), axum::response::Response> {
+    match check_user_rate_limit(
+        s,
+        "img_proxy",
+        user_id,
+        MAX_IMG_PROXY_FETCHES_PER_MINUTE,
+        1,
+        "too_many_image_requests",
+    )
+    .await
+    {
+        Ok(()) => Ok(()),
+        Err(ApiError(StatusCode::TOO_MANY_REQUESTS, _)) => {
+            Err(proxy_error_response(ProxyError::RateLimited))
+        }
+        Err(e) => Err(e.into_response()),
+    }
 }
 
 /// Run one fetch future under a hard deadline. Dropping the
@@ -292,38 +365,113 @@ async fn fetch_image_inner(raw: &str) -> Result<(String, Vec<u8>), ProxyError> {
     }
 }
 
+/// Success answer shared by both proxy routes.
+fn proxy_success_response(content_type: String, bytes: Vec<u8>) -> axum::response::Response {
+    (
+        [
+            (header::CONTENT_TYPE, content_type),
+            // Private: a shared cache must not serve one
+            // reader's proxied image (and its tracking
+            // token) to another. Short max-age: the
+            // session or grant is only checked when the
+            // browser actually asks us, so a cached copy
+            // keeps displaying after sign-out or after
+            // remote images are switched off, for up to
+            // max-age. Five minutes bounds that window
+            // while still deduping repeat opens inside one
+            // reading session; no-store would refetch (and
+            // re-notify the sender's host) on every open.
+            (header::CACHE_CONTROL, "private, max-age=300".to_string()),
+            (header::X_CONTENT_TYPE_OPTIONS, "nosniff".to_string()),
+            (header::CONTENT_SECURITY_POLICY, CSP_SANDBOX.to_string()),
+        ],
+        bytes,
+    )
+        .into_response()
+}
+
+async fn proxy_fetch(user_id: &str, url: &str) -> axum::response::Response {
+    match fetch_image(user_id, url).await {
+        Ok((content_type, bytes)) => proxy_success_response(content_type, bytes),
+        Err(e) => proxy_error_response(e),
+    }
+}
+
 /// `GET /api/v1/img-proxy?u=<encoded https url>`. Registered on the
 /// protected router, so `require_session` has already authenticated
-/// the reader; the extension is taken to keep that contract visible
-/// at the handler, like the other protected handlers.
+/// the reader. The fetch is charged to that reader's per-minute
+/// budget and concurrency slots before any upstream request.
 pub(crate) async fn img_proxy(
-    Extension(_u): Extension<CurrentUser>,
+    State(s): S,
+    Extension(u): Extension<CurrentUser>,
     Query(q): Query<ImgProxyQuery>,
 ) -> ApiResult {
-    match fetch_image(&q.u).await {
-        Ok((content_type, bytes)) => Ok((
-            [
-                (header::CONTENT_TYPE, content_type),
-                // Private: a shared cache must not serve one
-                // reader's proxied image (and its tracking
-                // token) to another. Short max-age: the
-                // session is only checked when the browser
-                // actually asks us, so a cached copy keeps
-                // displaying after sign-out or after remote
-                // images are switched off, for up to max-age.
-                // Five minutes bounds that window while still
-                // deduping repeat opens inside one reading
-                // session; no-store would refetch (and
-                // re-notify the sender's host) on every open.
-                (header::CACHE_CONTROL, "private, max-age=300".to_string()),
-                (header::X_CONTENT_TYPE_OPTIONS, "nosniff".to_string()),
-                (header::CONTENT_SECURITY_POLICY, CSP_SANDBOX.to_string()),
-            ],
-            bytes,
-        )
-            .into_response()),
-        Err(e) => Ok(proxy_error_response(e)),
+    if let Err(response) = charge_user(&s, &u.user_id).await {
+        return Ok(response);
     }
+    Ok(proxy_fetch(&u.user_id, &q.u).await)
+}
+
+#[derive(Deserialize)]
+pub(crate) struct HtmlBodyImgProxyQuery {
+    #[serde(default)]
+    g: Option<String>,
+    u: String,
+}
+
+/// `GET .../messages/:message_id/html-body/img-proxy?g=<grant>&u=<url>`
+/// on the mail-content origin. No session reaches that origin, so
+/// the image grant is the whole credential: it was minted with one
+/// body, activated when that body was claimed, carries only that
+/// body's exact image URLs, expires minutes later, and each URL
+/// fetches a bounded number of times. Unknown, expired, or
+/// mismatched grants answer 404, indistinguishable from a missing
+/// route, and never fetch. A valid grant charges the minting
+/// user's rate and concurrency budget, the same as the session
+/// route, so the grant cannot be used as a public proxy either.
+pub(crate) async fn html_body_img_proxy(
+    State(s): S,
+    Path((mailbox_id, message_id)): Path<(String, String)>,
+    Query(q): Query<HtmlBodyImgProxyQuery>,
+) -> ApiResult {
+    let grant = q.g.as_deref().unwrap_or_default();
+    if grant.is_empty() || !valid_message_id(&message_id) {
+        return Ok(not_found_response());
+    }
+    let Some(user_id) = s
+        .html_bodies
+        .image_grant_user(grant, &mailbox_id, &message_id, &q.u)
+    else {
+        return Ok(not_found_response());
+    };
+    if let Err(response) = charge_user(&s, &user_id).await {
+        return Ok(response);
+    }
+    // Consume after charging: a rate-limited request must not burn
+    // one of the grant's bounded fetches. The consume rechecks the
+    // grant under its lock, so parallel requests cannot pass the
+    // per-URL cap together.
+    if !s
+        .html_bodies
+        .consume_image_grant(grant, &mailbox_id, &message_id, &q.u)
+    {
+        return Ok(proxy_error_response(ProxyError::RateLimited));
+    }
+    Ok(proxy_fetch(&user_id, &q.u).await)
+}
+
+/// 404 with the proxy error shape, for grant failures.
+fn not_found_response() -> axum::response::Response {
+    (
+        StatusCode::NOT_FOUND,
+        [
+            (header::CACHE_CONTROL, "no-store".to_string()),
+            (header::X_CONTENT_TYPE_OPTIONS, "nosniff".to_string()),
+            (header::CONTENT_SECURITY_POLICY, CSP_SANDBOX.to_string()),
+        ],
+        Json(json!({ "error": "not_found" })),
+    )
+        .into_response()
 }
 
 /// Error answer with the same inert headers as a success:
@@ -350,6 +498,9 @@ fn proxy_error_response(e: ProxyError) -> axum::response::Response {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::{html_body, Creds};
+    use iris_config::Config;
+    use iris_mail::JmapClient;
 
     #[test]
     fn only_https_on_443_without_credentials() {
@@ -494,5 +645,208 @@ mod tests {
         assert!(push_capped(&mut buf, b"ab").is_ok());
         assert_eq!(push_capped(&mut buf, b"c"), Err(ProxyError::TooLarge));
         assert_eq!(buf.len(), MAX_IMAGE_BYTES);
+    }
+
+    async fn test_state() -> Arc<AppState> {
+        let pool = iris_database::init_pool("sqlite::memory:").await.unwrap();
+        Arc::new(AppState {
+            pool,
+            organize_lock: tokio::sync::Mutex::new(()),
+            jmap: JmapClient::new("http://127.0.0.1:9".into()),
+            http: reqwest::Client::new(),
+            dns: crate::domains::default_resolver(),
+            relay: None,
+            registry: tokio::sync::RwLock::new(crate::integration_apps::default_registry()),
+            html_bodies: html_body::HtmlBodyStore::new(),
+            heartbeat: crate::heartbeat::HeartbeatState::new(),
+            mail_watch: crate::notify::MailWatch::from_limits(),
+            config: Config {
+                env: "test".into(),
+                admin_emails: Vec::new(),
+                host: "127.0.0.1".into(),
+                port: 8000,
+                database_url: "sqlite::memory:".into(),
+                session_secret: "test-secret".into(),
+                turnstile_secret_key: String::new(),
+                turnstile_hostnames: Vec::new(),
+                turnstile_siteverify_url: String::new(),
+                stalwart_api_url: "http://127.0.0.1:9".into(),
+                stalwart_management_url: "http://127.0.0.1:9".into(),
+                stalwart_admin_user: String::new(),
+                stalwart_admin_password: String::new(),
+                heartbeat_mailbox_user: String::new(),
+                heartbeat_mailbox_password: String::new(),
+                heartbeat_token: String::new(),
+                temp_inbox_domain: "example.test".into(),
+                temp_inbox_default_expiry_hours: 1,
+                temp_inbox_mail_user: String::new(),
+                temp_inbox_mail_password: String::new(),
+                send_local_domains: vec![],
+                send_external: false,
+                resend_api_key: String::new(),
+                brevo_api_key: String::new(),
+                integration_email_from: "no-reply@example.com".into(),
+                integration_email_enabled: false,
+                password_reset_service_token: String::new(),
+                password_reset_email_from: String::new(),
+                password_reset_email_to: String::new(),
+                password_reset_public_origin: String::new(),
+                resend_api_url: String::new(),
+                brevo_api_url: String::new(),
+                mail_content_origin: String::new(),
+            },
+        })
+    }
+
+    fn user(id: &str) -> CurrentUser {
+        CurrentUser {
+            user_id: id.to_string(),
+            email: format!("{id}@example.test"),
+            role: "member".into(),
+            creds: Creds {
+                user: id.to_string(),
+                pass: "secret".into(),
+            },
+            session_id: "sess-1".into(),
+            session_token: "tok-1".into(),
+            ip: "127.0.0.1".into(),
+            mailbox_creds: vec![],
+        }
+    }
+
+    async fn fill_img_budget(s: &Arc<AppState>, user_id: &str) {
+        let subject = iris_auth::hash_token(&format!("img_proxy-user:{user_id}"));
+        for _ in 0..MAX_IMG_PROXY_FETCHES_PER_MINUTE {
+            sqlx::query(
+                "INSERT INTO rate_limit_events (id,subject_hash,action,occurred_at,outcome) \
+                 VALUES (?,?,'img_proxy',?,'allowed')",
+            )
+            .bind(uuid::Uuid::new_v4().to_string())
+            .bind(&subject)
+            .bind(iris_auth::now())
+            .execute(&s.pool)
+            .await
+            .unwrap();
+        }
+    }
+
+    #[tokio::test]
+    async fn per_user_concurrency_is_capped_at_two() {
+        // Unique ids: the semaphore map is process-global.
+        let alice = format!("alice-{}", uuid::Uuid::new_v4());
+        let bob = format!("bob-{}", uuid::Uuid::new_v4());
+        let first = acquire_user_permit(&alice).await.unwrap();
+        let second = acquire_user_permit(&alice).await.unwrap();
+        // A third fetch for Alice queues instead of running, while
+        // Bob still gets his own slots: one reader cannot occupy
+        // the whole pool.
+        assert!(
+            tokio::time::timeout(Duration::from_millis(50), acquire_user_permit(&alice))
+                .await
+                .is_err(),
+            "third concurrent fetch for one user must wait"
+        );
+        let bob_permit = acquire_user_permit(&bob).await.unwrap();
+        drop(first);
+        let third = tokio::time::timeout(Duration::from_secs(1), acquire_user_permit(&alice))
+            .await
+            .expect("slot frees when a fetch finishes")
+            .unwrap();
+        drop((second, third, bob_permit));
+        assert_eq!(MAX_IMG_PROXY_CONCURRENT_PER_USER, 2);
+    }
+
+    #[tokio::test]
+    async fn img_proxy_is_rate_limited_per_user() {
+        let s = test_state().await;
+        fill_img_budget(&s, "alice").await;
+        let resp = img_proxy(
+            State(s.clone()),
+            Extension(user("alice")),
+            Query(ImgProxyQuery {
+                u: "https://cdn.example.com/a.png".into(),
+            }),
+        )
+        .await
+        .unwrap();
+        assert_eq!(resp.status(), StatusCode::TOO_MANY_REQUESTS);
+        assert_eq!(
+            resp.headers()[header::CONTENT_SECURITY_POLICY],
+            "default-src 'none'; sandbox"
+        );
+        // Bob has his own budget: his request reaches URL
+        // validation (http is refused) instead of the rate limit.
+        let resp = img_proxy(
+            State(s),
+            Extension(user("bob")),
+            Query(ImgProxyQuery {
+                u: "http://cdn.example.com/a.png".into(),
+            }),
+        )
+        .await
+        .unwrap();
+        assert_eq!(resp.status(), StatusCode::BAD_REQUEST);
+        assert_eq!(MAX_IMG_PROXY_FETCHES_PER_MINUTE, 120);
+    }
+
+    #[tokio::test]
+    async fn html_body_grant_route_is_not_a_public_proxy() {
+        let s = test_state().await;
+        // A private-IP image URL: a valid grant reaches the SSRF
+        // guard and is blocked there, without any network traffic.
+        let url = "https://127.0.0.1/a.png";
+        let token = s
+            .html_bodies
+            .mint(
+                "alice",
+                "mb1",
+                "msg1",
+                true,
+                false,
+                format!("<img src=\"{url}\">"),
+            )
+            .unwrap();
+        let (claimed, _, _) = s.html_bodies.claim(&token, "mb1", "msg1").unwrap();
+        let grant = claimed
+            .split("?g=")
+            .nth(1)
+            .unwrap()
+            .split('&')
+            .next()
+            .unwrap()
+            .to_string();
+        let call = |grant: Option<String>, url: &str| {
+            html_body_img_proxy(
+                State(s.clone()),
+                Path(("mb1".to_string(), "msg1".to_string())),
+                Query(HtmlBodyImgProxyQuery {
+                    g: grant,
+                    u: url.to_string(),
+                }),
+            )
+        };
+        // No grant, a wrong grant, and a URL outside the grant all
+        // answer 404 and fetch nothing.
+        for (grant, url) in [
+            (None, url),
+            (Some("wrong".to_string()), url),
+            (Some(grant.clone()), "https://127.0.0.1/other.png"),
+        ] {
+            let resp = call(grant, url).await.unwrap();
+            assert_eq!(resp.status(), StatusCode::NOT_FOUND);
+        }
+        // The minting user's rate budget applies to grant fetches,
+        // and a rate-limited request does not burn a grant fetch.
+        fill_img_budget(&s, "alice").await;
+        let resp = call(Some(grant.clone()), url).await.unwrap();
+        assert_eq!(resp.status(), StatusCode::TOO_MANY_REQUESTS);
+        sqlx::query("DELETE FROM rate_limit_events WHERE action='img_proxy'")
+            .execute(&s.pool)
+            .await
+            .unwrap();
+        // Now the valid grant reaches the fetch guard, which
+        // blocks the private address.
+        let resp = call(Some(grant), url).await.unwrap();
+        assert_eq!(resp.status(), StatusCode::FORBIDDEN);
     }
 }
