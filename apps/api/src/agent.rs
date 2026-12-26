@@ -28,8 +28,10 @@
 //! dedicated credential is destroyed on the mail server and
 //! `credential_destroyed_at` records the verified destroy; a
 //! dead key without that mark is retried by the next owner list,
-//! password set, disable, or agent call carrying the dead token
-//! (which unseals its own credential for self-destroy). Auth
+//! password set, disable, or agent call carrying the dead token.
+//! The credential itself is permission-narrowed (Replace mode,
+//! JMAP mail only, no send): see `agent_credential_permissions`.
+//! Auth
 //! order is fixed: parse,
 //! lookup by key_id, constant-time hash compare, status (a
 //! rotated key's grace window is honored, a manual revoke clears
@@ -450,6 +452,35 @@ async fn bindable_mailbox(
     Ok((email, creds))
 }
 
+/// Stalwart permissions the per-key app password carries, in
+/// `Replace` mode: exactly the JMAP mail methods the agent paths
+/// call, nothing else. No `emailSend`, no
+/// `jmapEmailSubmissionCreate`, no IMAP/POP3/DAV/Sieve, no
+/// account or admin permission, so even the raw credential
+/// cannot send mail or sign in anywhere but JMAP mail.
+/// `jmapEmailDestroy` is required because replacing a draft
+/// destroys the old draft in the same `Email/set`; the residual
+/// risk is that a leaked raw credential (obtainable only by
+/// unsealing it with the agent token plus the server secret)
+/// could read, create, update, and destroy mail in this one
+/// mailbox until the key is revoked or expires. It still cannot
+/// send. The agent token itself never reaches JMAP: scopes,
+/// allowlist, age, and quota are enforced before any JMAP call.
+fn agent_credential_permissions() -> Value {
+    json!({
+        "@type": "Replace",
+        "permissions": {
+            "authenticate": true,
+            "jmapEmailGet": true,
+            "jmapEmailQuery": true,
+            "jmapEmailCreate": true,
+            "jmapEmailUpdate": true,
+            "jmapEmailDestroy": true,
+            "jmapMailboxGet": true,
+        }
+    })
+}
+
 /// A dedicated mail app password for one agent key, minted with
 /// the owner's session credential (the booking-page pattern).
 /// It expires with the key and survives owner logout.
@@ -466,11 +497,12 @@ async fn mint_agent_credential(
 ) -> Result<MintedCredential, ApiError> {
     let (id, secret) = s
         .jmap
-        .create_app_password(
+        .create_app_password_with_permissions(
             &creds.user,
             &creds.pass,
             &format!("IRIS agent key {key_id}"),
             expires_at,
+            &agent_credential_permissions(),
         )
         .await?;
     Ok(MintedCredential { id, secret })
@@ -478,13 +510,14 @@ async fn mint_agent_credential(
 
 /// Best-effort destroy of a just-minted credential whose key row
 /// never landed (failed create or rotate). Authenticated with
-/// the minted secret itself, which may revoke itself. Failure is
-/// logged, never reported: no token was ever shown for it, and
-/// the credential expires with the would-be key.
-async fn destroy_minted_credential(s: &AppState, user: &str, minted: &MintedCredential) {
+/// the owner's session credential: the narrowed agent credential
+/// carries no app-password permission, so it cannot revoke
+/// itself. Failure is logged, never reported: no token was ever
+/// shown for it, and the credential expires with the would-be key.
+async fn destroy_minted_credential(s: &AppState, creds: &Creds, minted: &MintedCredential) {
     if let Err(e) = s
         .jmap
-        .destroy_app_password(user, &minted.secret, &minted.id)
+        .destroy_app_password(&creds.user, &creds.pass, &minted.id)
         .await
     {
         tracing::warn!(
@@ -681,6 +714,10 @@ pub(crate) async fn create_key(
         return Err(bad("invalid_limits"));
     }
     let (mailbox_email, creds) = bindable_mailbox(&s, &u, &body.mailbox_id).await?;
+    // Mint-to-insert under organize_lock, the same lock unlink
+    // holds: a key row can never land on a mailbox whose mirror
+    // is being deleted, which would orphan its app password.
+    let _guard = s.organize_lock.lock().await;
     let generated = auth::generate_agent_key();
     let expires_at = (chrono::Utc::now() + chrono::Duration::days(body.expires_days))
         .to_rfc3339_opts(chrono::SecondsFormat::Secs, true);
@@ -750,7 +787,7 @@ pub(crate) async fn create_key(
     if let Err(e) = stored {
         // No key row landed: the dedicated credential must not
         // outlive the failed create.
-        destroy_minted_credential(&s, &creds.user, &minted).await;
+        destroy_minted_credential(&s, &creds, &minted).await;
         return Err(e);
     }
     let row = load_own_key(&s, &u.user_id, &generated.key_id).await?;
@@ -932,6 +969,9 @@ pub(crate) async fn rotate_key(
     };
     let scopes = old.scopes();
     let allowlist = old.allowlist();
+    // Same mint-to-insert lock as create: unlink must not delete
+    // the mailbox mirror under a half-rotated key.
+    let _guard = s.organize_lock.lock().await;
     let minted = mint_agent_credential(&s, &creds, &generated.key_id, &expires_at).await?;
     let sealed = auth::seal_agent(&s.config.session_secret, &generated.token, &minted.secret);
     let stored = async {
@@ -1003,7 +1043,7 @@ pub(crate) async fn rotate_key(
     }
     .await;
     if let Err(e) = stored {
-        destroy_minted_credential(&s, &creds.user, &minted).await;
+        destroy_minted_credential(&s, &creds, &minted).await;
         return Err(e);
     }
     if body.kill_now {
@@ -1130,6 +1170,24 @@ impl Call {
     }
 }
 
+/// Seconds until the oldest counted event leaves its rolling
+/// window, clamped to [1, window]. Unparseable or missing rows
+/// fall back to the full window.
+fn retry_after_secs(
+    oldest: Option<&str>,
+    window_secs: i64,
+    now: chrono::DateTime<chrono::Utc>,
+) -> u64 {
+    let Some(oldest) = oldest
+        .and_then(|value| chrono::DateTime::parse_from_rfc3339(value).ok())
+        .map(|value| value.with_timezone(&chrono::Utc))
+    else {
+        return window_secs.max(1) as u64;
+    };
+    let reset = oldest + chrono::Duration::seconds(window_secs);
+    (reset - now).num_seconds().clamp(1, window_secs.max(1)) as u64
+}
+
 fn too_many(retry_after_secs: u64) -> Response {
     let mut resp = ApiError(StatusCode::TOO_MANY_REQUESTS, "quota_exceeded").into_response();
     if let Ok(value) = retry_after_secs.to_string().parse() {
@@ -1243,8 +1301,8 @@ async fn authenticate(
     let now = chrono::Utc::now();
     // A dead key (revoked past grace, or expired) carrying its
     // real token destroys its own dedicated credential before
-    // the generic 401: the token unseals the secret, and an app
-    // password may revoke itself. This is the grace-end destroy
+    // the generic 401: the admin API path runs first, with the
+    // unsealed secret as fallback. This is the grace-end destroy
     // when neither the owner list nor an admin path ran first.
     // Hash first, so a forged token destroys nothing; a merely
     // inactive user or mailbox with a live key destroys nothing
@@ -1408,8 +1466,30 @@ async fn authenticate(
         .execute(&mut *tx)
         .await;
         }
+        // Retry-After is real: seconds until the oldest event
+        // counted in the exceeded window ages out of it.
+        let (since, window_secs) = if over_minute {
+            (minute_since.as_str(), 60_i64)
+        } else {
+            (day_since.as_str(), 86_400_i64)
+        };
+        let oldest: Option<String> = sqlx::query_scalar(
+            "SELECT MIN(created_at) FROM agent_key_events \
+             WHERE key_id=? AND event='call' AND created_at>? \
+             AND (? = 60 OR cost > 0)",
+        )
+        .bind(&row.key.key_id)
+        .bind(since)
+        .bind(window_secs)
+        .fetch_one(&mut *tx)
+        .await
+        .unwrap_or(None);
         let _ = tx.commit().await;
-        return Err(too_many(if over_minute { 60 } else { 3600 }));
+        return Err(too_many(retry_after_secs(
+            oldest.as_deref(),
+            window_secs,
+            now,
+        )));
     }
     sqlx::query(
         "INSERT INTO agent_key_events (id,key_id,user_id,event,endpoint,scope,result_count,ip,status,cost,detail_json,created_at) \
@@ -1426,6 +1506,16 @@ async fn authenticate(
     .execute(&mut *tx)
     .await
     .map_err(|e| ApiError::from(e).into_response())?;
+    // Retention: this key's events older than 90 days go, in the
+    // same transaction that admits the call. Per-key and indexed
+    // (idx_agent_key_events_key_created), so the delete stays
+    // small; a key that stops calling keeps its last 90 days
+    // until its next call or its row is removed.
+    let _ = sqlx::query("DELETE FROM agent_key_events WHERE key_id=? AND created_at<?")
+        .bind(&row.key.key_id)
+        .bind((now - chrono::Duration::days(90)).to_rfc3339())
+        .execute(&mut *tx)
+        .await;
     sqlx::query("UPDATE agent_keys SET last_used_at=?, last_used_ip=? WHERE key_id=?")
         .bind(auth::now())
         .bind(ip)
@@ -2092,16 +2182,10 @@ async fn save_agent_draft(
             tracing::warn!("agent draft label {label} failed for {draft_id}: {error}");
         }
     }
-    call.finish(
-        s,
-        1,
-        Some(json!({
-            "draft_id": draft_id,
-            "recipients": to,
-            "subject": body.subject,
-        })),
-    )
-    .await;
+    // Audit detail is the draft id only: recipients and subject
+    // are message content, and the event log stores no content.
+    call.finish(s, 1, Some(json!({ "draft_id": draft_id })))
+        .await;
     Ok(Json(json!({
         "draft_id": draft_id,
         "status": "draft",
@@ -2327,6 +2411,11 @@ async fn organize_label(
     }
 }
 
+/// Folder roles an agent move may never target.
+fn move_target_forbidden(role: &str) -> bool {
+    matches!(role, "trash" | "drafts" | "sent" | "junk")
+}
+
 async fn organize_move(
     State(s): S,
     ConnectInfo(peer): ConnectInfo<SocketAddr>,
@@ -2356,8 +2445,10 @@ async fn organize_move(
         return not_found().into_response();
     };
     // Trash via organize is not in v1 (no delete path at all),
-    // and Drafts is filled by composing, never by moving in.
-    if target.role == "trash" || target.role == "drafts" {
+    // Drafts is filled by composing, never by moving in, Sent
+    // must only hold mail the owner actually sent, and Junk is
+    // the filter's call, not the agent's.
+    if move_target_forbidden(&target.role) {
         call.deny(&s, "folder_not_allowed").await;
         return bad("invalid_folder").into_response();
     }
@@ -2661,6 +2752,96 @@ mod tests {
             auth_status(&s, &token2, Some(SCOPE_READ), 1).await,
             StatusCode::UNAUTHORIZED
         );
+    }
+
+    #[test]
+    fn agent_credential_permissions_cannot_send() {
+        let perms = agent_credential_permissions();
+        assert_eq!(perms["@type"], "Replace");
+        let listed = perms["permissions"].as_object().unwrap();
+        for forbidden in [
+            "emailSend",
+            "jmapEmailSubmissionCreate",
+            "imapAuthenticate",
+            "impersonate",
+            "sysAppPasswordCreate",
+        ] {
+            assert!(
+                !listed.contains_key(forbidden),
+                "{forbidden} must not be granted"
+            );
+        }
+        for needed in [
+            "authenticate",
+            "jmapEmailGet",
+            "jmapEmailQuery",
+            "jmapEmailCreate",
+            "jmapEmailUpdate",
+            "jmapEmailDestroy",
+            "jmapMailboxGet",
+        ] {
+            assert_eq!(listed[needed], true, "{needed} missing");
+        }
+        assert_eq!(listed.len(), 7);
+    }
+
+    #[test]
+    fn move_targets_reject_system_folders() {
+        for role in ["trash", "drafts", "sent", "junk"] {
+            assert!(move_target_forbidden(role), "{role}");
+        }
+        for role in ["inbox", "archive", "custom"] {
+            assert!(!move_target_forbidden(role), "{role}");
+        }
+    }
+
+    #[test]
+    fn retry_after_counts_to_window_reset() {
+        let now = chrono::DateTime::parse_from_rfc3339("2026-01-02T00:00:00Z")
+            .unwrap()
+            .with_timezone(&chrono::Utc);
+        // Oldest daily event 1h ago: reset in 23h, not a flat 1h.
+        assert_eq!(
+            retry_after_secs(Some("2026-01-01T23:00:00Z"), 86_400, now),
+            23 * 3600
+        );
+        assert_eq!(retry_after_secs(Some("2026-01-01T23:59:30Z"), 60, now), 30);
+        assert_eq!(retry_after_secs(None, 86_400, now), 86_400);
+        assert_eq!(retry_after_secs(Some("junk"), 60, now), 60);
+    }
+
+    #[tokio::test]
+    async fn events_older_than_90_days_are_pruned_on_call() {
+        let s = seeded(&fake_jmap().await).await;
+        let (key_id, token) = mint(&s, create_body(vec![SCOPE_READ])).await;
+        for (id, at) in [
+            ("old-event", "2020-01-01T00:00:00Z"),
+            ("fresh-event", auth::now().as_str()),
+        ] {
+            sqlx::query(
+                "INSERT INTO agent_key_events (id,key_id,user_id,event,endpoint,ip,status,cost,created_at) \
+                 VALUES (?,?,'u1','call','GET /agent/me','127.0.0.1','allowed',0,?)",
+            )
+            .bind(id)
+            .bind(&key_id)
+            .bind(at)
+            .execute(&s.pool)
+            .await
+            .unwrap();
+        }
+        assert_eq!(auth_status(&s, &token, None, 1).await, StatusCode::OK);
+        let old: i64 =
+            sqlx::query_scalar("SELECT COUNT(*) FROM agent_key_events WHERE id='old-event'")
+                .fetch_one(&s.pool)
+                .await
+                .unwrap();
+        assert_eq!(old, 0);
+        let fresh: i64 =
+            sqlx::query_scalar("SELECT COUNT(*) FROM agent_key_events WHERE id='fresh-event'")
+                .fetch_one(&s.pool)
+                .await
+                .unwrap();
+        assert_eq!(fresh, 1);
     }
 
     #[tokio::test]
@@ -3147,7 +3328,7 @@ mod tests {
         // Password-set / disable seam: revoke-all hands back the
         // targets; with no admin API configured the batch destroy
         // cannot land, so the row stays unmarked until the dead
-        // token itself is presented and self-destroys.
+        // token itself is presented and the destroy retries.
         let (key5, token5) = mint(&s, create_body(vec![SCOPE_READ])).await;
         let mut tx = s.pool.begin_with("BEGIN IMMEDIATE").await.unwrap();
         let targets = revoke_all_for_user_tx(&mut tx, "u1").await.unwrap();
@@ -3184,7 +3365,8 @@ mod tests {
         assert_eq!(value["status"], "draft");
         assert_eq!(value["labels"][0], "agent");
         assert_eq!(value["labels"][1], "agent-mus");
-        // Event carries draft id, recipients, subject; no body.
+        // Event carries the draft id only: no recipients, no
+        // subject, no body. The log stores no message content.
         let detail: String = sqlx::query_scalar(
             "SELECT detail_json FROM agent_key_events WHERE key_id=? AND event='call'",
         )
@@ -3193,7 +3375,8 @@ mod tests {
         .await
         .unwrap();
         assert!(detail.contains("draft-new"));
-        assert!(detail.contains("klien@example.com"));
+        assert!(!detail.contains("klien@example.com"));
+        assert!(!detail.contains("Invoice"));
         assert!(!detail.contains("Terima kasih"));
         // Another key cannot update this draft: same 404 as missing.
         let (_other_id, other_token) = mint(&s, create_body(vec![SCOPE_DRAFT])).await;

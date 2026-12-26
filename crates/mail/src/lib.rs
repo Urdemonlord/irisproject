@@ -478,7 +478,9 @@ impl JmapClient {
     }
 
     /// Creates a Stalwart app password for the authenticated user; returns (id, secret).
-    /// The secret is only ever returned by this call.
+    /// The secret is only ever returned by this call. This variant
+    /// inherits the account's full permissions: session and booking
+    /// credentials only, never an agent credential.
     pub async fn create_app_password(
         &self,
         user: &str,
@@ -486,9 +488,31 @@ impl JmapClient {
         description: &str,
         expires_at: &str,
     ) -> Result<(String, String), MailError> {
+        self.create_app_password_with_permissions(
+            user,
+            pass,
+            description,
+            expires_at,
+            &json!({"@type": "Inherit"}),
+        )
+        .await
+    }
+
+    /// Creates a Stalwart app password carrying only the given
+    /// `permissions` value (Stalwart `Replace` mode keeps only the
+    /// listed permissions the account also holds; it can narrow,
+    /// never extend). Returns (id, secret).
+    pub async fn create_app_password_with_permissions(
+        &self,
+        user: &str,
+        pass: &str,
+        description: &str,
+        expires_at: &str,
+        permissions: &Value,
+    ) -> Result<(String, String), MailError> {
         let r = self
             .call_using(user, pass, &USING_STALWART, json!([["x:AppPassword/set", {"create": {"n": {
-                "description": description, "permissions": {"@type": "Inherit"}, "expiresAt": expires_at}}}, "c"]]))
+                "description": description, "permissions": permissions, "expiresAt": expires_at}}}, "c"]]))
             .await?;
         let c = &r[0]["created"]["n"];
         match (c["id"].as_str(), c["secret"].as_str()) {
@@ -3045,6 +3069,7 @@ mod tests {
                 },
                 "x:AppPassword/set" => json!({
                     "accountId": "acct",
+                    "created": {"n": {"id": "cred-new", "secret": "app-secret"}},
                     "destroyed": [],
                     "notDestroyed": {"cred-1": {"type": "forbidden"}},
                     "state": "s",
@@ -3125,6 +3150,36 @@ mod tests {
         assert!(
             recorded_calls(&fake, "Mailbox/set").is_empty(),
             "read-only listing must not create folders or assign roles"
+        );
+    }
+
+    #[tokio::test]
+    async fn create_app_password_sends_the_given_permissions() {
+        let fake = fake_jmap(FakeMode::SparseFolders).await;
+        let client = JmapClient::new(fake.base_url.clone());
+        let replace = json!({"@type": "Replace", "permissions": {"authenticate": true}});
+        let (id, _secret) = client
+            .create_app_password_with_permissions(
+                "u",
+                "p",
+                "agent",
+                "2027-01-01T00:00:00Z",
+                &replace,
+            )
+            .await
+            .expect("created");
+        assert_eq!(id, "cred-new");
+        let calls = recorded_calls(&fake, "x:AppPassword/set");
+        assert_eq!(calls[0]["create"]["n"]["permissions"], replace);
+        // The plain variant still inherits (session credentials).
+        client
+            .create_app_password("u", "p", "session", "2027-01-01T00:00:00Z")
+            .await
+            .expect("created");
+        let calls = recorded_calls(&fake, "x:AppPassword/set");
+        assert_eq!(
+            calls[1]["create"]["n"]["permissions"],
+            json!({"@type": "Inherit"})
         );
     }
 

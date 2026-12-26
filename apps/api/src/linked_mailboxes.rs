@@ -1071,6 +1071,53 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn unlink_refuses_mailbox_with_live_agent_keys() {
+        let fake = fake_jmap().await;
+        let s = state(&fake).await;
+        let mb2 = link_bob(&s).await;
+        // A key whose dedicated app password is still live on
+        // the mail server: unlink must refuse, or deleting the
+        // mirror orphans that credential.
+        sqlx::query(
+            "INSERT INTO agent_keys (key_id,user_id,mailbox_id,mailbox_email,name,token_hash,last4,credential_sealed,credential_id,scopes_json,expires_at,status,created_at) \
+             VALUES ('k1','u1',?,'bob@x.id','mus','h','0000','sealed','cred-agent','[\"mail:read\"]','2999-01-01T00:00:00Z','active','2026-01-01T00:00:00Z')",
+        )
+        .bind(&mb2)
+        .execute(&s.pool)
+        .await
+        .unwrap();
+        let err = unlink(State(s.clone()), Extension(user()), Path(mb2.clone()))
+            .await
+            .unwrap_err();
+        assert_eq!(err.0, StatusCode::CONFLICT);
+        assert_eq!(err.1, "mailbox_has_agent_keys");
+        let n: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM permanent_mailboxes WHERE id=?")
+            .bind(&mb2)
+            .fetch_one(&s.pool)
+            .await
+            .unwrap();
+        assert_eq!(n, 1);
+        // Once the credential is verified destroyed, unlink
+        // proceeds and removes the dead key row with the mirror.
+        sqlx::query(
+            "UPDATE agent_keys SET status='revoked', credential_destroyed_at='2026-01-02T00:00:00Z' WHERE key_id='k1'",
+        )
+        .execute(&s.pool)
+        .await
+        .unwrap();
+        let res = unlink(State(s.clone()), Extension(user()), Path(mb2.clone()))
+            .await
+            .unwrap();
+        assert_eq!(res.status(), StatusCode::OK);
+        let n: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM agent_keys WHERE mailbox_id=?")
+            .bind(&mb2)
+            .fetch_one(&s.pool)
+            .await
+            .unwrap();
+        assert_eq!(n, 0);
+    }
+
+    #[tokio::test]
     async fn link_refuses_concurrent_duplicate_without_a_second_mint() {
         let fake = fake_jmap().await;
         let s = state(&fake).await;

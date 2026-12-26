@@ -3787,6 +3787,8 @@ const mailboxErrors: Record<string, string> = {
   cannot_unlink_primary: 'The primary mailbox cannot be unlinked.',
   mailbox_has_aliases:
     'This mailbox still has aliases. Remove its aliases in Organize first, then unlink it.',
+  mailbox_has_agent_keys:
+    'This mailbox still has agent keys. Revoke them in Organize, under Agent access, then unlink it.',
   not_found: 'It no longer exists. Reload the page and try again.',
   mail_server_error: errorText.mail_server_error,
   mail_server_unavailable: errorText.mail_server_unavailable,
@@ -7178,7 +7180,7 @@ async function renderOrganize() {
   )
   const agentSection = section(
     'Agent access',
-    'Create a key for an AI agent to read one of your mailboxes. The agent cannot send mail and cannot delete mail: there is no send or delete path for agent keys. You pick what it may do, and you can revoke the key at any time.',
+    'Create a key for an AI agent to read one of your mailboxes. The agent cannot send mail and cannot delete mail: there is no send or delete path for agent keys, and the mail credential behind each key is limited to reading and organizing this mailbox, with no send permission at all. You pick what it may do, and you can revoke the key at any time; revoking destroys its mail credential.',
     agentBody,
   )
 

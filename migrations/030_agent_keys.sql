@@ -15,7 +15,12 @@
 CREATE TABLE agent_keys (
     key_id TEXT PRIMARY KEY,
     user_id TEXT NOT NULL REFERENCES app_users(id) ON DELETE CASCADE,
-    mailbox_id TEXT NOT NULL REFERENCES permanent_mailboxes(id) ON DELETE CASCADE,
+    -- RESTRICT, not CASCADE: deleting the mailbox mirror must
+    -- never silently drop a key row whose dedicated app
+    -- password is still live on the mail server (orphan full
+    -- credential). Unlink refuses while any key credential is
+    -- undestroyed and removes destroyed-credential rows first.
+    mailbox_id TEXT NOT NULL REFERENCES permanent_mailboxes(id) ON DELETE RESTRICT,
     mailbox_email TEXT NOT NULL,
     name TEXT NOT NULL,
     token_hash TEXT NOT NULL,
