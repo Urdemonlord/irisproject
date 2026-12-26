@@ -309,7 +309,10 @@ pub(crate) async fn create_person(
 }
 
 /// Issue a fresh token for a person, superseding the live one, with
-/// audit in the same transaction. Returns (raw token, expiry).
+/// audit in the same transaction. Returns (raw token, expiry). A
+/// recovery code spent on step-up is consumed in this same
+/// transaction, after the actor and target checks, so a refused
+/// issuance never burns the issuer's code.
 async fn issue_link(
     s: &AppState,
     u: &CurrentUser,
@@ -317,6 +320,7 @@ async fn issue_link(
     purpose: &str,
     ttl_hours: i64,
     action: &'static str,
+    recovery_code_hash: Option<&str>,
 ) -> Result<(String, String), ApiError> {
     let token = auth::new_token();
     let now = auth::now();
@@ -333,6 +337,13 @@ async fn issue_link(
     };
     if target_status != want_status {
         return Err(ApiError(StatusCode::CONFLICT, conflict));
+    }
+    if let Some(hash) = recovery_code_hash {
+        if !iris_database::two_factor::consume_recovery_code_tx(&mut tx, &u.user_id, hash, &now)
+            .await?
+        {
+            return Err(ApiError(StatusCode::UNAUTHORIZED, "totp_invalid"));
+        }
     }
     company_db::issue_token_tx(
         &mut tx,
@@ -380,6 +391,7 @@ pub(crate) async fn reissue_invite(
         "invite",
         INVITE_TTL_HOURS,
         audit::COMPANY_INVITE_REISSUE,
+        None,
     )
     .await?;
     Ok(Json(json!({
@@ -403,19 +415,10 @@ pub(crate) async fn issue_password_reset(
     // Step-up (M8): the raw reset token returns to the requester,
     // so a stolen admin session alone must not mint one. Same
     // password or factor code check as owner TOTP reset. A
-    // recovery code spent here is consumed in issue_link's
-    // transaction boundary below via the returned hash.
+    // recovery code spent here is consumed inside issue_link's
+    // transaction, only with successful issuance: a missing or
+    // inactive target must not burn the issuer's code.
     let recovery_to_spend = crate::two_factor::verify_step_up(&s, &u, &body).await?;
-    if let Some(hash) = &recovery_to_spend {
-        let now = auth::now();
-        let mut tx = s.pool.begin_with("BEGIN IMMEDIATE").await?;
-        if !iris_database::two_factor::consume_recovery_code_tx(&mut tx, &u.user_id, hash, &now)
-            .await?
-        {
-            return Err(ApiError(StatusCode::UNAUTHORIZED, "totp_invalid"));
-        }
-        tx.commit().await?;
-    }
     let actor_role = actor_now(&s, &u).await?;
     let person = load_target(&s, &actor_role, &user_id).await?;
     if person.status != "active" {
@@ -428,6 +431,7 @@ pub(crate) async fn issue_password_reset(
         "password_reset",
         RESET_TTL_HOURS,
         audit::COMPANY_PASSWORD_RESET_ISSUE,
+        recovery_to_spend.as_deref(),
     )
     .await?;
     Ok(Json(json!({
@@ -1575,10 +1579,14 @@ mod tests {
         let fake = fake_mgmt().await;
         let s = test_state(&fake).await;
         for target in ["u-owner", "u-admin"] {
-            let err =
-                issue_password_reset(State(s.clone()), Extension(admin()), Path(target.into()), Json(step_up_body()))
-                    .await
-                    .unwrap_err();
+            let err = issue_password_reset(
+                State(s.clone()),
+                Extension(admin()),
+                Path(target.into()),
+                Json(step_up_body()),
+            )
+            .await
+            .unwrap_err();
             assert_eq!(err.0, StatusCode::FORBIDDEN, "reset {target}");
             let err = disable_person(State(s.clone()), Extension(admin()), Path(target.into()))
                 .await
@@ -1796,6 +1804,7 @@ mod tests {
             "password_reset",
             RESET_TTL_HOURS,
             audit::COMPANY_PASSWORD_RESET_ISSUE,
+            None,
         )
         .await
         .unwrap_err();
@@ -1846,6 +1855,83 @@ mod tests {
             .unwrap()
             .unwrap();
         assert!(after.used_at.is_none(), "refused claim must not consume");
+    }
+
+    #[tokio::test]
+    async fn recovery_code_spent_only_with_successful_reset_issuance() {
+        let fake = fake_mgmt().await;
+        let s = test_state(&fake).await;
+        let now = auth::now();
+        sqlx::query(
+            "INSERT INTO totp_recovery_codes (id,user_id,code_hash,used_at,created_at) \
+             VALUES ('rc-1','u-admin','hash-recovery-1',NULL,?)",
+        )
+        .bind(&now)
+        .execute(&s.pool)
+        .await
+        .unwrap();
+        let person = company_db::load_person(&s.pool, "u-member")
+            .await
+            .unwrap()
+            .unwrap();
+        // Inactive target: issuance refuses and the code survives.
+        sqlx::query("UPDATE app_users SET status = 'disabled' WHERE id = 'u-member'")
+            .execute(&s.pool)
+            .await
+            .unwrap();
+        let err = issue_link(
+            &s,
+            &admin(),
+            &person,
+            "password_reset",
+            RESET_TTL_HOURS,
+            audit::COMPANY_PASSWORD_RESET_ISSUE,
+            Some("hash-recovery-1"),
+        )
+        .await
+        .unwrap_err();
+        assert_eq!(err.0, StatusCode::CONFLICT);
+        let used_at: Option<String> =
+            sqlx::query_scalar("SELECT used_at FROM totp_recovery_codes WHERE id = 'rc-1'")
+                .fetch_one(&s.pool)
+                .await
+                .unwrap();
+        assert!(used_at.is_none(), "refused issuance must not burn the code");
+        // Active target: issuance succeeds and spends the code once.
+        sqlx::query("UPDATE app_users SET status = 'active' WHERE id = 'u-member'")
+            .execute(&s.pool)
+            .await
+            .unwrap();
+        issue_link(
+            &s,
+            &admin(),
+            &person,
+            "password_reset",
+            RESET_TTL_HOURS,
+            audit::COMPANY_PASSWORD_RESET_ISSUE,
+            Some("hash-recovery-1"),
+        )
+        .await
+        .unwrap();
+        let used_at: Option<String> =
+            sqlx::query_scalar("SELECT used_at FROM totp_recovery_codes WHERE id = 'rc-1'")
+                .fetch_one(&s.pool)
+                .await
+                .unwrap();
+        assert!(used_at.is_some(), "successful issuance spends the code");
+        // Concurrent reuse still fails the conditional consume.
+        let err = issue_link(
+            &s,
+            &admin(),
+            &person,
+            "password_reset",
+            RESET_TTL_HOURS,
+            audit::COMPANY_PASSWORD_RESET_ISSUE,
+            Some("hash-recovery-1"),
+        )
+        .await
+        .unwrap_err();
+        assert_eq!((err.0, err.1), (StatusCode::UNAUTHORIZED, "totp_invalid"));
     }
 
     #[tokio::test]

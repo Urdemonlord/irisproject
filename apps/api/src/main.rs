@@ -1904,9 +1904,18 @@ pub(crate) async fn raw_response(
         .await?;
     Ok((
         [
-            (header::CONTENT_TYPE, axum::http::HeaderValue::from_static("text/plain; charset=utf-8")),
-            (header::CONTENT_DISPOSITION, axum::http::HeaderValue::from_static("inline")),
-            (header::X_CONTENT_TYPE_OPTIONS, axum::http::HeaderValue::from_static("nosniff")),
+            (
+                header::CONTENT_TYPE,
+                axum::http::HeaderValue::from_static("text/plain; charset=utf-8"),
+            ),
+            (
+                header::CONTENT_DISPOSITION,
+                axum::http::HeaderValue::from_static("inline"),
+            ),
+            (
+                header::X_CONTENT_TYPE_OPTIONS,
+                axum::http::HeaderValue::from_static("nosniff"),
+            ),
         ],
         bytes,
     )
@@ -1946,7 +1955,10 @@ pub(crate) async fn attachment_response(
         [
             (header::CONTENT_TYPE, content_type),
             (header::CONTENT_DISPOSITION, disposition.parse().unwrap()),
-            (header::X_CONTENT_TYPE_OPTIONS, axum::http::HeaderValue::from_static("nosniff")),
+            (
+                header::X_CONTENT_TYPE_OPTIONS,
+                axum::http::HeaderValue::from_static("nosniff"),
+            ),
         ],
         bytes,
     )

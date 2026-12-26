@@ -123,8 +123,7 @@ pub async fn list_members(
     .fetch_all(pool)
     .await?;
     for member in &mut members {
-        member.access_role =
-            normalize_access_role("shared", Some(&member.access_role)).to_string();
+        member.access_role = normalize_access_role("shared", Some(&member.access_role)).to_string();
     }
     Ok(members)
 }

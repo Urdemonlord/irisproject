@@ -63,6 +63,22 @@ describe('rewriteRemoteImages', () => {
     )
   })
 
+  it('decodes numeric character references in the URL before encoding', () => {
+    for (const ref of ['&#38;', '&#x26;']) {
+      expect(
+        rewriteRemoteImages(
+          `<img src="https://cdn.example.com/a.png?x=1${ref}y=2">`,
+        ),
+      ).toBe(
+        '<img src="/api/v1/img-proxy?u=https%3A%2F%2Fcdn.example.com%2Fa.png%3Fx%3D1%26y%3D2">',
+      )
+    }
+    // Non-remote values stay byte for byte.
+    expect(rewriteRemoteImages('<img src="cid:logo&#38;x">')).toBe(
+      '<img src="cid:logo&#38;x">',
+    )
+  })
+
   it('rewrites srcset candidates and keeps descriptors', () => {
     const out = rewriteRemoteImages(
       '<img srcset="https://cdn.example.com/a.png 1x, https://cdn.example.com/b.png 2x">',

@@ -24,16 +24,36 @@ export const imgProxyUrl = (url: string): string =>
 const proxied = (url: string): string =>
   imgProxyUrl(url.startsWith('//') ? `https:${url}` : url)
 
-// Attribute values in mail HTML escape & as &amp;; undo that before
-// encoding, or the proxy would fetch a URL with literal "&amp;".
-const unescapeAttr = (url: string): string => url.replace(/&amp;/gi, '&')
+// Browsers decode HTML character references in attribute values
+// before fetching, so decode once before classifying and
+// encoding: &amp;, &#38;, and &#x26; all fetch as &. A reference
+// needs its semicolon; invalid scalars become U+FFFD, as in HTML
+// parsing. Mirrors decode_char_refs in apps/api/src/html_body.rs.
+const NAMED_REFS: Record<string, string> = {
+  amp: '&',
+  lt: '<',
+  gt: '>',
+  quot: '"',
+  apos: "'",
+}
+const decodeCharRefs = (value: string): string =>
+  value.replace(
+    /&(?:#([0-9]+)|#[xX]([0-9a-fA-F]+)|(amp|lt|gt|quot|apos));/gi,
+    (_m, dec: string, hex: string, named: string) => {
+      if (named) return NAMED_REFS[named.toLowerCase()]
+      const code = parseInt(dec ?? hex, dec ? 10 : 16)
+      return code <= 0x10ffff && !(code >= 0xd800 && code <= 0xdfff)
+        ? String.fromCodePoint(code)
+        : '\uFFFD'
+    },
+  )
 
 const isRemote = (url: string): boolean => /^(https:)?\/\//i.test(url)
 
 /** Rewrite one src value, or return it unchanged. */
 const rewriteSrcValue = (value: string): string => {
-  const url = value.trim()
-  return isRemote(url) ? proxied(unescapeAttr(url)) : value
+  const url = decodeCharRefs(value.trim())
+  return isRemote(url) ? proxied(url) : value
 }
 
 /** Rewrite the remote candidates in a srcset value.

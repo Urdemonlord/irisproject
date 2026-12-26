@@ -1748,6 +1748,20 @@ async fn cancel_booking_row(
     ip: Option<&str>,
 ) -> Result<BookingRow, ApiError> {
     let guard = calendar_lock(&page.mailbox_id, &page.calendar_id).await;
+    // Reload under the lock: event creation may have persisted an
+    // event handle while this cancel waited, and the caller's
+    // snapshot would skip deleting that event and then clear the
+    // handle, orphaning a busy calendar event.
+    let booking: BookingRow = sqlx::query_as(
+        "SELECT id, guest_name, guest_email, note, start_utc, end_utc, \
+         status, event_id, cancel_reason, cleanup_event_id, created_at \
+         FROM bookings WHERE id = ? AND page_id = ?",
+    )
+    .bind(&booking.id)
+    .bind(&page.id)
+    .fetch_optional(&s.pool)
+    .await?
+    .ok_or_else(not_found)?;
     let mut event_ids: Vec<&str> = Vec::new();
     for id in [&booking.event_id, &booking.cleanup_event_id]
         .into_iter()
@@ -1899,15 +1913,36 @@ pub(crate) async fn cancel_booking(
 /// user must kill their public pages, not just their login)
 /// all answer the same 404.
 async fn public_page(s: &AppState, slug: &str) -> Result<PageRow, ApiError> {
+    public_page_inner(&s.pool, slug, false).await
+}
+
+/// Cancellation lookup: a disabled page closes new bookings but
+/// must not strand existing ones. The active-mailbox and
+/// active-owner checks stay; only `enabled` is waived, and the
+/// guest token check in the handler is unchanged.
+async fn public_page_for_cancel(s: &AppState, slug: &str) -> Result<PageRow, ApiError> {
+    public_page_inner(&s.pool, slug, true).await
+}
+
+async fn public_page_inner(
+    pool: &sqlx::SqlitePool,
+    slug: &str,
+    allow_disabled: bool,
+) -> Result<PageRow, ApiError> {
     if !valid_slug(slug) {
         return Err(not_found());
     }
+    let enabled = if allow_disabled {
+        ""
+    } else {
+        "bp.enabled = 1 AND "
+    };
     sqlx::query_as::<_, PageRow>(&format!(
-        "{PAGE_SELECT} WHERE bp.slug = ? AND bp.enabled = 1 AND pm.status = 'active' \
+        "{PAGE_SELECT} WHERE bp.slug = ? AND {enabled}pm.status = 'active' \
          AND au.status = 'active'"
     ))
     .bind(slug)
-    .fetch_optional(&s.pool)
+    .fetch_optional(pool)
     .await?
     .ok_or_else(not_found)
 }
@@ -2584,7 +2619,7 @@ pub(crate) async fn public_cancel(
 ) -> ApiResult {
     let ip = client_ip(peer, &headers);
     check_booking_rate(&s, &ip, "booking_cancel", BOOKING_ATTEMPTS_PER_HOUR).await?;
-    let page = public_page(&s, &slug).await?;
+    let page = public_page_for_cancel(&s, &slug).await?;
     let token = b.token.trim();
     if token.is_empty() || token.chars().count() > 200 {
         return Err(not_found());
@@ -3101,6 +3136,26 @@ mod tests {
                 .bind(id).bind(cal).bind(id).execute(&pool).await.unwrap();
         }
         pool
+    }
+
+    #[tokio::test]
+    async fn disabled_page_closes_booking_but_not_cancellation_lookup() {
+        let pool = seeded_pool().await;
+        sqlx::query("UPDATE booking_pages SET slug = 'intro-page', enabled = 0 WHERE id = 'p1'")
+            .execute(&pool)
+            .await
+            .unwrap();
+        // New bookings stay closed.
+        assert!(public_page_inner(&pool, "intro-page", false).await.is_err());
+        // Cancellation lookup still finds the page.
+        let page = public_page_inner(&pool, "intro-page", true).await.unwrap();
+        assert_eq!(page.id, "p1");
+        // A disabled owner still closes cancellation too.
+        sqlx::query("UPDATE app_users SET status = 'disabled' WHERE id = 'u1'")
+            .execute(&pool)
+            .await
+            .unwrap();
+        assert!(public_page_inner(&pool, "intro-page", true).await.is_err());
     }
 
     /// Finding 5: the cap is one atomic statement; concurrent

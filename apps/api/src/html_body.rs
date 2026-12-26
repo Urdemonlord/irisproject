@@ -143,13 +143,28 @@ impl ImageRewriter<'_> {
     /// URLs past the distinct-count cap also stay as written: the
     /// CSP blocks the direct load, so the cap costs an image,
     /// never the reader IP.
+    /// Rewrite one attribute source value. Browsers decode HTML
+    /// character references in attribute values before fetching,
+    /// so decode once here: `?x=1&#38;y=2` and `?x=1&amp;y=2`
+    /// both fetch `?x=1&y=2`. A value that does not rewrite
+    /// stays byte for byte as written.
+    fn rewrite_src_attr(&mut self, value: &str) -> String {
+        let decoded = decode_char_refs(value);
+        let rewritten = self.rewrite_src(&decoded);
+        if rewritten == decoded {
+            value.to_string()
+        } else {
+            rewritten
+        }
+    }
+
     fn rewrite_src(&mut self, value: &str) -> String {
         let trimmed = value.trim();
         let lower = trimmed.to_ascii_lowercase();
         let normalized = if lower.starts_with("https://") {
-            unescape_amp(trimmed)
+            trimmed.to_string()
         } else if trimmed.starts_with("//") {
-            format!("https:{}", unescape_amp(trimmed))
+            format!("https:{trimmed}")
         } else {
             return value.to_string();
         };
@@ -196,7 +211,7 @@ impl ImageRewriter<'_> {
             if trailing_len > 0 {
                 url = &url[..url.len() - trailing_len];
             }
-            let rewritten = self.rewrite_src(url);
+            let rewritten = self.rewrite_src_attr(url);
             out.push_str(&rewritten);
             out.push_str(trailing);
             if trailing_len > 0 {
@@ -214,8 +229,10 @@ impl ImageRewriter<'_> {
     /// Rewrite `url(...)` references in CSS text (a style attribute
     /// or a style element). Quoted and unquoted forms both count;
     /// anything that does not parse stays byte for byte and the
-    /// CSP blocks a direct remote load.
-    fn rewrite_css(&mut self, css: &str) -> String {
+    /// CSP blocks a direct remote load. `from_attr` marks a style
+    /// attribute, whose URL values the browser entity-decodes;
+    /// style element text is raw and never decoded.
+    fn rewrite_css(&mut self, css: &str, from_attr: bool) -> String {
         let lower = css.to_ascii_lowercase();
         let bytes = css.as_bytes();
         let mut out = String::with_capacity(css.len());
@@ -256,12 +273,21 @@ impl ImageRewriter<'_> {
                 end += 1;
             }
             if bytes.get(end) != Some(&b')') {
-                out.push_str(&css[pos..start + 4]);
-                pos = start + 4;
+                // Malformed token: copy through everything this
+                // candidate already scanned. Advancing only past
+                // `url(` would rescan the same suffix for every
+                // nested candidate, which is quadratic on a body
+                // of repeated `url(`.
+                out.push_str(&css[pos..end]);
+                pos = end;
                 continue;
             }
             let url = &css[url_start..url_end];
-            let rewritten = self.rewrite_src(url);
+            let rewritten = if from_attr {
+                self.rewrite_src_attr(url)
+            } else {
+                self.rewrite_src(url)
+            };
             out.push_str(&css[pos..start]);
             if rewritten == url {
                 out.push_str(&css[start..=end]);
@@ -286,19 +312,68 @@ impl ImageRewriter<'_> {
     }
 }
 
-/// Attribute values in mail HTML escape `&` as `&amp;`; undo that
-/// before encoding, or the proxy would fetch a URL with a literal
-/// `&amp;`. Mirrors the web rewriter.
-fn unescape_amp(url: &str) -> String {
-    let lower = url.to_ascii_lowercase();
-    let mut out = String::with_capacity(url.len());
-    let mut pos = 0;
-    while let Some(found) = lower[pos..].find("&amp;") {
-        out.push_str(&url[pos..pos + found]);
-        out.push('&');
-        pos += found + 5;
+/// Decode HTML character references in an attribute value once,
+/// the way the browser does before fetching: `&amp;` (any case),
+/// the other named references that can appear in a URL, and
+/// numeric references in decimal (`&#38;`) or hex (`&#x26;`).
+/// A reference needs its semicolon; anything else stays literal.
+/// Invalid scalar values become U+FFFD, as in HTML parsing.
+/// Style element text must never pass through here: HTML does
+/// not decode references there.
+fn decode_char_refs(value: &str) -> String {
+    if !value.contains('&') {
+        return value.to_string();
     }
-    out.push_str(&url[pos..]);
+    let bytes = value.as_bytes();
+    let mut out = String::with_capacity(value.len());
+    let mut pos = 0;
+    while pos < bytes.len() {
+        if bytes[pos] != b'&' {
+            let ch_len = value[pos..].chars().next().map_or(1, char::len_utf8);
+            out.push_str(&value[pos..pos + ch_len]);
+            pos += ch_len;
+            continue;
+        }
+        let rest = &value[pos + 1..];
+        let named = [
+            ("amp;", '&'),
+            ("lt;", '<'),
+            ("gt;", '>'),
+            ("quot;", '"'),
+            ("apos;", '\''),
+        ]
+        .into_iter()
+        .find(|(name, _)| {
+            rest.len() >= name.len() && rest[..name.len()].eq_ignore_ascii_case(name)
+        });
+        if let Some((name, ch)) = named {
+            out.push(ch);
+            pos += 1 + name.len();
+            continue;
+        }
+        if let Some(numeric) = rest.strip_prefix('#') {
+            let (digits, radix) = match numeric
+                .strip_prefix('x')
+                .or_else(|| numeric.strip_prefix('X'))
+            {
+                Some(hex) => (hex, 16),
+                None => (numeric, 10),
+            };
+            let digit_len = digits
+                .bytes()
+                .take_while(|b| b.is_ascii_alphanumeric())
+                .count();
+            if digit_len > 0 && digits.as_bytes().get(digit_len) == Some(&b';') {
+                if let Ok(code) = u32::from_str_radix(&digits[..digit_len], radix) {
+                    out.push(char::from_u32(code).unwrap_or('\u{fffd}'));
+                    pos = value.len() - digits.len() + digit_len + 1;
+                    continue;
+                }
+            }
+        }
+        out.push('&');
+        pos += 1;
+    }
     out
 }
 
@@ -383,6 +458,18 @@ fn parse_attrs(tag: &str, from: usize) -> Vec<Attr> {
         i = next;
     }
     attrs
+}
+
+/// Byte offset of `needle` (ASCII) in `haystack`, case
+/// insensitive, scanning forward without allocating.
+fn find_ascii_case_insensitive(haystack: &str, needle: &str) -> Option<usize> {
+    let hay = haystack.as_bytes();
+    let needle = needle.as_bytes();
+    if needle.is_empty() || hay.len() < needle.len() {
+        return None;
+    }
+    hay.windows(needle.len())
+        .position(|window| window.eq_ignore_ascii_case(needle))
 }
 
 /// Rewrite every remote image source in `html` to the grant-bound
@@ -503,11 +590,11 @@ fn rewrite_remote_images(
                     Some(rewriter.rewrite_srcset(value))
                 }
                 "src" if matches!(name.as_str(), "img" | "input") && input_is_image => {
-                    Some(rewriter.rewrite_src(value))
+                    Some(rewriter.rewrite_src_attr(value))
                 }
-                "href" | "xlink:href" if name == "image" => Some(rewriter.rewrite_src(value)),
-                "poster" | "background" => Some(rewriter.rewrite_src(value)),
-                "style" => Some(rewriter.rewrite_css(value)),
+                "href" | "xlink:href" if name == "image" => Some(rewriter.rewrite_src_attr(value)),
+                "poster" | "background" => Some(rewriter.rewrite_src_attr(value)),
+                "style" => Some(rewriter.rewrite_css(value, true)),
                 _ => None,
             };
             if let Some(next) = next {
@@ -516,24 +603,33 @@ fn rewrite_remote_images(
                 }
             }
         }
-        let mut rewritten_tag = tag.to_string();
-        for (start, end, next) in replacements.into_iter().rev() {
-            rewritten_tag.replace_range(start..end, &next);
+        // One forward pass: replacements are in source order, so
+        // append unchanged spans and replacements once instead of
+        // shifting the expanded tail per replacement.
+        let mut rewritten_tag = String::with_capacity(tag.len());
+        let mut cursor = 0;
+        for (start, end, next) in replacements {
+            rewritten_tag.push_str(&tag[cursor..start]);
+            rewritten_tag.push_str(&next);
+            cursor = end;
         }
+        rewritten_tag.push_str(&tag[cursor..]);
         out.push_str(&rewritten_tag);
         pos = tag_end + 1;
         // Style element content is CSS text, not markup.
         if name == "style" && !tag.ends_with("/>") {
-            let rest_lower = html[pos..].to_ascii_lowercase();
-            match rest_lower.find("</style") {
+            // Forward case-insensitive search: lowercasing the
+            // remaining document per style element is quadratic
+            // on a body of repeated style elements.
+            match find_ascii_case_insensitive(&html[pos..], "</style") {
                 Some(offset) => {
                     let content = &html[pos..pos + offset];
-                    let rewritten = rewriter.rewrite_css(content);
+                    let rewritten = rewriter.rewrite_css(content, false);
                     out.push_str(&rewritten);
                     pos += offset;
                 }
                 None => {
-                    let rewritten = rewriter.rewrite_css(&html[pos..]);
+                    let rewritten = rewriter.rewrite_css(&html[pos..], false);
                     out.push_str(&rewritten);
                     pos = bytes.len();
                 }
@@ -972,6 +1068,61 @@ mod tests {
                 "https://cdn.example.com/h.png",
             ]
         );
+    }
+
+    #[test]
+    fn numeric_character_references_decode_in_attributes_not_style_text() {
+        let html = concat!(
+            "<img src=\"https://cdn.example.com/p?x=1&#38;y=2\">",
+            "<img src=\"https://cdn.example.com/q?x=1&#x26;y=2\">",
+            "<img srcset=\"https://cdn.example.com/r?x=1&#38;y=2 1x\">",
+            "<div style=\"background:url(https://cdn.example.com/s?x=1&#38;y=2)\"></div>",
+            "<style>.a{background:url(https://cdn.example.com/t?x=1&#38;y=2)}</style>",
+            "<img src=\"cid:logo&#38;x\">",
+        );
+        let (out, urls) = rewrite_remote_images(html, "mb1", "msg1", "grant1");
+        assert_eq!(
+            urls,
+            vec![
+                "https://cdn.example.com/p?x=1&y=2",
+                "https://cdn.example.com/q?x=1&y=2",
+                "https://cdn.example.com/r?x=1&y=2",
+                "https://cdn.example.com/s?x=1&y=2",
+                // Style element text is raw: the reference stays
+                // literal, exactly as the browser would fetch it.
+                "https://cdn.example.com/t?x=1&#38;y=2",
+            ]
+        );
+        // Non-remote values stay byte for byte.
+        assert!(out.contains("src=\"cid:logo&#38;x\""), "{out}");
+        assert_eq!(
+            decode_char_refs("a&amp;b&#38;c&#x26;d&bogus;e"),
+            "a&b&c&d&bogus;e"
+        );
+        assert_eq!(decode_char_refs("plain"), "plain");
+    }
+
+    #[test]
+    fn malformed_css_and_many_style_elements_stay_intact() {
+        // Repeated malformed candidates: preserved byte for byte,
+        // valid references after them still rewrite.
+        let malformed = "url(".repeat(10_000);
+        let html = format!(
+            "<style>{malformed} x</style><style>.a{{background:url(https://cdn.example.com/a.png)}}</style>"
+        );
+        let (out, urls) = rewrite_remote_images(&html, "mb1", "msg1", "grant1");
+        assert!(out.contains(&malformed), "malformed CSS preserved");
+        assert_eq!(urls, vec!["https://cdn.example.com/a.png"]);
+        // Many style elements: each closes and rewrites.
+        let html = "<style>.a{background:url(https://cdn.example.com/a.png)}</style>".repeat(2_000);
+        let (out, urls) = rewrite_remote_images(&html, "mb1", "msg1", "grant1");
+        assert_eq!(urls, vec!["https://cdn.example.com/a.png"]);
+        assert_eq!(out.matches("img-proxy").count(), 2_000);
+        assert_eq!(
+            find_ascii_case_insensitive("x</STYLE>y", "</style"),
+            Some(1)
+        );
+        assert_eq!(find_ascii_case_insensitive("none", "</style"), None);
     }
 
     #[test]
