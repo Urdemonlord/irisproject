@@ -1549,8 +1549,9 @@ async fn authenticate(
     if endpoint == ME_ENDPOINT {
         // Free identity check, read-only: no BEGIN IMMEDIATE,
         // no quota, no event row. Per-key in-memory rate limit
-        // bounds a leaked key flooding this path.
-        if !me_rate_ok(&row.key.key_id, row.key.rate_per_minute.max(60)) {
+        // at the key's own rate_per_minute (floor 1 inside
+        // me_rate_ok) bounds a leaked key flooding this path.
+        if !me_rate_ok(&row.key.key_id, row.key.rate_per_minute) {
             return Err(too_many(60));
         }
         let cred_pass =
@@ -3712,15 +3713,16 @@ mod tests {
     async fn me_is_free_and_family_quota_survives_rotation() {
         let s = seeded(&fake_jmap().await).await;
         let mut body = create_body(vec![SCOPE_READ]);
-        body.rate_per_minute = Some(1);
+        body.rate_per_minute = Some(10);
         body.daily_limit = Some(5);
         let (_key_id, token) = mint(&s, body).await;
         // Identity checks burn neither minute nor daily quota:
-        // one read still fits after them.
+        // quota counters stay zero and one read still fits.
         for _ in 0..3 {
             let me = authenticate(&s, &bearer(&token), "127.0.0.1", ME_ENDPOINT, None, 0).await;
             assert!(me.is_ok(), "me must stay free");
         }
+        assert_eq!(quota_used(&s, &_key_id).await, (0, 0));
         assert_eq!(
             auth_status(&s, &token, Some(SCOPE_READ), READ_COST).await,
             StatusCode::OK
@@ -3746,6 +3748,18 @@ mod tests {
         assert_eq!(
             auth_status(&s, &token, Some(SCOPE_READ), 1).await,
             StatusCode::TOO_MANY_REQUESTS
+        );
+        // A low-rate key bounds /me itself: first identity
+        // check answers, second inside the minute is 429.
+        let mut low = create_body(vec![SCOPE_READ]);
+        low.rate_per_minute = Some(1);
+        let (_low_id, low_token) = mint(&s, low).await;
+        let me = authenticate(&s, &bearer(&low_token), "127.0.0.1", ME_ENDPOINT, None, 0).await;
+        assert!(me.is_ok());
+        let me = authenticate(&s, &bearer(&low_token), "127.0.0.1", ME_ENDPOINT, None, 0).await;
+        assert_eq!(
+            me.err().map(|e| e.status()),
+            Some(StatusCode::TOO_MANY_REQUESTS)
         );
     }
 
