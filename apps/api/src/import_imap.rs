@@ -272,7 +272,7 @@ pub(crate) async fn cancel_job(
     Extension(u): Extension<CurrentUser>,
     Path((mailbox_id, job_id)): Path<(String, String)>,
 ) -> ApiResult {
-    owned_mailbox(&s, &u, &mailbox_id).await?;
+    crate::owned_mailbox_write(&s, &u, &mailbox_id).await?;
     let job = owned_job(&s, &u, &mailbox_id, &job_id).await?;
     if !import_db::request_cancel(&s.pool, &job.id).await? {
         return Err(ApiError(StatusCode::CONFLICT, "import_not_running"));
@@ -1979,7 +1979,7 @@ mod tests {
         .await
         .unwrap();
         sqlx::query(
-            "INSERT INTO mailbox_access (mailbox_id,user_id,access_role,created_at)              VALUES ('mb-shared','u1','member','2026-01-01T00:00:00Z')",
+            "INSERT INTO mailbox_access (mailbox_id,user_id,access_role,created_at)              VALUES ('mb-shared','u1','editor','2026-01-01T00:00:00Z')",
         )
         .execute(&state.pool)
         .await

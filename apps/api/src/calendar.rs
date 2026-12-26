@@ -930,13 +930,19 @@ fn invalid() -> ApiError {
 }
 
 /// Resolve one mailbox for a calendar handler: access check plus
-/// the credential that opens its calendars.
+/// the credential that opens its calendars. `write` handlers
+/// (create, update, delete event) require editor or owner on a
+/// shared mailbox; a viewer reads events only (bug-hunt L3).
 async fn resolve(
     s: &AppState,
     u: &CurrentUser,
     mailbox_id: &str,
+    write: bool,
 ) -> Result<(OwnedMailbox, Creds), ApiError> {
     let mb = owned_mailbox(s, u, mailbox_id).await?;
+    if write {
+        mb.require_write()?;
+    }
     let creds = if mb.is_shared() {
         u.creds.clone()
     } else {
@@ -1043,7 +1049,7 @@ pub(crate) async fn list_events(
     Path((mailbox_id, calendar_id)): Path<(String, String)>,
     Query(q): Query<EventsQuery>,
 ) -> ApiResult {
-    let (mb, creds) = resolve(&s, &u, &mailbox_id).await?;
+    let (mb, creds) = resolve(&s, &u, &mailbox_id, false).await?;
     let (Some(after_raw), Some(before_raw)) = (&q.after, &q.before) else {
         return Err(invalid());
     };
@@ -1434,7 +1440,7 @@ pub(crate) async fn create_event(
     Path((mailbox_id, calendar_id)): Path<(String, String)>,
     Json(b): Json<EventBody>,
 ) -> ApiResult {
-    let (mb, creds) = resolve(&s, &u, &mailbox_id).await?;
+    let (mb, creds) = resolve(&s, &u, &mailbox_id, true).await?;
     let input = validate(b)?;
     if input.recurrence_rule.is_some() {
         return Err(invalid());
@@ -1495,7 +1501,7 @@ pub(crate) async fn update_event(
     Path((mailbox_id, calendar_id, event_id)): Path<(String, String, String)>,
     Json(b): Json<EventBody>,
 ) -> ApiResult {
-    let (mb, creds) = resolve(&s, &u, &mailbox_id).await?;
+    let (mb, creds) = resolve(&s, &u, &mailbox_id, true).await?;
     let recurrence_changed = b.recurrence_changed;
     let input = validate(b)?;
     // Per-calendar booking lock (M2), as in create: the read,
@@ -1589,7 +1595,7 @@ pub(crate) async fn delete_event(
     Extension(u): Extension<CurrentUser>,
     Path((mailbox_id, calendar_id, event_id)): Path<(String, String, String)>,
 ) -> ApiResult {
-    let (mb, creds) = resolve(&s, &u, &mailbox_id).await?;
+    let (mb, creds) = resolve(&s, &u, &mailbox_id, true).await?;
     // Per-calendar booking lock (M2), as in create.
     let guard = crate::booking::calendar_lock(&mailbox_id, &calendar_id).await;
     let existing = s

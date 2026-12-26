@@ -3,7 +3,7 @@
 //! (plain text and HTML): the editor saves whichever form the user
 //! edited, and the server derives the other, so the composer can append
 //! the right form for its mode without converting at send time.
-use crate::{apply, owned_account, ApiError, ApiResult, CurrentUser, S};
+use crate::{apply, owned_account, owned_account_write, ApiError, ApiResult, CurrentUser, S};
 use axum::{
     extract::{Path, State},
     response::IntoResponse,
@@ -80,7 +80,7 @@ pub(crate) async fn set(
     Path(mailbox_id): Path<String>,
     Json(b): Json<SignatureBody>,
 ) -> ApiResult {
-    let _account = owned_account(&s, &u, &mailbox_id).await?;
+    let _account = owned_account_write(&s, &u, &mailbox_id).await?;
     if b.text.chars().count() > MAX_SIGNATURE_CHARS || b.html.chars().count() > MAX_SIGNATURE_CHARS
     {
         return Err(ApiError(

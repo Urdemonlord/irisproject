@@ -2,9 +2,13 @@
 //! on one calendar (see migration 024). Authenticated handlers
 //! manage pages and bookings; two public handlers serve the slug.
 //!
-//! Access is the same chokepoint as mail and calendar:
-//! `owned_mailbox` per handler, nonmember 404, so a page in a
-//! mailbox the user cannot open does not exist for them.
+//! Access is the same chokepoint as mail and calendar, at the
+//! manage level (bug-hunt L3): `owned_mailbox_manage` per
+//! handler, so only the personal owner or a shared-mailbox
+//! owner manages pages and sees guest bookings. An editor or
+//! viewer on the shared mailbox gets 403, a nonmember 404, so a
+//! page in a mailbox the user cannot open does not exist for
+//! them and guest PII never reaches read or write-only members.
 //!
 //! A guest has no session, so the public handlers cannot use
 //! session credentials. Creating a page therefore mints a
@@ -50,8 +54,8 @@
 //! pending cleanup, never a success with no cancel handle.
 use crate::email_address::valid_compose_address;
 use crate::{
-    check_read_limit, client_ip, mailbox_creds, owned_mailbox, ApiError, ApiResult, AppState,
-    Creds, CurrentUser, S,
+    check_read_limit, client_ip, mailbox_creds, owned_mailbox_manage, ApiError, ApiResult,
+    AppState, Creds, CurrentUser, S,
 };
 use axum::{
     extract::{ConnectInfo, Path, State},
@@ -952,16 +956,20 @@ async fn load_page(s: &AppState, page_id: &str) -> Result<Option<PageRow>, ApiEr
     )
 }
 
-/// Load a page and run the mailbox access chokepoint: a page in
+/// Load a page and run the mailbox manage chokepoint: a page in
 /// a mailbox the user cannot open is a 404, same as a missing
-/// page, so existence never leaks to nonmembers.
+/// page, so existence never leaks to nonmembers. An editor or
+/// viewer on a shared mailbox gets 403: booking pages and guest
+/// bookings are owner-only (bug-hunt L3). Every authenticated
+/// page handler (update, delete, list bookings, cancel booking)
+/// goes through here.
 async fn accessible_page(
     s: &AppState,
     u: &CurrentUser,
     page_id: &str,
 ) -> Result<PageRow, ApiError> {
     let page = load_page(s, page_id).await?.ok_or_else(not_found)?;
-    owned_mailbox(s, u, &page.mailbox_id).await?;
+    owned_mailbox_manage(s, u, &page.mailbox_id).await?;
     Ok(page)
 }
 
@@ -1196,7 +1204,8 @@ async fn sweep_credential_orphans(s: &AppState) {
 }
 
 /// GET /api/v1/booking/pages: pages in every mailbox the user
-/// can open (own personal plus shared grants).
+/// owns (own personal plus shared mailboxes where the grant is
+/// owner). Editor and viewer grants do not list pages.
 pub(crate) async fn list_pages(State(s): S, Extension(u): Extension<CurrentUser>) -> ApiResult {
     check_read_limit(&s, &u).await?;
     sweep_credential_orphans(&s).await;
@@ -1205,7 +1214,8 @@ pub(crate) async fn list_pages(State(s): S, Extension(u): Extension<CurrentUser>
          WHERE pm.status = 'active' \
            AND (pm.user_id = ? \
                 OR EXISTS (SELECT 1 FROM mailbox_access ma \
-                           WHERE ma.mailbox_id = pm.id AND ma.user_id = ?)) \
+                           WHERE ma.mailbox_id = pm.id AND ma.user_id = ? \
+                             AND ma.access_role IN ('owner', 'manager'))) \
          ORDER BY bp.created_at, bp.id"
     ))
     .bind(&u.user_id)
@@ -1282,7 +1292,7 @@ pub(crate) async fn create_page(
     Extension(u): Extension<CurrentUser>,
     Json(b): Json<CreatePageBody>,
 ) -> ApiResult {
-    let mb = owned_mailbox(&s, &u, &b.mailbox_id).await?;
+    let mb = owned_mailbox_manage(&s, &u, &b.mailbox_id).await?;
     // Shared: the member's own login opens the group account.
     // Personal: that mailbox's session credential, locked -> 403.
     let creds = if mb.is_shared() {

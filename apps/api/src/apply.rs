@@ -1171,6 +1171,9 @@ pub(crate) async fn create_label(
     let mb = mailbox::load_mailbox_for_user(&s.pool, mailbox_id, &u.user_id)
         .await?
         .ok_or(ApiError(StatusCode::NOT_FOUND, "not_found"))?;
+    if !mb.can_write() {
+        return Err(ApiError(StatusCode::FORBIDDEN, "forbidden"));
+    }
     let name = organize::clean_label(name)?;
     match mb
         .plan_create_label(&name, MAX_LABELS)
@@ -1220,6 +1223,9 @@ pub(crate) async fn delete_label(
     let mb = mailbox::load_mailbox_for_user(&s.pool, mailbox_id, &u.user_id)
         .await?
         .ok_or(ApiError(StatusCode::NOT_FOUND, "not_found"))?;
+    if !mb.can_write() {
+        return Err(ApiError(StatusCode::FORBIDDEN, "forbidden"));
+    }
     let name = organize::clean_label(name)?;
     let creds = mailbox_creds(u, mailbox_id)?;
     if mb.find_label(&name).is_none() {
@@ -1313,6 +1319,9 @@ pub(crate) async fn create_filter(
     let mb = mailbox::load_mailbox_for_user(&s.pool, mailbox_id, &u.user_id)
         .await?
         .ok_or(ApiError(StatusCode::NOT_FOUND, "not_found"))?;
+    if !mb.can_write() {
+        return Err(ApiError(StatusCode::FORBIDDEN, "forbidden"));
+    }
     let creds = mailbox_creds(u, mailbox_id)?;
     mb.plan_create_filter(
         field,
@@ -1418,6 +1427,9 @@ pub(crate) async fn delete_filter(
     let mb = mailbox::load_mailbox_for_user(&s.pool, mailbox_id, &u.user_id)
         .await?
         .ok_or(ApiError(StatusCode::NOT_FOUND, "not_found"))?;
+    if !mb.can_write() {
+        return Err(ApiError(StatusCode::FORBIDDEN, "forbidden"));
+    }
     let creds = mailbox_creds(u, mailbox_id)?;
     if mb.find_filter(filter_id).is_none() {
         return Err(ApiError(StatusCode::NOT_FOUND, "not_found"));
@@ -1460,9 +1472,12 @@ pub(crate) async fn set_signature(
     text: &str,
     html: &str,
 ) -> Result<crate::signatures::SignatureBody, ApiError> {
-    mailbox::load_mailbox_for_user(&s.pool, mailbox_id, &u.user_id)
+    let mb = mailbox::load_mailbox_for_user(&s.pool, mailbox_id, &u.user_id)
         .await?
         .ok_or(ApiError(StatusCode::NOT_FOUND, "not_found"))?;
+    if !mb.can_write() {
+        return Err(ApiError(StatusCode::FORBIDDEN, "forbidden"));
+    }
     let (text, html) = crate::signatures::derive_forms(text, html);
     let cleared = text.is_empty() && html.trim().is_empty();
     if cleared {
@@ -2075,8 +2090,10 @@ async fn mark_failed_or_release(s: &AppState, row: &sending_db::PendingSend, rea
 /// Dispatch decision for the shared-access re-check. Anything
 /// that cannot confirm access blocks the send: `CheckFailed`
 /// defers for retry, the rest fail the row. Only a confirmed
-/// personal mailbox, or a shared mailbox the sender still holds
-/// a grant for, proceeds.
+/// personal mailbox, or a shared mailbox where the sender still
+/// holds an editor or owner grant, proceeds: a sender demoted
+/// to viewer (or revoked) after queueing must not send as the
+/// group (bug-hunt L3).
 #[derive(Debug, PartialEq, Eq)]
 enum DispatchGate {
     Proceed,
@@ -2085,11 +2102,18 @@ enum DispatchGate {
     CheckFailed,
 }
 
-fn dispatch_gate(state: &Result<Option<(String, i64)>, sqlx::Error>) -> DispatchGate {
+fn dispatch_gate(state: &Result<Option<(String, Option<String>)>, sqlx::Error>) -> DispatchGate {
     match state {
         Err(_) => DispatchGate::CheckFailed,
         Ok(None) => DispatchGate::MailboxMissing,
-        Ok(Some((kind, has))) if kind == "shared" && *has == 0 => DispatchGate::SharedAccessRevoked,
+        Ok(Some((kind, role)))
+            if kind == "shared"
+                && !role
+                    .as_deref()
+                    .is_some_and(iris_database::shared::access_can_write) =>
+        {
+            DispatchGate::SharedAccessRevoked
+        }
         Ok(Some(_)) => DispatchGate::Proceed,
     }
 }
@@ -2123,10 +2147,12 @@ async fn deliver_pending_send(s: &AppState, row: &sending_db::PendingSend) -> Re
     // Fail closed: a query error defers for retry and a missing
     // mailbox row fails the send, because neither can confirm
     // the sender still holds the mailbox it claims to send as.
-    let shared_state: Result<Option<(String, i64)>, sqlx::Error> = sqlx::query_as(
-        "SELECT pm.kind, EXISTS (SELECT 1 FROM mailbox_access ma \
-                                 WHERE ma.mailbox_id = pm.id AND ma.user_id = ?) \
-         FROM permanent_mailboxes pm WHERE pm.id = ?",
+    let shared_state: Result<Option<(String, Option<String>)>, sqlx::Error> = sqlx::query_as(
+        "SELECT pm.kind, ma.access_role \
+         FROM permanent_mailboxes pm \
+         LEFT JOIN mailbox_access ma \
+                ON ma.mailbox_id = pm.id AND ma.user_id = ? \
+         WHERE pm.id = ?",
     )
     .bind(&row.user_id)
     .bind(&row.mailbox_id)
@@ -3397,11 +3423,15 @@ mod dispatch_gate_tests {
     #[test]
     fn confirmed_access_proceeds() {
         assert_eq!(
-            dispatch_gate(&Ok(Some(("personal".into(), 0)))),
+            dispatch_gate(&Ok(Some(("personal".into(), None)))),
             DispatchGate::Proceed
         );
         assert_eq!(
-            dispatch_gate(&Ok(Some(("shared".into(), 1)))),
+            dispatch_gate(&Ok(Some(("shared".into(), Some("editor".into()))))),
+            DispatchGate::Proceed
+        );
+        assert_eq!(
+            dispatch_gate(&Ok(Some(("shared".into(), Some("owner".into()))))),
             DispatchGate::Proceed
         );
     }
@@ -3409,7 +3439,12 @@ mod dispatch_gate_tests {
     #[test]
     fn revoked_shared_access_fails_the_send() {
         assert_eq!(
-            dispatch_gate(&Ok(Some(("shared".into(), 0)))),
+            dispatch_gate(&Ok(Some(("shared".into(), None)))),
+            DispatchGate::SharedAccessRevoked
+        );
+        // Demoted to viewer after queueing: same refusal.
+        assert_eq!(
+            dispatch_gate(&Ok(Some(("shared".into(), Some("viewer".into()))))),
             DispatchGate::SharedAccessRevoked
         );
     }

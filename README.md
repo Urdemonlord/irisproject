@@ -357,7 +357,7 @@ all-day, location, description, attendees, daily/weekly/monthly
 recurrence, and a reminder. Creating an event with attendees
 sends them an invite mail from the mailbox address.
 
-Booking pages sit under the agenda: an owner creates a page (slug,
+Booking pages sit under the agenda: a mailbox owner creates a page (slug,
 duration, time zone, buffer, minimum notice, working hours) on one
 calendar and shares its `#/book/:slug` link. Guests book without an
 account, see slots grouped by day in their own time zone, and get a
@@ -386,9 +386,23 @@ and audit in one transaction; a failure after the Stalwart write
 is audited with `mirror_failed` and repeating the PATCH
 reconciles. Rename needs the Stalwart admin credential too, so
 the name cannot drift between IRIS and Stalwart.
-Admins add and remove member-role people; only the owner manages
-owner/admin access. Send-as-shared is audited with the member as
-actor. Aliases, unlock, and unlink stay personal-mailbox only.
+Each grant carries a role. A viewer reads mail and calendar only.
+An editor also changes mail (send, draft, move, seen, star, labels,
+folders, filters, signature, calendar events). An owner also
+manages booking pages, including guest bookings, and grants for
+that mailbox. Grants default to editor; re-granting a member with
+a new role changes it. Legacy grants migrate in place: the old
+default member role becomes editor, so a working team keeps
+changing mail, and manager becomes owner. Only booking-page and
+grant management move to owner. Company admins and grant owners
+add and remove member-role people; only the company owner manages
+company owner/admin access. Send-as-shared is audited with the
+member as actor, and a queued send re-checks the write role at
+dispatch, so a sender demoted to viewer does not send as the
+group. Aliases, unlock, and unlink stay personal-mailbox only.
+Stalwart membership itself has no role split, so direct IMAP/JMAP
+group access is not role-gated; the roles are enforced on every
+IRIS API path.
 
 ```text
 GET    /api/v1/company/shared-mailboxes                    -> list with members (owner/admin)

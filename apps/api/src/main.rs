@@ -1411,13 +1411,13 @@ async fn mailboxes(State(s): S, Extension(u): Extension<CurrentUser>) -> ApiResu
     // Own personal mailboxes plus shared mailboxes the user holds
     // a grant for (Slice 3). A shared mailbox is never primary
     // and is always unlocked: the member's own login opens it.
-    let rows: Vec<(String, String, String, String, String)> = sqlx::query_as(
-        "SELECT id,email_address,status,kind,display_name FROM permanent_mailboxes \
-         WHERE user_id=? \
-            OR (kind='shared' AND EXISTS (SELECT 1 FROM mailbox_access ma \
-                                          WHERE ma.mailbox_id=permanent_mailboxes.id \
-                                            AND ma.user_id=?)) \
-         ORDER BY created_at",
+    let rows: Vec<(String, String, String, String, String, Option<String>)> = sqlx::query_as(
+        "SELECT pm.id,pm.email_address,pm.status,pm.kind,pm.display_name,ma.access_role \
+         FROM permanent_mailboxes pm \
+         LEFT JOIN mailbox_access ma \
+                ON ma.mailbox_id=pm.id AND ma.user_id=? \
+         WHERE pm.user_id=? OR (pm.kind='shared' AND ma.user_id IS NOT NULL) \
+         ORDER BY pm.created_at",
     )
     .bind(&u.user_id)
     .bind(&u.user_id)
@@ -1425,13 +1425,20 @@ async fn mailboxes(State(s): S, Extension(u): Extension<CurrentUser>) -> ApiResu
     .await?;
     let list: Vec<_> = rows
         .into_iter()
-        .map(|(id, email, status, kind, display_name)| {
+        .map(|(id, email, status, kind, display_name, grant_role)| {
+            // The caller's role on this mailbox (viewer, editor,
+            // or owner), so the web can show it and hide write
+            // actions a viewer cannot use. The server gates
+            // every write regardless.
+            let access_role =
+                iris_database::shared::normalize_access_role(&kind, grant_role.as_deref());
             json!({
                 "id": id,
                 "email_address": email,
                 "status": status,
                 "kind": kind,
                 "display_name": display_name,
+                "access_role": access_role,
                 // The primary is the mailbox this login signed in with;
                 // it can never be unlinked. `unlocked` tells the web
                 // whether this session holds the mailbox's app password.
@@ -1447,15 +1454,49 @@ async fn mailboxes(State(s): S, Extension(u): Extension<CurrentUser>) -> ApiResu
 /// its address. Compose also needs the address for the From
 /// header; most handlers only need the account id (see
 /// `owned_account`). `kind` is 'personal' or 'shared' (Slice 3).
+/// `access_role` is the caller's role on it (migration 030,
+/// bug-hunt L3): 'viewer' reads only, 'editor' also changes
+/// mail, 'owner' also manages booking pages and grants. A
+/// personal mailbox is always 'owner' for its user.
 pub(crate) struct OwnedMailbox {
     pub(crate) account_id: String,
     pub(crate) email: String,
     pub(crate) kind: String,
+    pub(crate) access_role: String,
 }
 
 impl OwnedMailbox {
     pub(crate) fn is_shared(&self) -> bool {
         self.kind == "shared"
+    }
+
+    pub(crate) fn can_write(&self) -> bool {
+        iris_database::shared::access_can_write(&self.access_role)
+    }
+
+    pub(crate) fn can_manage(&self) -> bool {
+        iris_database::shared::access_can_manage(&self.access_role)
+    }
+
+    /// 403 when the caller is a viewer on this mailbox. A viewer
+    /// may open it, so the refusal is a plain forbidden, not the
+    /// nonmember 404.
+    pub(crate) fn require_write(&self) -> Result<(), ApiError> {
+        if self.can_write() {
+            Ok(())
+        } else {
+            Err(ApiError(StatusCode::FORBIDDEN, "forbidden"))
+        }
+    }
+
+    /// 403 when the caller is not an owner of this mailbox
+    /// (booking pages and grants are owner-only).
+    pub(crate) fn require_manage(&self) -> Result<(), ApiError> {
+        if self.can_manage() {
+            Ok(())
+        } else {
+            Err(ApiError(StatusCode::FORBIDDEN, "forbidden"))
+        }
     }
 }
 
@@ -1463,42 +1504,83 @@ impl OwnedMailbox {
 /// the user's own active personal mailbox, or an active shared
 /// mailbox they hold a `mailbox_access` grant for. A nonmember
 /// gets the same 404 as a missing mailbox, so existence and
-/// content never leak. Read fresh per request: revocation
-/// denies the next request, no cache to go stale.
+/// content never leak. Read fresh per request: revocation and
+/// role changes deny the next request, no cache to go stale.
+/// This is the read gate; write handlers use
+/// `owned_mailbox_write`, booking and grant management use
+/// `owned_mailbox_manage`.
 pub(crate) async fn owned_mailbox(
     s: &AppState,
     u: &CurrentUser,
     mailbox_id: &str,
 ) -> Result<OwnedMailbox, ApiError> {
-    sqlx::query_as::<_, (String, String, String)>(
-        "SELECT mail_server_account_id, email_address, kind FROM permanent_mailboxes \
-         WHERE id=? AND status='active' \
-           AND (user_id=? \
-                OR EXISTS (SELECT 1 FROM mailbox_access ma \
-                           WHERE ma.mailbox_id=permanent_mailboxes.id \
-                             AND ma.user_id=?))",
+    sqlx::query_as::<_, (String, String, String, Option<String>)>(
+        "SELECT pm.mail_server_account_id, pm.email_address, pm.kind, ma.access_role \
+         FROM permanent_mailboxes pm \
+         LEFT JOIN mailbox_access ma \
+                ON ma.mailbox_id=pm.id AND ma.user_id=? \
+         WHERE pm.id=? AND pm.status='active' \
+           AND (pm.user_id=? OR ma.user_id IS NOT NULL)",
     )
-    .bind(mailbox_id)
     .bind(&u.user_id)
+    .bind(mailbox_id)
     .bind(&u.user_id)
     .fetch_optional(&s.pool)
     .await?
-    .map(|(account_id, email, kind)| OwnedMailbox {
-        account_id,
-        email,
-        kind,
+    .map(|(account_id, email, kind, grant_role)| {
+        let access_role =
+            iris_database::shared::normalize_access_role(&kind, grant_role.as_deref()).to_string();
+        OwnedMailbox {
+            account_id,
+            email,
+            kind,
+            access_role,
+        }
     })
     .ok_or(ApiError(StatusCode::NOT_FOUND, "not_found"))
 }
 
-/// Access check: returns the mail-server account id only if the
-/// user owns the mailbox or holds a shared grant for it.
+/// Read gate, account id only.
 pub(crate) async fn owned_account(
     s: &AppState,
     u: &CurrentUser,
     mailbox_id: &str,
 ) -> Result<String, ApiError> {
     Ok(owned_mailbox(s, u, mailbox_id).await?.account_id)
+}
+
+/// Write gate: like `owned_mailbox`, plus the caller must be an
+/// editor or owner. A viewer gets 403; a nonmember still 404.
+pub(crate) async fn owned_mailbox_write(
+    s: &AppState,
+    u: &CurrentUser,
+    mailbox_id: &str,
+) -> Result<OwnedMailbox, ApiError> {
+    let mb = owned_mailbox(s, u, mailbox_id).await?;
+    mb.require_write()?;
+    Ok(mb)
+}
+
+/// Write gate, account id only.
+pub(crate) async fn owned_account_write(
+    s: &AppState,
+    u: &CurrentUser,
+    mailbox_id: &str,
+) -> Result<String, ApiError> {
+    Ok(owned_mailbox_write(s, u, mailbox_id).await?.account_id)
+}
+
+/// Manage gate: like `owned_mailbox`, plus the caller must be an
+/// owner. Booking pages (including guest bookings) and grants
+/// are owner-only; editor and viewer get 403, nonmember 404.
+pub(crate) async fn owned_mailbox_manage(
+    s: &AppState,
+    u: &CurrentUser,
+    mailbox_id: &str,
+) -> Result<OwnedMailbox, ApiError> {
+    let mb = owned_mailbox(s, u, mailbox_id).await?;
+    mb.require_manage()?;
+    Ok(mb)
 }
 
 /// Fixed-window limiter for authenticated message reads, reusing the same

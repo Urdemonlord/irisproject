@@ -2548,6 +2548,8 @@ type LinkedMailbox = {
   unlocked: boolean
   kind?: string
   display_name?: string
+  /** Caller's role on this mailbox: viewer, editor, or owner. */
+  access_role?: string
 }
 
 /** Signed-in account, kept while switching folders so each switch skips two requests. `is_admin` only decides whether the Admin nav link shows; the server gates the admin endpoints. `boxes` is every mailbox linked to this login, primary first; `mb` is the active one. */
@@ -3877,7 +3879,7 @@ async function manageMailboxes() {
                 : 'Locked'
         const label =
           isShared && b.display_name
-            ? `${b.display_name} <${b.email_address}>`
+            ? `${b.display_name} <${b.email_address}>${b.access_role ? ` (${b.access_role})` : ''}`
             : b.email_address
         const row = h(
           'div',
@@ -12101,6 +12103,19 @@ async function renderAdmin() {
           ),
         ),
       ) as HTMLSelectElement
+      // Grant role: viewer reads only, editor changes mail,
+      // owner also manages booking pages and grants. Editor is
+      // the default, matching the old member default.
+      const rolePick = h(
+        'select',
+        {
+          className: 'org-select',
+          'aria-label': `Role in ${mb.email_address}`,
+        },
+        ...['viewer', 'editor', 'owner'].map((role) =>
+          h('option', { value: role, selected: role === 'editor' }, role),
+        ),
+      ) as HTMLSelectElement
       const addBtn = btn('btn btn-secondary btn-sm', 'Add member', undefined, {
         disabled: candidates.length === 0,
         onclick: async () => {
@@ -12109,7 +12124,10 @@ async function renderAdmin() {
               `/api/v1/company/shared-mailboxes/${encodeURIComponent(mb.id)}/members`,
               {
                 method: 'POST',
-                body: JSON.stringify({ user_id: pick.value }),
+                body: JSON.stringify({
+                  user_id: pick.value,
+                  access_role: rolePick.value,
+                }),
               },
             )
             toast('Member added.')
@@ -12123,35 +12141,71 @@ async function renderAdmin() {
         'span',
         { className: 'admin-actions' },
         ...(mb.members.length
-          ? mb.members.flatMap((m) => [
-              h(
-                'span',
-                {},
-                `${m.display_name} <${m.email}> (${m.access_role})`,
-              ),
-              btn('btn btn-ghost btn-sm', 'Remove', undefined, {
-                onclick: async () => {
-                  if (
-                    !(await confirmDialog(
-                      `Remove ${m.email} from ${mb.email_address}?`,
-                      'They lose access to this shared mailbox right away. Their own mailbox is untouched.',
-                      'Remove member',
-                    ))
-                  )
-                    return
-                  try {
-                    await api(
-                      `/api/v1/company/shared-mailboxes/${encodeURIComponent(mb.id)}/members/${encodeURIComponent(m.user_id)}`,
-                      { method: 'DELETE' },
-                    )
-                    toast('Member removed.')
-                    void renderAdmin()
-                  } catch (err) {
-                    toast(adminError(err))
-                  }
+          ? mb.members.flatMap((m) => {
+              const roleSelect = h(
+                'select',
+                {
+                  className: 'org-select',
+                  'aria-label': `Role of ${m.email} in ${mb.email_address}`,
                 },
-              }),
-            ])
+                ...['viewer', 'editor', 'owner'].map((role) =>
+                  h(
+                    'option',
+                    { value: role, selected: role === m.access_role },
+                    role,
+                  ),
+                ),
+              ) as HTMLSelectElement
+              roleSelect.onchange = async () => {
+                try {
+                  await api(
+                    `/api/v1/company/shared-mailboxes/${encodeURIComponent(mb.id)}/members`,
+                    {
+                      method: 'POST',
+                      body: JSON.stringify({
+                        user_id: m.user_id,
+                        access_role: roleSelect.value,
+                      }),
+                    },
+                  )
+                  toast('Role updated.')
+                  void renderAdmin()
+                } catch (err) {
+                  toast(adminError(err))
+                  void renderAdmin()
+                }
+              }
+              return [
+                h(
+                  'span',
+                  {},
+                  `${m.display_name} <${m.email}> (${m.access_role})`,
+                ),
+                roleSelect,
+                btn('btn btn-ghost btn-sm', 'Remove', undefined, {
+                  onclick: async () => {
+                    if (
+                      !(await confirmDialog(
+                        `Remove ${m.email} from ${mb.email_address}?`,
+                        'They lose access to this shared mailbox right away. Their own mailbox is untouched.',
+                        'Remove member',
+                      ))
+                    )
+                      return
+                    try {
+                      await api(
+                        `/api/v1/company/shared-mailboxes/${encodeURIComponent(mb.id)}/members/${encodeURIComponent(m.user_id)}`,
+                        { method: 'DELETE' },
+                      )
+                      toast('Member removed.')
+                      void renderAdmin()
+                    } catch (err) {
+                      toast(adminError(err))
+                    }
+                  },
+                }),
+              ]
+            })
           : [h('span', { className: 'muted' }, 'No members yet.')]),
       )
       const editBtn = btn('btn btn-ghost btn-sm', 'Name & quota', undefined, {
@@ -12203,7 +12257,14 @@ async function renderAdmin() {
         `${mb.display_name} <${mb.email_address}>`,
         fmtBytes(mb.quota_bytes),
         memberCell,
-        h('span', { className: 'admin-actions' }, pick, addBtn, editBtn),
+        h(
+          'span',
+          { className: 'admin-actions' },
+          pick,
+          rolePick,
+          addBtn,
+          editBtn,
+        ),
       ]
     })
 

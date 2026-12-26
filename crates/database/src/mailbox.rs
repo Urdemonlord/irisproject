@@ -85,6 +85,11 @@ pub struct Mailbox {
     pub user_id: Option<String>,
     /// 'personal' or 'shared'.
     pub kind: String,
+    /// The caller's access role on this mailbox (migration 030):
+    /// 'viewer', 'editor', or 'owner'. Personal mailboxes load
+    /// as 'owner'; a shared mailbox loads with the caller's
+    /// grant role, normalized from the legacy values.
+    pub access_role: String,
     pub display_name: String,
     pub email: String,
     pub account_id: String,
@@ -119,7 +124,8 @@ pub struct AliasPlan {
 
 type AliasRow = (String, String, String, String, String, i64, String);
 
-/// (id, owner, kind, display_name, email, account_id, status)
+/// (id, owner, kind, display_name, email, account_id, status,
+/// caller grant role, shared only)
 type MailboxRow = (
     String,
     Option<String>,
@@ -128,6 +134,7 @@ type MailboxRow = (
     String,
     String,
     String,
+    Option<String>,
 );
 
 fn alias_from_row(
@@ -149,6 +156,18 @@ impl Mailbox {
     /// through `mailbox_access`, credential is the member's own.
     pub fn is_shared(&self) -> bool {
         self.kind == "shared"
+    }
+
+    /// True when the caller may change mail in this mailbox
+    /// (editor or owner; viewer is read-only, bug-hunt L3).
+    pub fn can_write(&self) -> bool {
+        crate::shared::access_can_write(&self.access_role)
+    }
+
+    /// True when the caller may manage booking pages and grants
+    /// for this mailbox (owner only, bug-hunt L3).
+    pub fn can_manage(&self) -> bool {
+        crate::shared::access_can_manage(&self.access_role)
     }
 
     /// Pure: decide whether `address` (already normalized to
@@ -357,21 +376,24 @@ pub async fn load_mailbox_for_user(
 ) -> Result<Option<Mailbox>, SqlxError> {
     let row: Option<MailboxRow> = sqlx::query_as(
         "SELECT pm.id, pm.user_id, pm.kind, pm.display_name, pm.email_address, \
-                    pm.mail_server_account_id, pm.status \
+                    pm.mail_server_account_id, pm.status, ma.access_role \
              FROM permanent_mailboxes pm \
+             LEFT JOIN mailbox_access ma \
+                    ON ma.mailbox_id=pm.id AND ma.user_id=? \
              WHERE pm.id=? AND pm.status='active' \
-               AND (pm.user_id=? \
-                    OR EXISTS (SELECT 1 FROM mailbox_access ma \
-                               WHERE ma.mailbox_id=pm.id AND ma.user_id=?))",
+               AND (pm.user_id=? OR ma.user_id IS NOT NULL)",
     )
-    .bind(mailbox_id)
     .bind(user_id)
+    .bind(mailbox_id)
     .bind(user_id)
     .fetch_optional(pool)
     .await?;
-    let Some((id, owner_id, kind, display_name, email, account_id, status)) = row else {
+    let Some((id, owner_id, kind, display_name, email, account_id, status, grant_role)) = row
+    else {
         return Ok(None);
     };
+    let access_role =
+        crate::shared::normalize_access_role(&kind, grant_role.as_deref()).to_string();
     let aliases = load_aliases_of_mailbox(pool, &id).await?;
     let labels = load_labels_of_mailbox(pool, &id).await?;
     let filters = load_filters_of_mailbox(pool, &id).await?;
@@ -380,6 +402,7 @@ pub async fn load_mailbox_for_user(
         id,
         user_id: owner_id,
         kind,
+        access_role,
         display_name,
         email,
         account_id,
@@ -400,13 +423,14 @@ pub async fn load_mailbox(
 ) -> Result<Option<Mailbox>, SqlxError> {
     let row: Option<MailboxRow> = sqlx::query_as(
         "SELECT id, user_id, kind, display_name, email_address, \
-                    mail_server_account_id, status \
+                    mail_server_account_id, status, NULL \
              FROM permanent_mailboxes WHERE id=?",
     )
     .bind(mailbox_id)
     .fetch_optional(pool)
     .await?;
-    let Some((id, owner_id, kind, display_name, email, account_id, status)) = row else {
+    let Some((id, owner_id, kind, display_name, email, account_id, status, _grant_role)) = row
+    else {
         return Ok(None);
     };
     let aliases = load_aliases_of_mailbox(pool, &id).await?;
@@ -416,10 +440,20 @@ pub async fn load_mailbox(
         Some(owner) => load_signature(pool, owner, &id).await?,
         None => None,
     };
+    // No caller grant is known on this admin load: a personal
+    // mailbox is owner-shaped, a shared one loads read-only so
+    // no write gate can pass on this snapshot by accident. The
+    // caller checks its own authority (see `delete_alias`).
+    let access_role = if kind == "shared" {
+        "viewer".to_string()
+    } else {
+        "owner".to_string()
+    };
     Ok(Some(Mailbox {
         id,
         user_id: owner_id,
         kind,
+        access_role,
         display_name,
         email,
         account_id,
@@ -972,6 +1006,7 @@ mod tests {
             id: "mb1".to_string(),
             user_id: Some("u1".to_string()),
             kind: "personal".to_string(),
+            access_role: "owner".to_string(),
             display_name: String::new(),
             email: "me@x.id".to_string(),
             account_id: "acct-me".to_string(),

@@ -1,8 +1,8 @@
 //! Folders, message actions (move / read / delete), drafts and sending.
 use crate::email_address::valid_compose_address;
 use crate::{
-    check_read_limit, mailbox_creds, owned_account, owned_mailbox, valid_message_id, ApiError,
-    ApiResult, AppState, CurrentUser, S,
+    check_read_limit, mailbox_creds, owned_account, owned_account_write, owned_mailbox_write,
+    valid_message_id, ApiError, ApiResult, AppState, CurrentUser, S,
 };
 use axum::{
     extract::{Path, State},
@@ -62,7 +62,7 @@ pub(crate) async fn move_message(
     Path((mailbox_id, id)): Path<(String, String)>,
     Json(b): Json<MoveBody>,
 ) -> ApiResult {
-    let account = owned_account(&s, &u, &mailbox_id).await?;
+    let account = owned_account_write(&s, &u, &mailbox_id).await?;
     let creds = mailbox_creds(&u, &mailbox_id)?;
     message_id(&id)?;
     if let Some(target) = b.folder_id {
@@ -103,7 +103,7 @@ pub(crate) async fn set_seen(
     Path((mailbox_id, id)): Path<(String, String)>,
     Json(b): Json<SeenBody>,
 ) -> ApiResult {
-    let account = owned_account(&s, &u, &mailbox_id).await?;
+    let account = owned_account_write(&s, &u, &mailbox_id).await?;
     let creds = mailbox_creds(&u, &mailbox_id)?;
     message_id(&id)?;
     s.jmap
@@ -118,7 +118,7 @@ pub(crate) async fn delete_message(
     Extension(u): Extension<CurrentUser>,
     Path((mailbox_id, id)): Path<(String, String)>,
 ) -> ApiResult {
-    let account = owned_account(&s, &u, &mailbox_id).await?;
+    let account = owned_account_write(&s, &u, &mailbox_id).await?;
     let creds = mailbox_creds(&u, &mailbox_id)?;
     message_id(&id)?;
     let roles = s
@@ -580,7 +580,7 @@ pub(crate) async fn save_draft(
     headers: HeaderMap,
     Json(b): Json<ComposeBody>,
 ) -> ApiResult {
-    let mb = owned_mailbox(&s, &u, &mailbox_id).await?;
+    let mb = owned_mailbox_write(&s, &u, &mailbox_id).await?;
     let creds = mailbox_creds(&u, &mailbox_id)?;
     // Draft-create idempotency (finding 28): a save whose
     // response was lost must replay to the same draft, not
@@ -687,7 +687,7 @@ pub(crate) async fn send(
     headers: HeaderMap,
     Json(b): Json<ComposeBody>,
 ) -> ApiResult {
-    let mb = owned_mailbox(&s, &u, &mailbox_id).await?;
+    let mb = owned_mailbox_write(&s, &u, &mailbox_id).await?;
     let creds = mailbox_creds(&u, &mailbox_id)?;
     let (c, _draft) = build(&mb.email, b.clone())?;
     if c.to.is_empty() && c.cc.is_empty() && c.bcc.is_empty() {

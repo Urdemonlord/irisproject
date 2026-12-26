@@ -12,6 +12,13 @@
 //!
 //! A shared mailbox has no owner and no credential. Members open
 //! it with their own login; the JMAP account id is the group's.
+//!
+//! Grant roles (migration 030, bug-hunt L3): `viewer` reads only,
+//! `editor` also changes mail, `owner` also manages booking pages
+//! and grants for this mailbox. The legacy roles map onto them:
+//! `member` (the old default) is `editor`, `manager` is `owner`,
+//! so a team that worked before keeps working and only booking
+//! and grant management move to owner.
 
 use crate::session::SqliteTx;
 use sqlx::sqlite::SqlitePool;
@@ -44,6 +51,37 @@ pub struct SharedMember {
 const SHARED_COLS: &str = "id, email_address, display_name, mail_server_account_id, \
                            status, quota_bytes, created_at";
 
+/// Canonical access role for a mailbox the caller opens. A
+/// personal mailbox is always `owner` for its user. A shared
+/// grant keeps `viewer`/`editor`/`owner`; legacy `manager` reads
+/// as `owner` and legacy `member` (the old default), a missing
+/// role, or any unknown value reads as `editor`, matching the
+/// migration 030 mapping so code and data agree even on a row
+/// written before the migration ran.
+pub fn normalize_access_role(kind: &str, role: Option<&str>) -> &'static str {
+    if kind != "shared" {
+        return "owner";
+    }
+    match role {
+        Some("viewer") => "viewer",
+        Some("owner") | Some("manager") => "owner",
+        _ => "editor",
+    }
+}
+
+/// True when the role may change mail: editor and owner. Viewer
+/// is read-only. Legacy `manager` counts as owner, as in
+/// `normalize_access_role`.
+pub fn access_can_write(role: &str) -> bool {
+    matches!(role, "editor" | "owner" | "manager")
+}
+
+/// True when the role may manage booking pages and grants for
+/// the mailbox: owner only (legacy `manager` included).
+pub fn access_can_manage(role: &str) -> bool {
+    matches!(role, "owner" | "manager")
+}
+
 /// Every shared mailbox, oldest first (the admin list read).
 pub async fn list_shared(pool: &SqlitePool) -> Result<Vec<SharedMailbox>, SqlxError> {
     sqlx::query_as(&format!(
@@ -75,7 +113,7 @@ pub async fn list_members(
     pool: &SqlitePool,
     mailbox_id: &str,
 ) -> Result<Vec<SharedMember>, SqlxError> {
-    sqlx::query_as(
+    let mut members: Vec<SharedMember> = sqlx::query_as(
         "SELECT ma.user_id, u.email, u.display_name, u.role, u.status, \
                 ma.access_role, ma.created_at \
          FROM mailbox_access ma JOIN app_users u ON u.id = ma.user_id \
@@ -83,7 +121,12 @@ pub async fn list_members(
     )
     .bind(mailbox_id)
     .fetch_all(pool)
-    .await
+    .await?;
+    for member in &mut members {
+        member.access_role =
+            normalize_access_role("shared", Some(&member.access_role)).to_string();
+    }
+    Ok(members)
 }
 
 /// True when the user holds a grant for the mailbox. This is the
@@ -158,9 +201,12 @@ pub async fn update_shared_tx(
     Ok(done.rows_affected() > 0)
 }
 
-/// Insert one grant. Returns false when the grant already exists
-/// (idempotent re-grant), so the caller can answer without a
-/// second Stalwart write.
+/// Insert one grant, or update the role of an existing grant
+/// (re-granting is how a member is promoted or demoted between
+/// viewer, editor, and owner). Returns true when a new grant row
+/// landed, false on a re-grant, so the caller can audit the
+/// difference. The existence check runs inside the caller's
+/// write transaction, so it cannot race another grant.
 pub async fn grant_tx(
     tx: &mut SqliteTx<'_>,
     mailbox_id: &str,
@@ -169,11 +215,29 @@ pub async fn grant_tx(
     created_by: &str,
     now: &str,
 ) -> Result<bool, SqlxError> {
-    let done = sqlx::query(
+    let existing: Option<String> = sqlx::query_scalar(
+        "SELECT access_role FROM mailbox_access WHERE mailbox_id = ? AND user_id = ?",
+    )
+    .bind(mailbox_id)
+    .bind(user_id)
+    .fetch_optional(&mut **tx)
+    .await?;
+    if existing.is_some() {
+        sqlx::query(
+            "UPDATE mailbox_access SET access_role = ? \
+             WHERE mailbox_id = ? AND user_id = ?",
+        )
+        .bind(access_role)
+        .bind(mailbox_id)
+        .bind(user_id)
+        .execute(&mut **tx)
+        .await?;
+        return Ok(false);
+    }
+    sqlx::query(
         "INSERT INTO mailbox_access \
          (mailbox_id, user_id, access_role, created_at, created_by) \
-         VALUES (?, ?, ?, ?, ?) \
-         ON CONFLICT(mailbox_id, user_id) DO NOTHING",
+         VALUES (?, ?, ?, ?, ?)",
     )
     .bind(mailbox_id)
     .bind(user_id)
@@ -182,7 +246,7 @@ pub async fn grant_tx(
     .bind(created_by)
     .execute(&mut **tx)
     .await?;
-    Ok(done.rows_affected() > 0)
+    Ok(true)
 }
 
 /// Delete one grant. Returns false when there was no grant. This
@@ -267,18 +331,19 @@ mod tests {
             &mut tx,
             "mb-shared",
             "u-1",
-            "member",
+            "editor",
             "u-2",
             "2026-01-02T00:00:00Z"
         )
         .await
         .unwrap());
-        // Re-grant is a no-op, not an error.
+        // Re-grant is not an error and updates the role: this is
+        // how a member is promoted or demoted.
         assert!(!grant_tx(
             &mut tx,
             "mb-shared",
             "u-1",
-            "manager",
+            "owner",
             "u-2",
             "2026-01-02T00:00:00Z"
         )
@@ -291,6 +356,7 @@ mod tests {
         let members = list_members(&pool, "mb-shared").await.unwrap();
         assert_eq!(members.len(), 1);
         assert_eq!(members[0].email, "alice@x.id");
+        assert_eq!(members[0].access_role, "owner");
         assert_eq!(accessible_shared(&pool, "u-1").await.unwrap().len(), 1);
         assert!(accessible_shared(&pool, "u-2").await.unwrap().is_empty());
 
@@ -299,6 +365,36 @@ mod tests {
         assert!(!revoke_tx(&mut tx, "mb-shared", "u-1").await.unwrap());
         tx.commit().await.unwrap();
         assert!(!has_access(&pool, "mb-shared", "u-1").await.unwrap());
+    }
+
+    #[test]
+    fn access_role_gate_matrix() {
+        // Viewer reads only, editor changes mail, owner also
+        // manages booking pages and grants.
+        assert!(!access_can_write("viewer"));
+        assert!(!access_can_manage("viewer"));
+        assert!(access_can_write("editor"));
+        assert!(!access_can_manage("editor"));
+        assert!(access_can_write("owner"));
+        assert!(access_can_manage("owner"));
+    }
+
+    #[test]
+    fn legacy_roles_normalize_to_editor_and_owner() {
+        // Migration 030 mapping, mirrored in code: the old
+        // default 'member' keeps mail write as editor, 'manager'
+        // becomes owner, unknown or missing shared roles fall
+        // back to editor, and a personal mailbox is always
+        // owner for its user.
+        assert_eq!(normalize_access_role("shared", Some("member")), "editor");
+        assert_eq!(normalize_access_role("shared", Some("manager")), "owner");
+        assert_eq!(normalize_access_role("shared", Some("viewer")), "viewer");
+        assert_eq!(normalize_access_role("shared", Some("editor")), "editor");
+        assert_eq!(normalize_access_role("shared", Some("owner")), "owner");
+        assert_eq!(normalize_access_role("shared", None), "editor");
+        assert_eq!(normalize_access_role("shared", Some("bogus")), "editor");
+        assert_eq!(normalize_access_role("personal", None), "owner");
+        assert_eq!(normalize_access_role("personal", Some("viewer")), "owner");
     }
 
     #[tokio::test]
