@@ -539,6 +539,7 @@ pub(crate) async fn disable_person(
         return Err(ApiError(StatusCode::CONFLICT, "user_not_active"));
     }
     company_db::revoke_sessions_tx(&mut tx, &user_id, &now).await?;
+    let agent_credentials = crate::agent::revoke_all_for_user_tx(&mut tx, &user_id).await?;
     audit::record_tx(
         &mut tx,
         Some(&u.user_id),
@@ -551,6 +552,9 @@ pub(crate) async fn disable_person(
     )
     .await?;
     tx.commit().await?;
+    // The disabled user's agent credentials die on the mail
+    // server too, not only in this database.
+    crate::agent::destroy_credentials(&s, &agent_credentials).await;
     Ok(Json(json!({
         "id": person.id,
         "email": person.email,
@@ -811,6 +815,12 @@ async fn complete_accept(
         let fresh = admin_db::load_user_status_tx(&mut tx, &invite.user_id).await?;
         matches!(fresh, Some((_, ref status, _)) if status == "active")
     };
+    // A password was just set (invite accept or reset): every
+    // agent key of this user dies with it, grace included. The
+    // password write already nulled every credential on the
+    // primary account; keys bound to a linked mailbox still
+    // need their dedicated credential destroyed below.
+    let agent_credentials = crate::agent::revoke_all_for_user_tx(&mut tx, &invite.user_id).await?;
     audit::record_tx(
         &mut tx,
         Some(&invite.user_id),
@@ -837,6 +847,7 @@ async fn complete_accept(
         .await?;
     }
     tx.commit().await?;
+    crate::agent::destroy_credentials(s, &agent_credentials).await;
     Ok(Completion::Done(status_ok))
 }
 

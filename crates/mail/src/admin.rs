@@ -228,29 +228,33 @@ fn parse_alias_list(v: &Value) -> Result<Vec<EmailAlias>, MailError> {
     }
 }
 
-/// Credential entries of an account as `(key, @type)` pairs. Live
-/// Stalwart returns an index-keyed dict; a list is also accepted,
-/// with the index as key. Missing or null parses as empty. A
-/// malformed entry is `Protocol`: silently skipping one could
-/// leave an app password alive through a reset.
-fn credential_entries(v: &Value) -> Result<Vec<(String, String)>, MailError> {
-    let kind = |entry: &Value| {
-        entry["@type"]
+/// Credential entries of an account as `(key, @type,
+/// credentialId)` triples; the id is the one `x:AppPassword/set`
+/// minted, when the entry carries it. Live Stalwart returns an
+/// index-keyed dict; a list is also accepted, with the index as
+/// key. Missing or null parses as empty. A malformed entry is
+/// `Protocol`: silently skipping one could leave an app password
+/// alive through a reset.
+fn credential_entries(v: &Value) -> Result<Vec<(String, String, Option<String>)>, MailError> {
+    let parse = |key: String, entry: &Value| {
+        let kind = entry["@type"]
             .as_str()
             .map(str::to_string)
-            .ok_or_else(|| MailError::Protocol(format!("credential without @type: {entry}")))
+            .ok_or_else(|| MailError::Protocol(format!("credential without @type: {entry}")))?;
+        let id = entry["credentialId"].as_str().map(str::to_string);
+        Ok((key, kind, id))
     };
     match v {
         Value::Null => Ok(Vec::new()),
         Value::Array(items) => items
             .iter()
             .enumerate()
-            .map(|(i, entry)| Ok((i.to_string(), kind(entry)?)))
+            .map(|(i, entry)| parse(i.to_string(), entry))
             .collect(),
         Value::Object(map) => {
-            let mut entries: Vec<(String, String)> = map
+            let mut entries: Vec<(String, String, Option<String>)> = map
                 .iter()
-                .map(|(key, entry)| Ok((key.clone(), kind(entry)?)))
+                .map(|(key, entry)| parse(key.clone(), entry))
                 .collect::<Result<_, MailError>>()?;
             // Numeric keys first in numeric order, so the Password
             // entry kept is deterministic.
@@ -557,7 +561,7 @@ impl AdminClient {
     async fn credential_entries_of(
         &self,
         account_id: &str,
-    ) -> Result<Vec<(String, String)>, MailError> {
+    ) -> Result<Vec<(String, String, Option<String>)>, MailError> {
         let r = self
             .call(json!([["x:Account/get", {"ids": [account_id], "properties": ["credentials"]}, "g"]]))
             .await?;
@@ -586,9 +590,9 @@ impl AdminClient {
         let mut patch = serde_json::Map::new();
         let password_key = entries
             .iter()
-            .find(|(_, kind)| kind == "Password")
-            .map(|(key, _)| key.clone());
-        for (key, _) in &entries {
+            .find(|(_, kind, _)| kind == "Password")
+            .map(|(key, _, _)| key.clone());
+        for (key, _, _) in &entries {
             if Some(key) != password_key.as_ref() {
                 patch.insert(format!("credentials/{}", escape_pointer(key)), Value::Null);
             }
@@ -612,7 +616,7 @@ impl AdminClient {
                 // free numeric key; other entries are nulled above.
                 // A new entry carries no expiry or IP binding.
                 let mut n = 0;
-                while entries.iter().any(|(key, _)| key == &n.to_string()) {
+                while entries.iter().any(|(key, _, _)| key == &n.to_string()) {
                     n += 1;
                 }
                 patch.insert(
@@ -633,7 +637,7 @@ impl AdminClient {
             let now = self.credential_entries_of(account_id).await?;
             let kept_ok = now
                 .iter()
-                .any(|(key, kind)| key == &kept_key && kind == "Password");
+                .any(|(key, kind, _)| key == &kept_key && kind == "Password");
             if !kept_ok {
                 return Err(MailError::Protocol(format!(
                     "password credential {kept_key} missing after update"
@@ -641,7 +645,7 @@ impl AdminClient {
             }
             let extras: Vec<&String> = now
                 .iter()
-                .map(|(key, _)| key)
+                .map(|(key, _, _)| key)
                 .filter(|key| *key != &kept_key)
                 .collect();
             if extras.is_empty() {
@@ -658,7 +662,7 @@ impl AdminClient {
         let now = self.credential_entries_of(account_id).await?;
         if now
             .iter()
-            .all(|(key, kind)| key == &kept_key && kind == "Password")
+            .all(|(key, kind, _)| key == &kept_key && kind == "Password")
             && now.len() == 1
         {
             return Ok(());
@@ -666,6 +670,41 @@ impl AdminClient {
         Err(MailError::Protocol(
             "extra credentials keep appearing during password reset".into(),
         ))
+    }
+
+    /// Removes one app password from an account by the id
+    /// `x:AppPassword/set` minted, without the account's own
+    /// credential: agent-key revoke, user disable, and password
+    /// set must kill the key's dedicated credential even when no
+    /// session for that mailbox exists. Returns `true` only when
+    /// the entry was found, nulled, and verified gone on re-read.
+    /// `false` means no entry carried that id (already gone, or
+    /// the live shape does not expose it); the caller must not
+    /// record the credential as destroyed on `false` alone.
+    pub async fn remove_app_password(
+        &self,
+        account_id: &str,
+        credential_id: &str,
+    ) -> Result<bool, MailError> {
+        let entries = self.credential_entries_of(account_id).await?;
+        let Some((key, _, _)) = entries
+            .iter()
+            .find(|(_, kind, id)| kind == "AppPassword" && id.as_deref() == Some(credential_id))
+        else {
+            return Ok(false);
+        };
+        let patch = json!({ format!("credentials/{}", escape_pointer(key)): Value::Null });
+        self.update_account(account_id, patch).await?;
+        let now = self.credential_entries_of(account_id).await?;
+        if now
+            .iter()
+            .any(|(_, _, id)| id.as_deref() == Some(credential_id))
+        {
+            return Err(MailError::Protocol(format!(
+                "app password {credential_id} still present after removal"
+            )));
+        }
+        Ok(true)
     }
 
     /// Sets the account `description` (the display name written at
@@ -1562,6 +1601,49 @@ mod tests {
             "x:Account/get", {"list": [account], "notFound": []}, "g"
         ]]}))
         .unwrap()
+    }
+
+    #[tokio::test]
+    async fn remove_app_password_nulls_only_the_named_credential() {
+        let with_agent = || {
+            account_get_response(json!({"id": "acct-1", "credentials": {
+                "0": {"@type": "Password", "credentialId": "c0"},
+                "1": {"@type": "AppPassword", "credentialId": "cred-agent"},
+                "2": {"@type": "AppPassword", "credentialId": "cred-other"},
+            }}))
+        };
+        let without_agent = || {
+            account_get_response(json!({"id": "acct-1", "credentials": {
+                "0": {"@type": "Password", "credentialId": "c0"},
+                "2": {"@type": "AppPassword", "credentialId": "cred-other"},
+            }}))
+        };
+        let updated = || account_set_response(json!({"updated": {"acct-1": {}}, "notUpdated": {}}));
+        let (base, seen) =
+            capturing_admin_server_multi(vec![with_agent(), updated(), without_agent()]).await;
+        let client = AdminClient::new(base, "admin".into(), "secret".into());
+        assert!(client
+            .remove_app_password("acct-1", "cred-agent")
+            .await
+            .unwrap());
+        let bodies = seen.lock().unwrap().clone();
+        assert_eq!(bodies.len(), 3, "get, patch, re-read");
+        let set: Value = serde_json::from_str(&bodies[1]).unwrap();
+        assert_eq!(
+            set["methodCalls"][0][1]["update"]["acct-1"],
+            json!({"credentials/1": null}),
+            "only the named credential is nulled"
+        );
+
+        // No entry carries the id: false, and no patch is sent.
+        // The caller must not record a destroy on this alone.
+        let (base, seen) = capturing_admin_server_multi(vec![without_agent()]).await;
+        let client = AdminClient::new(base, "admin".into(), "secret".into());
+        assert!(!client
+            .remove_app_password("acct-1", "cred-agent")
+            .await
+            .unwrap());
+        assert_eq!(seen.lock().unwrap().len(), 1);
     }
 
     #[tokio::test]

@@ -82,6 +82,64 @@ pub fn parse_api_key(token: &str) -> Option<ParsedApiKey> {
     })
 }
 
+/// Newly issued agent key: `iris_agent_<key_id>_<secret64hex>`.
+/// Same shape rules as the integration key, distinct prefix so the
+/// two key families can never be confused at a parser. Expose
+/// `token` once; only `token_hash` and `last4` are stored.
+pub struct GeneratedAgentKey {
+    pub key_id: String,
+    pub token: String,
+    pub token_hash: String,
+    pub last4: String,
+}
+
+pub fn generate_agent_key() -> GeneratedAgentKey {
+    let mut secret = [0u8; 32];
+    SystemRandom::new().fill(&mut secret).expect("rng");
+    let secret_hex: String = secret.iter().map(|b| format!("{b:02x}")).collect();
+    let key_id = Uuid::new_v4().simple().to_string();
+    let token = format!("iris_agent_{key_id}_{secret_hex}");
+    let token_hash = hash_token(&token);
+    let last4 = secret_hex[secret_hex.len() - 4..].to_string();
+    GeneratedAgentKey {
+        key_id,
+        token,
+        token_hash,
+        last4,
+    }
+}
+
+/// Parse an agent token. Returns the key id and the hash of the
+/// whole token; the caller compares the hash with `ct_eq` against
+/// the stored row. Anything malformed is `None` (generic 401).
+pub fn parse_agent_key(token: &str) -> Option<ParsedApiKey> {
+    let mut parts = token.split('_');
+    if parts.next()? != "iris" || parts.next()? != "agent" {
+        return None;
+    }
+    let key_id = parts.next()?;
+    let secret = parts.next()?;
+    if parts.next().is_some() {
+        return None;
+    }
+    if key_id.len() != 32 || secret.len() != 64 {
+        return None;
+    }
+    if !key_id
+        .bytes()
+        .all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
+        || !secret
+            .bytes()
+            .all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
+    {
+        return None;
+    }
+    Some(ParsedApiKey {
+        key_id: key_id.to_string(),
+        token_hash: hash_token(token),
+    })
+}
+
 pub fn expiry_at() -> chrono::DateTime<Utc> {
     Utc::now() + Duration::days(SESSION_DAYS)
 }
@@ -221,6 +279,28 @@ pub fn open_totp(server_secret: &str, sealed: &str) -> Option<String> {
     open_with(&totp_key(server_secret), sealed)
 }
 
+/// Key for sealing a mailbox credential behind an agent token:
+/// derived from the server secret AND the full agent token, so
+/// neither a database dump nor the token alone (without the
+/// server secret) can open it. Distinct domain from every other
+/// sealing, so values never cross purposes.
+fn agent_key(server_secret: &str, token: &str) -> LessSafeKey {
+    let k = Sha256::digest(format!("iris-agent-v1:{server_secret}:{token}").as_bytes());
+    LessSafeKey::new(UnboundKey::new(&CHACHA20_POLY1305, &k).expect("32-byte key"))
+}
+
+/// Seal the owner's mailbox credential for one agent key at
+/// creation (or rotation, which reseals under the new token).
+pub fn seal_agent(server_secret: &str, token: &str, plaintext: &str) -> String {
+    seal_with(&agent_key(server_secret, token), plaintext)
+}
+
+/// Open an agent-sealed mailbox credential. `None` on a wrong
+/// token, wrong server secret, or tampered value; fail closed.
+pub fn open_agent(server_secret: &str, token: &str, sealed: &str) -> Option<String> {
+    open_with(&agent_key(server_secret, token), sealed)
+}
+
 pub fn set_cookie(token: &str, secure: bool) -> String {
     format!(
         "{COOKIE_NAME}={token}; Path=/; HttpOnly; SameSite=Strict; Max-Age={}{}",
@@ -289,6 +369,46 @@ mod tests {
         assert_eq!(open_server("srv", &s), None);
         assert_eq!(open("srv", "tok", &s), None);
         assert_eq!(open_totp("srv", &seal_server("srv", "00112233")), None);
+    }
+
+    #[test]
+    fn agent_key_roundtrip_and_domain_separation() {
+        let generated = generate_agent_key();
+        assert_eq!(generated.key_id.len(), 32);
+        assert!(generated.token.starts_with("iris_agent_"));
+        assert_eq!(generated.token_hash, hash_token(&generated.token));
+        assert!(generated.token.ends_with(&generated.last4));
+        assert_eq!(generated.last4.len(), 4);
+        let parsed = parse_agent_key(&generated.token).expect("valid agent key parses");
+        assert_eq!(parsed.key_id, generated.key_id);
+        assert_eq!(parsed.token_hash, generated.token_hash);
+        // The two key families never parse as each other.
+        assert!(parse_api_key(&generated.token).is_none());
+        assert!(parse_agent_key(&generate_api_key().token).is_none());
+        let key_id = "a".repeat(32);
+        let secret = "b".repeat(64);
+        for token in [
+            String::new(),
+            format!("iris_agent_{}_{}", "a".repeat(31), secret),
+            format!("iris_agent_{key_id}_{}", "b".repeat(63)),
+            format!("iris_agent_{key_id}_{secret}_extra"),
+            format!("iris_agent_{}_{secret}", key_id.to_uppercase()),
+        ] {
+            assert!(parse_agent_key(&token).is_none(), "accepted: {token}");
+        }
+        // Sealed credential opens only under its own token + secret.
+        let sealed = seal_agent("srv", &generated.token, "app_secret");
+        assert_eq!(
+            open_agent("srv", &generated.token, &sealed).as_deref(),
+            Some("app_secret")
+        );
+        assert_eq!(
+            open_agent("srv", &generate_agent_key().token, &sealed),
+            None
+        );
+        assert_eq!(open_agent("other", &generated.token, &sealed), None);
+        assert_eq!(open("srv", &generated.token, &sealed), None);
+        assert_eq!(open_server("srv", &sealed), None);
     }
 
     #[test]

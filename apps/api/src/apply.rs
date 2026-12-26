@@ -1098,6 +1098,32 @@ pub(crate) async fn unlink_mailbox(
     if !mb.aliases.is_empty() {
         return Err(ApiError(StatusCode::CONFLICT, "mailbox_has_aliases"));
     }
+    // Agent keys bound to this mailbox hold dedicated app
+    // passwords on the mail server. Deleting the mirror would
+    // orphan a live credential, so unlink refuses while any
+    // key credential is undestroyed (revoke the keys first;
+    // the owner list sweeps the destroy). Rows whose credential
+    // is verified destroyed are removed here so the RESTRICT
+    // foreign key lets the mirror delete proceed. Create and
+    // rotate mint-to-insert under this same organize_lock, so
+    // no key row can land between this check and the delete.
+    let live_agent_credentials: i64 = sqlx::query_scalar(
+        "SELECT COUNT(*) FROM agent_keys \
+         WHERE mailbox_id=? AND credential_destroyed_at IS NULL",
+    )
+    .bind(mailbox_id)
+    .fetch_one(&s.pool)
+    .await?;
+    if live_agent_credentials > 0 {
+        return Err(ApiError(StatusCode::CONFLICT, "mailbox_has_agent_keys"));
+    }
+    sqlx::query(
+        "DELETE FROM agent_keys \
+         WHERE mailbox_id=? AND credential_destroyed_at IS NOT NULL",
+    )
+    .bind(mailbox_id)
+    .execute(&s.pool)
+    .await?;
     // Destroy this session's app password for the mailbox (best effort):
     // the row delete below removes the sealed copies for every session,
     // but only the current session can still open its own.
@@ -3016,7 +3042,15 @@ pub(crate) async fn set_user_status(
         }
         return Err(ApiError(StatusCode::CONFLICT, code));
     }
+    let agent_credentials = if to == "disabled" {
+        crate::agent::revoke_all_for_user_tx(&mut tx, id).await?
+    } else {
+        Vec::new()
+    };
     tx.commit().await?;
+    // The disabled user's agent credentials die on the mail
+    // server too, not only in this database.
+    crate::agent::destroy_credentials(s, &agent_credentials).await;
     audit::record(
         &s.pool,
         Some(&actor.user_id),

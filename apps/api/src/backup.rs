@@ -120,6 +120,9 @@ const REQUIRED_TABLES: [&str; 5] = [
 const ALLOWED_TABLES: &[&str] = &[
     "_sqlx_migrations",
     "account_invites",
+    "agent_drafts",
+    "agent_key_events",
+    "agent_keys",
     "app_settings",
     "app_users",
     "audit_events",
@@ -158,6 +161,10 @@ const ALLOWED_TABLES: &[&str] = &[
 const ALLOWED_INDEXES: &[&str] = &[
     "idx_account_invites_live",
     "idx_account_invites_user",
+    "idx_agent_drafts_key",
+    "idx_agent_key_events_key_created",
+    "idx_agent_keys_mailbox",
+    "idx_agent_keys_user",
     "idx_audit_events_action_created",
     "idx_audit_events_actor",
     "idx_audit_events_time",

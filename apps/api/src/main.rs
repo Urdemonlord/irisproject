@@ -28,6 +28,7 @@ use sqlx::SqlitePool;
 use std::{sync::Arc, time::Duration};
 
 mod admin;
+mod agent;
 mod aliases;
 mod apply;
 mod audit;
@@ -644,6 +645,13 @@ async fn main() {
             "/api/v1/mailboxes/:mailbox_id/pending-sends/:id",
             axum::routing::delete(pending_sends::undo),
         )
+        .route(
+            "/api/v1/agent-keys",
+            get(agent::list_keys).post(agent::create_key),
+        )
+        .route("/api/v1/agent-keys/:key_id/revoke", post(agent::revoke_key))
+        .route("/api/v1/agent-keys/:key_id/rotate", post(agent::rotate_key))
+        .route("/api/v1/agent-keys/:key_id/log", get(agent::key_log))
         .route_layer(middleware::from_fn_with_state(
             state.clone(),
             require_session,
@@ -699,6 +707,7 @@ async fn main() {
             "/api/v1/temp-inboxes/:id/messages/:message_id/attachments/:attachment_id/preview",
             get(temp::message_attachment_preview),
         )
+        .merge(agent::public_routes())
         .merge(protected)
         .layer(middleware::from_fn_with_state(state.clone(), require_csrf))
         .layer(middleware::from_fn(csp_headers))
@@ -911,7 +920,12 @@ async fn require_csrf(headers: HeaderMap, req: Request, next: Next) -> Response 
         .is_some_and(|h| h.starts_with("Bearer "));
     let cookies = headers.get(header::COOKIE).and_then(|h| h.to_str().ok());
     let sent = headers.get(auth::CSRF_HEADER).and_then(|h| h.to_str().ok());
-    if unsafe_method && !bearer && !auth::csrf_ok(cookies, sent) {
+    // Agent REST is Bearer-only with no cookie session; exempt
+    // its path so a missing or bad key answers 401 invalid_key
+    // from the handler, not a CSRF error. Owner agent-keys
+    // endpoints are session routes and stay CSRF-checked.
+    let agent_rest = req.uri().path().starts_with("/api/v1/agent/");
+    if unsafe_method && !bearer && !agent_rest && !auth::csrf_ok(cookies, sent) {
         return ApiError(StatusCode::FORBIDDEN, "csrf_failed").into_response();
     }
     next.run(req).await

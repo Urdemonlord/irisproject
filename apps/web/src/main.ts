@@ -113,6 +113,18 @@ import {
   type PublicBookingPage,
   type WorkingHours,
 } from './booking-slots'
+import {
+  AGENT_FOLDER_OPTIONS,
+  AGENT_SCOPE_OPTIONS,
+  agentEventLabel,
+  agentKeyErrorText,
+  agentKeyStatusLabel,
+  agentScopeLabel,
+  buildCreateAgentKeyPayload,
+  mcpConfigExample,
+  type AgentKey,
+  type AgentKeyEvent,
+} from './agent-access'
 
 type Summary = {
   id: string
@@ -3775,6 +3787,8 @@ const mailboxErrors: Record<string, string> = {
   cannot_unlink_primary: 'The primary mailbox cannot be unlinked.',
   mailbox_has_aliases:
     'This mailbox still has aliases. Remove its aliases in Organize first, then unlink it.',
+  mailbox_has_agent_keys:
+    'This mailbox still has agent keys. Revoke them in Organize, under Agent access, then unlink it.',
   not_found: 'It no longer exists. Reload the page and try again.',
   mail_server_error: errorText.mail_server_error,
   mail_server_unavailable: errorText.mail_server_unavailable,
@@ -6543,6 +6557,633 @@ async function renderOrganize() {
     securityBody,
   )
 
+  // Agent access: scoped keys an AI agent uses to read one personal
+  // mailbox. The agent API has no send and no delete route, so a key
+  // can never send or delete mail, whatever scopes it holds. The
+  // token is shown once at create/rotate; the server keeps a hash.
+  const agentBody = h('div', { className: 'agent-body' })
+  const agentList = h('ul', { className: 'org-list' })
+  const agentTokenPanel = h('div', {
+    className: 'agent-panel agent-token',
+    hidden: true,
+  })
+  const agentRotatePanel = h('div', {
+    className: 'agent-panel',
+    hidden: true,
+  })
+  const agentLogPanel = h('div', { className: 'agent-panel', hidden: true })
+  let agentKeys: AgentKey[] = []
+  const agentFail = (err: unknown, target?: HTMLElement) => {
+    if (
+      (err as HttpError).status === 401 &&
+      (err as HttpError).code === 'unauthorized'
+    ) {
+      account = null
+      void renderLogin()
+      return
+    }
+    const text = agentKeyErrorText((err as HttpError).code)
+    if (target)
+      target.replaceChildren(icon('alert'), h('span', {}, text))
+    else toast(text)
+  }
+  const copyText = async (value: string, done: string) => {
+    try {
+      await navigator.clipboard.writeText(value)
+      toast(done)
+    } catch {
+      toast('Copy failed. Select the text and copy it by hand.')
+    }
+  }
+  // Shown once panel for a fresh token (create or rotate). Done
+  // clears the token out of the page. The MCP example carries the
+  // IRIS_AGENT_KEY name with a placeholder, never the real key.
+  const showAgentToken = (token: string, note: string | null) => {
+    const input = h('input', {
+      className: 'agent-token-input',
+      type: 'text',
+      readonly: true,
+      value: token,
+      autocomplete: 'off',
+      spellcheck: false,
+      'aria-label': 'New agent key',
+    }) as HTMLInputElement
+    input.onclick = () => input.select()
+    const example = mcpConfigExample(location.origin)
+    agentTokenPanel.replaceChildren(
+      h('h3', {}, 'Copy your agent key now'),
+      h(
+        'p',
+        {},
+        'This key is shown once. IRIS stores only a hash, so it cannot be shown again. Treat it like a password.',
+      ),
+      ...(note ? [h('p', { className: 'muted' }, note)] : []),
+      h(
+        'div',
+        { className: 'agent-token-row' },
+        input,
+        btn('btn btn-secondary btn-sm', 'Copy key', 'copy', {
+          onclick: () => void copyText(token, 'Agent key copied.'),
+        }),
+      ),
+      h(
+        'p',
+        { className: 'muted' },
+        'Use it with iris-mcp. Put the key in the IRIS_AGENT_KEY environment variable, never in a command line argument and never in a repo.',
+      ),
+      h('pre', { className: 'agent-code' }, example),
+      h(
+        'div',
+        { className: 'agent-panel-actions' },
+        btn('btn btn-ghost btn-sm', 'Copy config example', 'copy', {
+          onclick: () => void copyText(example, 'Config example copied.'),
+        }),
+        btn('btn btn-primary btn-sm', 'Done, I saved it', 'check', {
+          onclick: () => {
+            input.value = ''
+            agentTokenPanel.replaceChildren()
+            agentTokenPanel.hidden = true
+          },
+        }),
+      ),
+    )
+    agentTokenPanel.hidden = false
+    agentTokenPanel.scrollIntoView({ block: 'nearest' })
+    input.focus()
+    input.select()
+  }
+  let agentLogSeq = 0
+  const openAgentLog = async (key: AgentKey) => {
+    const seq = ++agentLogSeq
+    agentLogPanel.hidden = false
+    agentLogPanel.replaceChildren(
+      h('h3', {}, `Log for ${key.name}`),
+      h('p', { className: 'muted' }, 'Loading log…'),
+    )
+    agentLogPanel.scrollIntoView({ block: 'nearest' })
+    try {
+      const { events } = await api<{ events: AgentKeyEvent[] }>(
+        `/api/v1/agent-keys/${encodeURIComponent(key.key_id)}/log`,
+      )
+      if (seq !== agentLogSeq) return
+      const rows = events.map((ev) => {
+        const parts = [
+          agentEventLabel(ev.event),
+          ...(ev.endpoint ? [ev.endpoint] : []),
+          ...(ev.scope ? [agentScopeLabel(ev.scope)] : []),
+          ev.status,
+          ...(ev.result_count != null
+            ? [`${ev.result_count} result${ev.result_count === 1 ? '' : 's'}`]
+            : []),
+        ]
+        return h(
+          'li',
+          { className: 'org-row agent-log-row' },
+          h('span', { className: 'agent-log-time muted' }, fmtDate(ev.created_at)),
+          h('span', { className: 'org-name' }, parts.join(' · ')),
+        )
+      })
+      agentLogPanel.replaceChildren(
+        h('h3', {}, `Log for ${key.name}`),
+        h(
+          'p',
+          { className: 'muted' },
+          'Times, endpoints and result counts only. The log holds no message content.',
+        ),
+        rows.length
+          ? h('ul', { className: 'org-list' }, ...rows)
+          : h('p', { className: 'muted' }, 'No events yet.'),
+        h(
+          'div',
+          { className: 'agent-panel-actions' },
+          btn('btn btn-ghost btn-sm', 'Close log', 'close', {
+            onclick: () => {
+              agentLogPanel.replaceChildren()
+              agentLogPanel.hidden = true
+            },
+          }),
+        ),
+      )
+    } catch (err) {
+      if (seq !== agentLogSeq) return
+      agentLogPanel.replaceChildren(
+        h('h3', {}, `Log for ${key.name}`),
+        errorState(agentKeyErrorText((err as HttpError).code), () => {
+          void openAgentLog(key)
+        }),
+      )
+      if (
+        (err as HttpError).status === 401 &&
+        (err as HttpError).code === 'unauthorized'
+      )
+        agentFail(err)
+    }
+  }
+  const openAgentRotate = (key: AgentKey) => {
+    const killNow = h('input', {
+      type: 'checkbox',
+      'aria-label': 'Stop the old key now',
+    }) as HTMLInputElement
+    const rotateError = h('div', { className: 'form-error', role: 'alert' })
+    const confirm = btn(
+      'btn btn-primary btn-sm',
+      'Rotate key',
+      'refresh',
+    ) as HTMLButtonElement
+    const cancel = btn(
+      'btn btn-ghost btn-sm',
+      'Cancel',
+    ) as HTMLButtonElement
+    cancel.onclick = () => {
+      agentRotatePanel.replaceChildren()
+      agentRotatePanel.hidden = true
+    }
+    confirm.onclick = async () => {
+      rotateError.replaceChildren()
+      cancel.disabled = true
+      const restore = busy(confirm, 'Rotating…')
+      try {
+        const res = await api<{
+          key: AgentKey
+          token: string
+          grace_until: string | null
+        }>(`/api/v1/agent-keys/${encodeURIComponent(key.key_id)}/rotate`, {
+          method: 'POST',
+          body: JSON.stringify({ kill_now: killNow.checked }),
+        })
+        agentRotatePanel.replaceChildren()
+        agentRotatePanel.hidden = true
+        toast('Agent key rotated')
+        await loadAgentKeys()
+        showAgentToken(
+          res.token,
+          res.grace_until
+            ? `The old key keeps working until ${fmtDate(res.grace_until)}. Revoke it in the list above to stop it sooner.`
+            : 'The old key stopped working now.',
+        )
+      } catch (err) {
+        restore()
+        cancel.disabled = false
+        agentFail(err, rotateError)
+      }
+    }
+    agentRotatePanel.replaceChildren(
+      h('h3', {}, `Rotate "${key.name}"?`),
+      h(
+        'p',
+        { className: 'muted' },
+        'A new key with the same mailbox, scopes and limits replaces this one. The new key is shown once.',
+      ),
+      h(
+        'label',
+        { className: 'agent-check' },
+        killNow,
+        h(
+          'span',
+          {},
+          h('strong', {}, 'Stop the old key now'),
+          h(
+            'span',
+            { className: 'agent-check-hint muted' },
+            'Unchecked, the old key keeps working for 24 hours while you update the agent.',
+          ),
+        ),
+      ),
+      rotateError,
+      h(
+        'div',
+        { className: 'agent-panel-actions' },
+        cancel,
+        confirm,
+      ),
+    )
+    agentRotatePanel.hidden = false
+    agentRotatePanel.scrollIntoView({ block: 'nearest' })
+    cancel.focus()
+  }
+  const revokeAgentKey = async (key: AgentKey, button: HTMLButtonElement) => {
+    if (
+      !(await confirmDialog(
+        `Revoke "${key.name}"?`,
+        `The agent stops working at once. Mail it already read stays read, and drafts it already made stay in Drafts. This cannot be undone.`,
+        'Revoke key',
+      ))
+    )
+      return
+    const restore = busy(button, 'Revoking…')
+    try {
+      await api(
+        `/api/v1/agent-keys/${encodeURIComponent(key.key_id)}/revoke`,
+        { method: 'POST', body: '{}' },
+      )
+      toast('Agent key revoked')
+      await loadAgentKeys()
+    } catch (err) {
+      restore()
+      agentFail(err)
+    }
+  }
+  const drawAgentKeys = () => {
+    if (!agentKeys.length) {
+      agentList.replaceChildren(
+        empty('No agent keys yet. Create one below.'),
+      )
+      return
+    }
+    agentList.replaceChildren(
+      ...agentKeys.map((key) => {
+        const meta = [
+          key.mailbox_email,
+          key.scopes.map(agentScopeLabel).join(', '),
+        ].join(' · ')
+        const limits = [
+          `Expires ${fmtDate(key.expires_at)}`,
+          key.last_used_at
+            ? `Last used ${fmtDate(key.last_used_at)}`
+            : 'Never used',
+          `Daily limit ${key.daily_limit}`,
+          key.folder_allowlist?.length
+            ? `Folders: ${key.folder_allowlist.join(', ')}`
+            : 'All folders',
+          ...(key.max_age_days
+            ? [`Mail from the last ${key.max_age_days} days only`]
+            : []),
+          ...(key.status === 'grace' && key.grace_until
+            ? [`Old key works until ${fmtDate(key.grace_until)}`]
+            : []),
+        ].join(' · ')
+        const actions: HTMLElement[] = [
+          btn('btn btn-ghost btn-sm', 'View log', 'eye', {
+            onclick: () => void openAgentLog(key),
+          }),
+        ]
+        if (key.status === 'active')
+          actions.push(
+            btn('btn btn-ghost btn-sm', 'Rotate', 'refresh', {
+              onclick: () => openAgentRotate(key),
+            }),
+          )
+        if (key.status === 'active' || key.status === 'grace') {
+          const revoke = btn(
+            'btn btn-ghost btn-sm danger',
+            'Revoke',
+            'trash',
+          ) as HTMLButtonElement
+          revoke.onclick = () => void revokeAgentKey(key, revoke)
+          actions.push(revoke)
+        }
+        return h(
+          'li',
+          { className: 'org-row agent-key-row' },
+          h(
+            'div',
+            { className: 'agent-key-main' },
+            h(
+              'div',
+              { className: 'agent-key-title' },
+              h('strong', {}, key.name),
+              h('span', { className: 'muted mono' }, `ending ${key.last4}`),
+              h(
+                'span',
+                { className: 'agent-status', 'data-status': key.status },
+                agentKeyStatusLabel(key.status),
+              ),
+            ),
+            h('div', { className: 'muted agent-key-meta' }, meta),
+            h('div', { className: 'muted agent-key-meta' }, limits),
+          ),
+          h('span', { className: 'org-actions' }, ...actions),
+        )
+      }),
+    )
+  }
+  const loadAgentKeys = async () => {
+    try {
+      const { keys } = await api<{ keys: AgentKey[] }>('/api/v1/agent-keys')
+      agentKeys = keys
+      drawAgentKeys()
+    } catch (err) {
+      if (
+        (err as HttpError).status === 401 &&
+        (err as HttpError).code === 'unauthorized'
+      ) {
+        account = null
+        void renderLogin()
+        return
+      }
+      agentList.replaceChildren(
+        h(
+          'li',
+          {},
+          errorState('Agent keys could not load.', () => {
+            void loadAgentKeys()
+          }),
+        ),
+      )
+    }
+  }
+  // Create form. Only own, unlocked, personal mailboxes can hold a
+  // key: the server seals that mailbox credential into the key, so
+  // a locked or shared mailbox is refused there too.
+  const agentEligibleBoxes = () =>
+    boxes().filter((b) => b.kind !== 'shared' && b.unlocked)
+  const agentName = h('input', {
+    id: 'agent-name',
+    type: 'text',
+    autocomplete: 'off',
+    spellcheck: false,
+    placeholder: 'e.g. Claude on my laptop',
+  }) as HTMLInputElement
+  const agentMailbox = h('select', {
+    id: 'agent-mailbox',
+    className: 'org-select',
+  }) as HTMLSelectElement
+  const agentMailboxHint = h('p', { className: 'field-hint' })
+  const agentCheck = (
+    value: string,
+    label: string,
+    hint: string,
+    checked: boolean,
+  ) => {
+    const input = h('input', {
+      type: 'checkbox',
+      value,
+      checked,
+    }) as HTMLInputElement
+    const row = h(
+      'label',
+      { className: 'agent-check' },
+      input,
+      h(
+        'span',
+        {},
+        h('strong', {}, label),
+        h('span', { className: 'agent-check-hint muted' }, hint),
+      ),
+    )
+    return { row, input }
+  }
+  const agentScopeChecks = AGENT_SCOPE_OPTIONS.map((o) =>
+    agentCheck(o.value, o.label, o.hint, o.defaultChecked),
+  )
+  const organizeWarning = h(
+    'p',
+    { className: 'agent-warning', role: 'alert', hidden: true },
+    'Organize lets the agent change this mailbox: mark read or unread, star, add labels and move messages. It still cannot send or delete mail.',
+  )
+  const organizeCheck =
+    agentScopeChecks[AGENT_SCOPE_OPTIONS.findIndex((o) => o.value === 'mail:organize')]
+  organizeCheck.input.onchange = () => {
+    organizeWarning.hidden = !organizeCheck.input.checked
+  }
+  const agentFolderChecks = AGENT_FOLDER_OPTIONS.map((o) =>
+    agentCheck(o.value, o.label, '', false),
+  )
+  const agentExtraAllowlist = h('input', {
+    id: 'agent-allowlist-extra',
+    type: 'text',
+    autocomplete: 'off',
+    spellcheck: false,
+    placeholder: 'label:receipts, label:travel',
+  }) as HTMLInputElement
+  const agentMaxAge = select('agent-max-age', [
+    ['', 'No limit'],
+    ['30', 'Last 30 days'],
+    ['90', 'Last 90 days'],
+    ['365', 'Last 365 days'],
+  ])
+  const agentExpires = select('agent-expires', [
+    ['30', '30 days'],
+    ['90', '90 days'],
+    ['365', '365 days'],
+  ])
+  agentExpires.value = '90'
+  const agentDaily = h('input', {
+    id: 'agent-daily',
+    type: 'number',
+    min: '1',
+    max: '100000',
+    value: '1000',
+    inputMode: 'numeric',
+    autocomplete: 'off',
+  }) as HTMLInputElement
+  const agentRate = h('input', {
+    id: 'agent-rate',
+    type: 'number',
+    min: '1',
+    max: '600',
+    value: '60',
+    inputMode: 'numeric',
+    autocomplete: 'off',
+  }) as HTMLInputElement
+  const agentFormError = h('div', { className: 'form-error', role: 'alert' })
+  const agentCreate = h(
+    'button',
+    { type: 'submit', className: 'btn btn-primary' },
+    icon('plus'),
+    h('span', { className: 'btn-label' }, 'Create agent key'),
+  ) as HTMLButtonElement
+  const drawAgentMailboxOptions = () => {
+    const eligible = agentEligibleBoxes()
+    const keep = agentMailbox.value
+    agentMailbox.replaceChildren(
+      ...eligible.map((b) => h('option', { value: b.id }, b.email_address)),
+    )
+    if (eligible.some((b) => b.id === keep)) agentMailbox.value = keep
+    else if (eligible.some((b) => b.id === account?.mb))
+      agentMailbox.value = account!.mb
+    agentCreate.disabled = !eligible.length
+    agentMailboxHint.textContent = eligible.length
+      ? 'Only your unlocked personal mailboxes are listed. Shared mailboxes cannot have agent keys yet.'
+      : 'No unlocked personal mailbox. Unlock a personal mailbox first (mailbox switcher, top of the mail view), then come back. Shared mailboxes cannot have agent keys yet.'
+  }
+  const agentForm = h(
+    'form',
+    { className: 'org-form agent-form' },
+    h(
+      'div',
+      { className: 'field agent-span-2' },
+      h('label', { htmlFor: 'agent-name' }, 'Key name'),
+      agentName,
+    ),
+    h(
+      'div',
+      { className: 'field agent-span-2' },
+      h('label', { htmlFor: 'agent-mailbox' }, 'Mailbox'),
+      agentMailbox,
+      agentMailboxHint,
+    ),
+    h(
+      'fieldset',
+      { className: 'agent-fieldset agent-span-2' },
+      h('legend', {}, 'What the agent may do'),
+      h(
+        'div',
+        { className: 'agent-checks' },
+        ...agentScopeChecks.map((c) => c.row),
+      ),
+      organizeWarning,
+    ),
+    h(
+      'fieldset',
+      { className: 'agent-fieldset agent-span-2' },
+      h('legend', {}, 'Folders the agent may see'),
+      h(
+        'p',
+        { className: 'field-hint' },
+        'Leave every folder unchecked to allow all folders. Check folders, or add labels below, to limit the agent to that mail only.',
+      ),
+      h(
+        'div',
+        { className: 'agent-checks agent-checks-folders' },
+        ...agentFolderChecks.map((c) => c.row),
+      ),
+      h(
+        'div',
+        { className: 'field' },
+        h(
+          'label',
+          { htmlFor: 'agent-allowlist-extra' },
+          'Labels or folder ids (optional)',
+        ),
+        agentExtraAllowlist,
+        h(
+          'p',
+          { className: 'field-hint' },
+          'Comma separated. Use label:<name> for a label. If you add labels here, the agent sees only the checked folders and mail with these labels.',
+        ),
+      ),
+    ),
+    h(
+      'div',
+      { className: 'field' },
+      h('label', { htmlFor: 'agent-max-age' }, 'Mail age'),
+      agentMaxAge,
+    ),
+    h(
+      'div',
+      { className: 'field' },
+      h('label', { htmlFor: 'agent-expires' }, 'Key expires in'),
+      agentExpires,
+    ),
+    h(
+      'div',
+      { className: 'field' },
+      h('label', { htmlFor: 'agent-daily' }, 'Daily limit'),
+      agentDaily,
+    ),
+    h(
+      'div',
+      { className: 'field' },
+      h('label', { htmlFor: 'agent-rate' }, 'Limit per minute'),
+      agentRate,
+    ),
+    h('div', { className: 'org-submit' }, agentCreate),
+    agentFormError,
+  )
+  let agentCreating = false
+  agentForm.onsubmit = async (e) => {
+    e.preventDefault()
+    if (agentCreating) return
+    agentFormError.replaceChildren()
+    const { payload, error } = buildCreateAgentKeyPayload({
+      name: agentName.value,
+      mailboxId: agentMailbox.value,
+      scopes: agentScopeChecks
+        .filter((c) => c.input.checked)
+        .map((c) => c.input.value),
+      checkedFolders: agentFolderChecks
+        .filter((c) => c.input.checked)
+        .map((c) => c.input.value),
+      extraAllowlistText: agentExtraAllowlist.value,
+      maxAgeDays: agentMaxAge.value ? Number(agentMaxAge.value) : null,
+      expiresDays: Number(agentExpires.value),
+      dailyLimit: Number(agentDaily.value),
+      ratePerMinute: Number(agentRate.value),
+    })
+    if (error || !payload) {
+      agentFormError.replaceChildren(
+        icon('alert'),
+        h('span', {}, error ?? 'Something went wrong. Try again.'),
+      )
+      return
+    }
+    agentCreating = true
+    const restore = busy(agentCreate, 'Creating…')
+    try {
+      const res = await api<{ key: AgentKey; token: string }>(
+        '/api/v1/agent-keys',
+        { method: 'POST', body: JSON.stringify(payload) },
+      )
+      agentName.value = ''
+      restore()
+      toast('Agent key created')
+      await loadAgentKeys()
+      showAgentToken(res.token, null)
+    } catch (err) {
+      restore()
+      agentFail(err, agentFormError)
+    } finally {
+      agentCreating = false
+    }
+  }
+  agentList.replaceChildren(empty('Loading agent keys…'))
+  drawAgentMailboxOptions()
+  agentBody.replaceChildren(
+    h('h3', {}, 'Your agent keys'),
+    agentList,
+    agentRotatePanel,
+    agentLogPanel,
+    h('h3', {}, 'Create a key'),
+    agentForm,
+    agentTokenPanel,
+  )
+  const agentSection = section(
+    'Agent access',
+    'Create a key for an AI agent to read one of your mailboxes. The agent cannot send mail and cannot delete mail: there is no send or delete path for agent keys, and the mail credential behind each key is limited to reading and organizing this mailbox, with no send permission at all. You pick what it may do, and you can revoke the key at any time; revoking destroys its mail credential.',
+    agentBody,
+  )
+
   // Import mail: copy a source IMAP mailbox into this mailbox.
   // The app password is sent once to start the job and is never
   // stored by IRIS; the field clears as soon as the job starts.
@@ -6937,12 +7578,14 @@ async function renderOrganize() {
         appearanceSection,
         privacySection,
         securitySection,
+        agentSection,
         importSection,
       ),
     ),
     mobileNav('organize', account?.is_admin === true),
   )
   folderList.replaceChildren(skeleton(2))
+  void loadAgentKeys()
   try {
     const [, f, ct, sg] = await Promise.all([
       loadOrg(base),

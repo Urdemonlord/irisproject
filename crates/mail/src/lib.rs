@@ -340,6 +340,81 @@ pub struct ListPage<'a> {
     pub query: Option<&'a str>,
 }
 
+/// Agent list/search query: the union (OR) of the allowed folder
+/// ids and label keywords, narrowed by text, unread and age.
+/// `exclude_folder_id` is the Trash id when Trash is not itself
+/// allowed, so a label match inside Trash never leaks through.
+/// With no folders and no labels the base is "everything except
+/// the excluded folder" (agent search without an allowlist).
+#[derive(Debug, Clone, Default)]
+pub struct AgentQuery<'a> {
+    pub folder_ids: Vec<String>,
+    pub labels: Vec<String>,
+    pub exclude_folder_id: Option<String>,
+    pub text: Option<&'a str>,
+    pub unread_only: bool,
+    /// RFC3339 lower bound on receivedAt (max-age limit).
+    pub after: Option<String>,
+    pub limit: u32,
+    pub position: u32,
+}
+
+/// Pure JMAP filter for `AgentQuery`, so the allowlist shape is
+/// testable without a mail server.
+fn agent_filter(q: &AgentQuery<'_>) -> Value {
+    let mut any: Vec<Value> = q
+        .folder_ids
+        .iter()
+        .map(|id| json!({ "inMailbox": id }))
+        .chain(q.labels.iter().map(|l| json!({ "hasKeyword": l })))
+        .collect();
+    let base = match any.len() {
+        0 => match &q.exclude_folder_id {
+            Some(id) => json!({ "inMailboxOtherThan": [id] }),
+            None => json!({}),
+        },
+        1 => any.pop().unwrap_or_else(|| json!({})),
+        _ => json!({ "operator": "OR", "conditions": any }),
+    };
+    let mut conditions = vec![base];
+    // A label match must not surface Trash copies unless Trash is
+    // an allowed folder itself (then exclude_folder_id is None).
+    if !q.labels.is_empty() {
+        if let Some(id) = &q.exclude_folder_id {
+            conditions.push(json!({ "inMailboxOtherThan": [id] }));
+        }
+    }
+    if let Some(text) = q.text.map(str::trim).filter(|t| !t.is_empty()) {
+        conditions.push(json!({ "text": text }));
+    }
+    if q.unread_only {
+        conditions.push(json!({ "notKeyword": "$seen" }));
+    }
+    if let Some(after) = &q.after {
+        conditions.push(json!({ "after": after }));
+    }
+    if conditions.len() == 1 {
+        conditions.pop().unwrap_or_else(|| json!({}))
+    } else {
+        json!({ "operator": "AND", "conditions": conditions })
+    }
+}
+
+/// Where one message sits, without its body: the folders it is
+/// in, its labels, and when it arrived. The agent API checks
+/// folder allowlist and max age against this before any body
+/// fetch, so an out-of-scope message answers 404 with its body
+/// never read. `folders` is the account folder list the ids and
+/// roles were resolved against.
+#[derive(Debug, Clone)]
+pub struct MessagePlacement {
+    pub folder_ids: Vec<String>,
+    pub folder_roles: Vec<String>,
+    pub labels: Vec<String>,
+    pub received_at: String,
+    pub folders: Vec<Folder>,
+}
+
 impl JmapClient {
     pub fn new(base_url: String) -> Self {
         let http = reqwest::Client::builder()
@@ -403,7 +478,9 @@ impl JmapClient {
     }
 
     /// Creates a Stalwart app password for the authenticated user; returns (id, secret).
-    /// The secret is only ever returned by this call.
+    /// The secret is only ever returned by this call. This variant
+    /// inherits the account's full permissions: session and booking
+    /// credentials only, never an agent credential.
     pub async fn create_app_password(
         &self,
         user: &str,
@@ -411,9 +488,31 @@ impl JmapClient {
         description: &str,
         expires_at: &str,
     ) -> Result<(String, String), MailError> {
+        self.create_app_password_with_permissions(
+            user,
+            pass,
+            description,
+            expires_at,
+            &json!({"@type": "Inherit"}),
+        )
+        .await
+    }
+
+    /// Creates a Stalwart app password carrying only the given
+    /// `permissions` value (Stalwart `Replace` mode keeps only the
+    /// listed permissions the account also holds; it can narrow,
+    /// never extend). Returns (id, secret).
+    pub async fn create_app_password_with_permissions(
+        &self,
+        user: &str,
+        pass: &str,
+        description: &str,
+        expires_at: &str,
+        permissions: &Value,
+    ) -> Result<(String, String), MailError> {
         let r = self
             .call_using(user, pass, &USING_STALWART, json!([["x:AppPassword/set", {"create": {"n": {
-                "description": description, "permissions": {"@type": "Inherit"}, "expiresAt": expires_at}}}, "c"]]))
+                "description": description, "permissions": permissions, "expiresAt": expires_at}}}, "c"]]))
             .await?;
         let c = &r[0]["created"]["n"];
         match (c["id"].as_str(), c["secret"].as_str()) {
@@ -426,19 +525,32 @@ impl JmapClient {
     }
 
     /// Revokes an app password (an app password may revoke itself).
+    /// An explicit `notDestroyed` refusal is an error, never a
+    /// silent success: callers record the credential as dead on
+    /// `Ok`, so a refused destroy must not read as one.
     pub async fn destroy_app_password(
         &self,
         user: &str,
         pass: &str,
         id: &str,
     ) -> Result<(), MailError> {
-        self.call_using(
-            user,
-            pass,
-            &USING_STALWART,
-            json!([["x:AppPassword/set", {"destroy": [id]}, "c"]]),
-        )
-        .await?;
+        let r = self
+            .call_using(
+                user,
+                pass,
+                &USING_STALWART,
+                json!([["x:AppPassword/set", {"destroy": [id]}, "c"]]),
+            )
+            .await?;
+        let refused = r[0]["notDestroyed"]
+            .as_object()
+            .is_some_and(|map| map.contains_key(id));
+        if refused {
+            return Err(MailError::Protocol(format!(
+                "app password not destroyed: {}",
+                r[0]["notDestroyed"]
+            )));
+        }
         Ok(())
     }
 
@@ -600,6 +712,65 @@ impl JmapClient {
         Ok((list.iter().map(summary).collect(), total))
     }
 
+    /// Agent list/search: summaries matching `q`, newest first,
+    /// with the total match count for cursor paging.
+    pub async fn list_agent(
+        &self,
+        user: &str,
+        pass: &str,
+        account: &str,
+        q: &AgentQuery<'_>,
+    ) -> Result<(Vec<MessageSummary>, u64), MailError> {
+        let filter = agent_filter(q);
+        let r = self
+            .call(
+                user,
+                pass,
+                json!([
+                    ["Email/query", {"accountId": account, "filter": filter,
+                        "sort": [{"property": "receivedAt", "isAscending": false}],
+                        "position": q.position, "limit": q.limit, "calculateTotal": true}, "q"],
+                    ["Email/get", {"accountId": account,
+                        "#ids": {"resultOf": "q", "name": "Email/query", "path": "/ids"},
+                        "properties": SUMMARY_PROPS}, "g"]
+                ]),
+            )
+            .await?;
+        let total = r[0]["total"].as_u64().unwrap_or(0);
+        let list = r[1]["list"].as_array().cloned().unwrap_or_default();
+        Ok((list.iter().map(summary).collect(), total))
+    }
+
+    /// Placement of one message (folders, labels, receivedAt)
+    /// without fetching its body. `NotFound` when the id is not
+    /// in this account.
+    pub async fn message_placement(
+        &self,
+        user: &str,
+        pass: &str,
+        account: &str,
+        id: &str,
+    ) -> Result<MessagePlacement, MailError> {
+        let folders = self.folders_existing(user, pass, account).await?;
+        let r = self.call(user, pass, json!([["Email/get", {"accountId": account, "ids": [id], "properties": ["mailboxIds", "keywords", "receivedAt"]}, "g"]])).await?;
+        let e = r[0]["list"].get(0).ok_or(MailError::NotFound)?;
+        let ids = e["mailboxIds"].as_object().cloned().unwrap_or_default();
+        let (mut folder_ids, mut folder_roles) = (Vec::new(), Vec::new());
+        for f in &folders {
+            if ids.contains_key(&f.id) {
+                folder_ids.push(f.id.clone());
+                folder_roles.push(f.role.clone());
+            }
+        }
+        Ok(MessagePlacement {
+            folder_ids,
+            folder_roles,
+            labels: labels_of(e),
+            received_at: e["receivedAt"].as_str().unwrap_or_default().to_string(),
+            folders,
+        })
+    }
+
     /// One cheap inbox poll for the mail watcher: the inbox size and its
     /// newest message id, in a single `Email/query` (limit 1, newest
     /// first). No bodies, no list, no folder lookup: the caller resolved
@@ -698,6 +869,28 @@ impl JmapClient {
         pass: &str,
         account: &str,
     ) -> Result<Vec<Folder>, MailError> {
+        self.folders_inner(user, pass, account, true).await
+    }
+
+    /// Folders as they already exist, with no creation and no
+    /// role assignment. The agent API reads through this: a
+    /// read-scoped key must not mutate the mailbox by listing it.
+    pub async fn folders_existing(
+        &self,
+        user: &str,
+        pass: &str,
+        account: &str,
+    ) -> Result<Vec<Folder>, MailError> {
+        self.folders_inner(user, pass, account, false).await
+    }
+
+    async fn folders_inner(
+        &self,
+        user: &str,
+        pass: &str,
+        account: &str,
+        create_missing: bool,
+    ) -> Result<Vec<Folder>, MailError> {
         let get = json!([["Mailbox/get", {"accountId": account, "ids": null,
             "properties": ["name", "role", "totalEmails", "unreadEmails"]}, "m"]]);
         let mut list = self.call(user, pass, get.clone()).await?[0]["list"]
@@ -708,6 +901,9 @@ impl JmapClient {
         let mut create = serde_json::Map::new();
         let mut update = serde_json::Map::new();
         for (role, name) in FOLDER_ROLES {
+            if !create_missing {
+                break;
+            }
             if has(&list, role) {
                 continue;
             }
@@ -2191,6 +2387,44 @@ mod tests {
     };
 
     #[test]
+    fn agent_filter_unions_allowlist_and_narrows() {
+        let q = AgentQuery {
+            folder_ids: vec!["f-inbox".into()],
+            labels: vec!["kerja".into()],
+            exclude_folder_id: Some("f-trash".into()),
+            text: Some("invoice"),
+            unread_only: true,
+            after: Some("2026-01-01T00:00:00Z".into()),
+            limit: 20,
+            position: 0,
+        };
+        let f = agent_filter(&q);
+        assert_eq!(f["operator"], "AND");
+        let conds = f["conditions"].as_array().unwrap();
+        assert_eq!(conds[0]["operator"], "OR");
+        assert_eq!(conds[0]["conditions"][0]["inMailbox"], "f-inbox");
+        assert_eq!(conds[0]["conditions"][1]["hasKeyword"], "kerja");
+        assert_eq!(conds[1]["inMailboxOtherThan"][0], "f-trash");
+        assert_eq!(conds[2]["text"], "invoice");
+        assert_eq!(conds[3]["notKeyword"], "$seen");
+        assert_eq!(conds[4]["after"], "2026-01-01T00:00:00Z");
+        // No allowlist search: everything except Trash.
+        let open = AgentQuery {
+            exclude_folder_id: Some("f-trash".into()),
+            text: Some("x"),
+            ..Default::default()
+        };
+        let f = agent_filter(&open);
+        assert_eq!(f["conditions"][0]["inMailboxOtherThan"][0], "f-trash");
+        // Single folder, no narrowing: the bare condition.
+        let one = AgentQuery {
+            folder_ids: vec!["f-inbox".into()],
+            ..Default::default()
+        };
+        assert_eq!(agent_filter(&one)["inMailbox"], "f-inbox");
+    }
+
+    #[test]
     fn email_json_shapes_a_plain_text_draft() {
         let c = Compose {
             from: "a@x.id".into(),
@@ -2674,6 +2908,11 @@ mod tests {
         /// draft (`None` = it does not exist); `Email/set` reports a
         /// fresh draft id.
         Draft { probe_draft: Option<bool> },
+        /// Folder listing: only Inbox exists, plus a role-less
+        /// folder named Archive. `folders` would assign it the
+        /// archive role and create the rest; `folders_existing`
+        /// must mutate nothing.
+        SparseFolders,
     }
 
     /// Minimal fake JMAP server, mirroring the `FakeJmap` in `apps/api`:
@@ -2776,7 +3015,7 @@ mod tests {
                         "list": [{"id": "t1", "emailIds": ids}],
                         "state": "s",
                     }),
-                    FakeMode::Draft { .. } => {
+                    FakeMode::Draft { .. } | FakeMode::SparseFolders => {
                         json!({"accountId": "acct", "list": [], "state": "s"})
                     }
                 },
@@ -2790,6 +3029,7 @@ mod tests {
                             .iter()
                             .map(|id| thread_message(id, *body_len))
                             .collect(),
+                        FakeMode::SparseFolders => vec![],
                         FakeMode::Draft { probe_draft } => match probe_draft {
                             None => vec![],
                             Some(true) => vec![json!({
@@ -2806,7 +3046,16 @@ mod tests {
                     };
                     json!({"accountId": "acct", "list": list, "state": "s"})
                 }
-                "Mailbox/get" => json!({
+                "Mailbox/get" => match mode {
+                    FakeMode::SparseFolders => json!({
+                        "accountId": "acct",
+                        "list": [
+                            {"id": "f-inbox", "name": "Inbox", "role": "inbox", "totalEmails": 0, "unreadEmails": 0},
+                            {"id": "f-archive-named", "name": "Archive", "role": null, "totalEmails": 0, "unreadEmails": 0},
+                        ],
+                        "state": "s",
+                    }),
+                    _ => json!({
                     "accountId": "acct",
                     "list": [
                         {"id": "f-inbox", "name": "Inbox", "role": "inbox", "totalEmails": 0, "unreadEmails": 0},
@@ -2815,6 +3064,14 @@ mod tests {
                         {"id": "f-archive", "name": "Archive", "role": "archive", "totalEmails": 0, "unreadEmails": 0},
                         {"id": "f-trash", "name": "Trash", "role": "trash", "totalEmails": 0, "unreadEmails": 0},
                     ],
+                    "state": "s",
+                    }),
+                },
+                "x:AppPassword/set" => json!({
+                    "accountId": "acct",
+                    "created": {"n": {"id": "cred-new", "secret": "app-secret"}},
+                    "destroyed": [],
+                    "notDestroyed": {"cred-1": {"type": "forbidden"}},
                     "state": "s",
                 }),
                 "Email/set" => json!({
@@ -2874,6 +3131,67 @@ mod tests {
             .filter(|c| c[0].as_str() == Some(name))
             .map(|c| c[1].clone())
             .collect()
+    }
+
+    #[tokio::test]
+    async fn folders_existing_never_mutates_the_mailbox() {
+        let fake = fake_jmap(FakeMode::SparseFolders).await;
+        let client = JmapClient::new(fake.base_url.clone());
+        let folders = client
+            .folders_existing("u", "p", "acct")
+            .await
+            .expect("folders list");
+        // Only what exists: Inbox by role, the role-less Archive
+        // as a custom folder. No sent/drafts/trash invented.
+        assert_eq!(folders.len(), 2);
+        assert_eq!(folders[0].role, "inbox");
+        assert_eq!(folders[1].role, CUSTOM_ROLE);
+        assert_eq!(folders[1].name, "Archive");
+        assert!(
+            recorded_calls(&fake, "Mailbox/set").is_empty(),
+            "read-only listing must not create folders or assign roles"
+        );
+    }
+
+    #[tokio::test]
+    async fn create_app_password_sends_the_given_permissions() {
+        let fake = fake_jmap(FakeMode::SparseFolders).await;
+        let client = JmapClient::new(fake.base_url.clone());
+        let replace = json!({"@type": "Replace", "permissions": {"authenticate": true}});
+        let (id, _secret) = client
+            .create_app_password_with_permissions(
+                "u",
+                "p",
+                "agent",
+                "2027-01-01T00:00:00Z",
+                &replace,
+            )
+            .await
+            .expect("created");
+        assert_eq!(id, "cred-new");
+        let calls = recorded_calls(&fake, "x:AppPassword/set");
+        assert_eq!(calls[0]["create"]["n"]["permissions"], replace);
+        // The plain variant still inherits (session credentials).
+        client
+            .create_app_password("u", "p", "session", "2027-01-01T00:00:00Z")
+            .await
+            .expect("created");
+        let calls = recorded_calls(&fake, "x:AppPassword/set");
+        assert_eq!(
+            calls[1]["create"]["n"]["permissions"],
+            json!({"@type": "Inherit"})
+        );
+    }
+
+    #[tokio::test]
+    async fn destroy_app_password_refusal_is_an_error() {
+        let fake = fake_jmap(FakeMode::SparseFolders).await;
+        let client = JmapClient::new(fake.base_url.clone());
+        let err = client
+            .destroy_app_password("u", "p", "cred-1")
+            .await
+            .unwrap_err();
+        assert!(matches!(err, MailError::Protocol(_)), "{err:?}");
     }
 
     fn test_compose() -> Compose {

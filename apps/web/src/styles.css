@@ -3625,6 +3625,209 @@ dialog.confirm h2 {
   display: none;
 }
 
+/* ---------- Agent access (Organize) ---------- */
+.agent-body {
+  width: 100%;
+  display: flex;
+  flex-direction: column;
+  gap: var(--iris-space-3);
+}
+.agent-form {
+  grid-template-columns: 1fr 1fr;
+}
+.agent-form .agent-span-2 {
+  grid-column: span 2;
+}
+.agent-fieldset {
+  margin: 0;
+  min-width: 0;
+  padding: var(--iris-space-3);
+  border: var(--iris-rule-hair);
+  border-radius: var(--iris-radius-1);
+}
+.agent-fieldset legend {
+  padding: 0 var(--iris-space-1);
+  font-family: var(--iris-font-mono);
+  font-size: var(--iris-text-label);
+  letter-spacing: var(--iris-tracking-label);
+  text-transform: uppercase;
+  color: var(--iris-graphite);
+}
+.agent-fieldset > * + * {
+  margin-top: var(--iris-space-3);
+}
+.agent-checks {
+  display: grid;
+  grid-template-columns: 1fr 1fr;
+  gap: var(--iris-space-2) var(--iris-space-4);
+}
+.agent-checks-folders {
+  grid-template-columns: repeat(4, 1fr);
+}
+.agent-check {
+  display: flex;
+  align-items: flex-start;
+  gap: var(--iris-space-2);
+  padding: var(--iris-space-1) 0;
+  cursor: pointer;
+}
+.agent-form .agent-check input,
+.agent-panel .agent-check input {
+  width: 16px;
+  height: 16px;
+  flex: none;
+  margin-top: 3px;
+  accent-color: var(--iris-ink);
+}
+.agent-check strong {
+  display: block;
+  font-size: var(--iris-text-sm);
+}
+.agent-check-hint {
+  display: block;
+  font-size: var(--iris-text-xs);
+}
+.agent-warning {
+  padding: var(--iris-space-2) var(--iris-space-3);
+  border-left: 3px solid var(--iris-warning);
+  background: var(--iris-surface-sunk);
+  color: var(--iris-text);
+  font-size: var(--iris-text-sm);
+}
+.agent-key-row {
+  flex-wrap: wrap;
+  align-items: flex-start;
+  padding: var(--iris-space-2) 0;
+}
+.agent-key-main {
+  flex: 1;
+  min-width: min(240px, 100%);
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+}
+.agent-key-title {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: var(--iris-space-2);
+  overflow-wrap: anywhere;
+}
+.agent-key-meta {
+  font-size: var(--iris-text-xs);
+  overflow-wrap: anywhere;
+}
+.agent-status {
+  padding: 1px 6px;
+  border: var(--iris-rule-hair);
+  border-radius: var(--iris-radius-1);
+  font-family: var(--iris-font-mono);
+  font-size: var(--iris-text-label);
+  letter-spacing: var(--iris-tracking-label);
+  text-transform: uppercase;
+  color: var(--iris-graphite);
+}
+.agent-status[data-status='active'] {
+  border-color: var(--iris-success);
+  color: var(--iris-success);
+}
+.agent-status[data-status='grace'] {
+  border-color: var(--iris-warning);
+  color: var(--iris-warning);
+}
+.agent-status[data-status='revoked'],
+.agent-status[data-status='expired'] {
+  border-color: var(--iris-danger);
+  color: var(--iris-danger);
+}
+.agent-key-row .danger {
+  color: var(--iris-danger);
+}
+.agent-panel {
+  width: 100%;
+  display: flex;
+  flex-direction: column;
+  align-items: flex-start;
+  gap: var(--iris-space-3);
+  padding: var(--iris-space-4);
+  border: var(--iris-rule-ink);
+  border-radius: var(--iris-radius-1);
+  background: var(--iris-surface-sunk);
+}
+.agent-panel[hidden] {
+  display: none;
+}
+.agent-panel h3 {
+  margin-top: 0;
+}
+.agent-panel .org-list {
+  background: var(--iris-surface);
+}
+.agent-panel-actions {
+  display: flex;
+  flex-wrap: wrap;
+  gap: var(--iris-space-2);
+}
+.agent-token-row {
+  width: 100%;
+  display: flex;
+  flex-wrap: wrap;
+  gap: var(--iris-space-2);
+  align-items: center;
+}
+.agent-token-input {
+  flex: 1;
+  min-width: min(280px, 100%);
+  height: 42px;
+  padding: 0 var(--iris-space-3);
+  border: 1.5px solid var(--iris-stone);
+  border-radius: var(--iris-radius-1);
+  background: var(--iris-cream-raised);
+  color: var(--iris-text);
+  font-family: var(--iris-font-mono);
+  font-size: var(--iris-text-sm);
+}
+.agent-token-input:focus {
+  outline: none;
+  border-color: var(--iris-ink);
+  box-shadow: 0 0 0 3px var(--iris-focus-ring);
+}
+.agent-code {
+  width: 100%;
+  margin: 0;
+  padding: var(--iris-space-3);
+  border: var(--iris-rule-hair);
+  border-radius: var(--iris-radius-1);
+  background: var(--iris-cream-raised);
+  color: var(--iris-text);
+  font-family: var(--iris-font-mono);
+  font-size: var(--iris-text-xs);
+  overflow-x: auto;
+  white-space: pre;
+}
+.agent-log-row {
+  flex-wrap: wrap;
+  padding: var(--iris-space-2) 0;
+}
+.agent-log-time {
+  flex: none;
+  font-size: var(--iris-text-xs);
+}
+@media (max-width: 767px) {
+  .agent-form .agent-span-2 {
+    grid-column: auto;
+  }
+  .agent-checks {
+    grid-template-columns: 1fr;
+  }
+  .agent-checks-folders {
+    grid-template-columns: 1fr 1fr;
+  }
+  .agent-panel {
+    padding: var(--iris-space-3);
+  }
+}
+
 /* ---------- DMARC dashboard ---------- */
 .mono {
   font-family: var(--iris-font-mono);
