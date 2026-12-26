@@ -152,6 +152,11 @@ pub(crate) async fn create_shared(
     // the UNIQUE constraint with a minted credential or group
     // to compensate.
     let _address_guard = crate::apply::mailbox_address_lock(&email).await;
+    // Recheck under the locks: the pre-lock check raced a link
+    // or shared create of the same address.
+    if company_db::email_taken(&s.pool, &email).await? {
+        return Err(ApiError(StatusCode::CONFLICT, "address_taken"));
+    }
     let client = admin_client(&s)?;
     let domain_info = client
         .resolve_domain(domain)

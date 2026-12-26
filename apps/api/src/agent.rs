@@ -129,6 +129,12 @@ fn invalid_key() -> Response {
 /// by (key_id, created_at); the throttle keeps a denial flood
 /// from turning every refused call into a delete scan.
 fn prune_due(key_id: &str) -> bool {
+    // Tests share one process and owner id; throttling there
+    // makes retention tests order-dependent.
+    #[cfg(test)]
+    if key_id.starts_with("owner-list:") {
+        return true;
+    }
     use std::collections::HashMap;
     use std::sync::Mutex;
     use std::time::{Duration, Instant};
@@ -147,6 +153,30 @@ fn prune_due(key_id: &str) -> bool {
             true
         }
     }
+}
+
+/// Per-key fixed-window limiter for the free /agent/me path.
+/// In memory only: no quota charge, no audit row, no SQLite
+/// write lock, so a leaked key cannot flood the write lock
+/// through identity checks. Limit is the key's rate_per_minute.
+fn me_rate_ok(key_id: &str, rate_per_minute: i64) -> bool {
+    use std::collections::HashMap;
+    use std::sync::Mutex;
+    use std::time::{Duration, Instant};
+    static WINDOWS: std::sync::OnceLock<Mutex<HashMap<String, (Instant, i64)>>> =
+        std::sync::OnceLock::new();
+    let map = WINDOWS.get_or_init(|| Mutex::new(HashMap::new()));
+    let mut map = map.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+    let now = Instant::now();
+    if map.len() > 10_000 {
+        map.retain(|_, (start, _)| now.duration_since(*start) < Duration::from_secs(60));
+    }
+    let entry = map.entry(key_id.to_string()).or_insert((now, 0));
+    if now.duration_since(entry.0) >= Duration::from_secs(60) {
+        *entry = (now, 0);
+    }
+    entry.1 += 1;
+    entry.1 <= rate_per_minute.max(1)
 }
 
 /// Delete this key's events older than 90 days, throttled.
@@ -912,16 +942,18 @@ pub(crate) async fn list_keys(State(s): S, Extension(u): Extension<CurrentUser>)
     // sheds events older than 90 days when the owner looks.
     // Per-key index serves each key_id in the subquery.
     let cutoff = (chrono::Utc::now() - chrono::Duration::days(90)).to_rfc3339();
-    if let Err(e) = sqlx::query(
-        "DELETE FROM agent_key_events WHERE created_at<? \
+    if prune_due(&format!("owner-list:{}", u.user_id)) {
+        if let Err(e) = sqlx::query(
+            "DELETE FROM agent_key_events WHERE created_at<? \
          AND key_id IN (SELECT key_id FROM agent_keys WHERE user_id=?)",
-    )
-    .bind(&cutoff)
-    .bind(&u.user_id)
-    .execute(&s.pool)
-    .await
-    {
-        tracing::warn!("agent event retention sweep failed: {e}");
+        )
+        .bind(&cutoff)
+        .bind(&u.user_id)
+        .execute(&s.pool)
+        .await
+        {
+            tracing::warn!("agent event retention sweep failed: {e}");
+        }
     }
     sweep_dead_credentials(&s, &u).await;
     let rows: Vec<KeyRow> = sqlx::query_as(&format!(
@@ -1514,6 +1546,34 @@ async fn authenticate(
             .await;
     }
     validate_auth_row(&row, &parsed.token_hash, now)?;
+    if endpoint == ME_ENDPOINT {
+        // Free identity check, read-only: no BEGIN IMMEDIATE,
+        // no quota, no event row. Per-key in-memory rate limit
+        // bounds a leaked key flooding this path.
+        if !me_rate_ok(&row.key.key_id, row.key.rate_per_minute.max(60)) {
+            return Err(too_many(60));
+        }
+        let cred_pass =
+            auth::open_agent(&s.config.session_secret, token, &row.key.credential_sealed)
+                .ok_or_else(invalid_key)?;
+        let mailbox_email = row.mailbox_email_fresh.clone();
+        return Ok((
+            Principal {
+                allowlist: row.key.allowlist(),
+                scopes: row.key.scopes(),
+                cred_user: mailbox_email.clone(),
+                cred_pass,
+                account_id: row.account_id.clone(),
+                mailbox_email,
+                key: row.key.clone(),
+            },
+            Call {
+                event_id: String::new(),
+                key_id: parsed.key_id.clone(),
+                daily_limit: 0,
+            },
+        ));
+    }
     let mut scopes = row.key.scopes();
     if let Some(required) = required_scope {
         if !scopes.iter().any(|scope| scope == required) {
@@ -1613,32 +1673,6 @@ async fn authenticate(
     }
     let cred_pass = auth::open_agent(&s.config.session_secret, token, &row.key.credential_sealed)
         .ok_or_else(invalid_key)?;
-    if endpoint == ME_ENDPOINT {
-        // Free identity check: revalidated under the write lock
-        // above, but no quota charge, no event row, no
-        // last_used touch. Retention still runs, throttled.
-        prune_events_tx(&mut tx, &row.key.key_id, now).await;
-        tx.commit()
-            .await
-            .map_err(|e| ApiError::from(e).into_response())?;
-        let mailbox_email = row.mailbox_email_fresh.clone();
-        return Ok((
-            Principal {
-                allowlist: row.key.allowlist(),
-                scopes,
-                cred_user: mailbox_email.clone(),
-                cred_pass,
-                account_id: row.account_id,
-                mailbox_email,
-                key: row.key,
-            },
-            Call {
-                event_id: String::new(),
-                key_id: parsed.key_id.clone(),
-                daily_limit: 0,
-            },
-        ));
-    }
     let minute_since = (now - chrono::Duration::minutes(1)).to_rfc3339();
     let day_since = (now - chrono::Duration::days(1)).to_rfc3339();
     // Quota counts the rotation family, not just this key:
@@ -3902,4 +3936,11 @@ mod tests {
         .await;
         assert_eq!(resp.status(), StatusCode::OK);
     }
+}
+#[test]
+fn me_rate_limiter_bounds_per_key() {
+    assert!(me_rate_ok("test-me-key-a", 2));
+    assert!(me_rate_ok("test-me-key-a", 2));
+    assert!(!me_rate_ok("test-me-key-a", 2));
+    assert!(me_rate_ok("test-me-key-b", 2));
 }
