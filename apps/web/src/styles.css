@@ -42,7 +42,7 @@
   --iris-font-mono:
     'IBM Plex Mono', ui-monospace, SFMono-Regular, Menlo, monospace;
 
-  --iris-text-label: 0.6875rem;
+  --iris-text-label: 0.75rem;
   --iris-text-xs: 0.75rem;
   --iris-text-sm: 0.8125rem;
   --iris-text-base: 0.9375rem;
@@ -342,6 +342,7 @@ button:disabled {
 .link {
   display: inline-flex;
   align-items: center;
+  min-height: 44px;
   gap: var(--iris-space-2);
   color: var(--iris-vermilion);
   font-size: var(--iris-text-sm);
@@ -385,6 +386,10 @@ button:disabled {
 .site-footer .linklike,
 .sidebar-footer a,
 .sidebar-footer .linklike {
+  display: inline-flex;
+  align-items: center;
+  min-height: 44px;
+  padding: 0 var(--iris-space-1);
   color: inherit;
   text-decoration: none;
   text-transform: inherit;
@@ -494,7 +499,8 @@ button:disabled {
 }
 .brand {
   display: inline-flex;
-  align-items: baseline;
+  align-items: center;
+  min-height: 44px;
   gap: var(--iris-space-2);
   min-width: 0;
   text-decoration: none;
@@ -1629,6 +1635,9 @@ button.account-chip:hover {
   color: var(--iris-danger);
   font-size: var(--iris-text-sm);
 }
+.error-state .btn {
+  height: 44px;
+}
 div.form-error:not(:empty) {
   background: var(--iris-vermilion-wash);
   padding: var(--iris-space-2) var(--iris-space-3);
@@ -2021,6 +2030,12 @@ div.form-error:not(:empty) {
 }
 .cookie-banner a {
   color: var(--iris-vermilion);
+  display: inline-block;
+  padding: 13px 4px;
+  margin: -13px -4px;
+}
+.cookie-actions .btn {
+  height: 44px;
 }
 .cookie-actions {
   display: flex;
@@ -2097,6 +2112,14 @@ div.form-error:not(:empty) {
 }
 .legal a {
   color: var(--iris-vermilion);
+  display: inline-block;
+  padding: 12px 4px;
+  margin: -12px -4px;
+}
+.legal .link {
+  display: inline-flex;
+  padding: 0 4px;
+  margin: -12px -4px;
 }
 .legal table {
   width: 100%;
@@ -2472,6 +2495,8 @@ div.form-error:not(:empty) {
     right: var(--iris-space-2);
     bottom: var(--iris-space-2);
     max-width: none;
+    padding: var(--iris-space-3);
+    gap: var(--iris-space-2);
     box-shadow: 4px 4px 0 var(--iris-ink);
   }
   .cookie-actions .btn {
